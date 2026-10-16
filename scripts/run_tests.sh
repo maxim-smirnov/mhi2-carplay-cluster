@@ -183,6 +183,9 @@ bash scripts/test_maneuver_reroute.sh
 printf '%-32s ' mhi2_tt_tile_test
 bash scripts/test_mhi2_tt_tile.sh
 
+printf '%-32s ' mhi2_tt_installer_test
+python3 -I tests/test_mhi2_tt_installer.py
+
 printf '%-32s ' rgd_lane_cache_test
 python3 -I tests/test_rgd_lane_cache.py
 

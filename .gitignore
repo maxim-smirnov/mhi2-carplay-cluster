@@ -77,5 +77,7 @@ install_MoreIncredibleBash/mod/carplay/carplay_child.json
 # Obsidian per-user UI state (open panes, last file) — changes on every open
 docs/.obsidian/
 
-# Local TT Java build input.
+# Local TT build input and staged output.
 /java_stock/MHI2_TT_lsd.jar
+install_MoreIncredibleBash_mhi2_tt/mod/carplay/*
+!install_MoreIncredibleBash_mhi2_tt/mod/carplay/.gitkeep

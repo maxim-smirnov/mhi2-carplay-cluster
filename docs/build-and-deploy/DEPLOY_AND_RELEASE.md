@@ -4,6 +4,28 @@
 
 ---
 
+## Audi TT installation
+
+The TT card installs only `carplay_hook_mhi2_tt.jar`. Native capture, renderer
+and launch integration are still in development; the tile stays dormant
+without the renderer. Build and stage the jar:
+
+```sh
+./scripts/build_java.sh
+cp build/carplay_hook_mhi2_tt.jar install_MoreIncredibleBash_mhi2_tt/mod/carplay/
+```
+
+Copy the `mod/` directory from `install_MoreIncredibleBash_mhi2_tt/` to an
+empty FAT32 card. Run **GEM → M.I.B. → Advanced Settings → Run Custom Script**
+(or **Run individual script** on older M.I.B. versions). The script reads the
+platform train from E2P, accepts only MHI2 AU43x, stages the jar, removes
+conflicting project jars and NavActiveIgnore, then activates the TT jar.
+The E2P gate still needs an on-unit check. A full restart loads the jar.
+`/mnt/app/carplay_tt_nokdk` disables the tile layer when present.
+
+For removal, copy `uninstall_MoreIncredibleBash_mhi2_tt/mod/` to the card and
+run it the same way. It removes the TT jar; a full restart unloads it.
+
 ## 📦 Builds emit binaries, not releases
 
 Each build script writes its outputs into `build/`. `scripts/prepare_install.sh <hook build dir>` (e.g. `build/unprotected`) rebuilds the jar and renderers (`SKIP_BUILD=1` reuses them), stages every file below at its on-unit path and writes `build/install_<name>/install_MoreIncredibleBash/` plus `build/install_<name>.zip`. A hook folder without `libcarplay_apac.so` (`HOOK_AUDIO=0`) also leaves out the upmix mask net. The old packaging and SSH-deploy scripts stay deleted. A release comes from three folders:
