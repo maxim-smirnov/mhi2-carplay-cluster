@@ -1,0 +1,7 @@
+{
+    global:
+        dlopen;
+        carplay_on_iap2_msg;
+    local:
+        *;
+};

@@ -32,6 +32,7 @@ The BSP client libraries (`libscreen`, `libEGL`, `libGLESv2`, `libOmxCore`) expo
 | Script | Input | Output | Notes |
 |---|---|---|---|
 | `scripts/build_hook.sh` | `hook/`, `apac_decoder/` | `build/unprotected/libcarplay_hook.so` (+ `libcarplay_apac.so`) | It takes no arguments, sets `OUTDIR_REL=build/unprotected` and calls the shared core. |
+| `scripts/build_mhi2_capture.sh` | `hook/mhi2/`, shared RGD and bus | `build/mhi2_tt/libcarplay_iap2_capture.so` | Experimental TT passive capture; see [TT builds](#audi-tt-builds). |
 | `scripts/build_hook_common.sh` | — | — | The one shared compile+verify core, `carplay_build_hook()`, sourced by the hook build scripts. |
 | `scripts/build_java.sh` | `java_patch/` (+ `java_patch_cn/*.patch`) + `java_resources/` | `build/carplay_hook.jar` (US/EU) + `build/carplay_hook_cn.jar` (CN), each with a `-build.json` receipt | Targets Foundation 1.1 with `-source 1.4 -target 1.4`. It takes no arguments. |
 | `scripts/build_renderers.sh [grid]` | `maneuver_render/`, `altscreen_render/`, `common/` | `build/maneuver_render`, `build/altscreen_render` (+ `build/libmaneuver_scene.a`) | The `grid` argument adds `-DCR_DEBUG_GRID` to the maneuver build. |
@@ -161,20 +162,44 @@ The build ID comes from `CARPLAY_BUILD_ID`, or failing that from `git describe -
 
 ## Audi TT builds
 
-Supply the TT stock HMI jar as `java_stock/MHI2_TT_lsd.jar`, or set
-`MHI2_TT_STOCK_JAR` to its location. The build skips TT when it is absent.
-`java_patch_mhi2_tt/` overlays the shared Java sources: remove entries in
-`remove.txt`, copy `src/`, apply patches with `patch -p1 -F0`, then compile
-`build/carplay_hook_mhi2_tt.jar`.
+The TT variant uses the same Java build and QNX Docker toolchain. Supply the
+TT stock HMI jar as `java_stock/MHI2_TT_lsd.jar`, or set `MHI2_TT_STOCK_JAR` to
+its location. Keep this local input outside version control. Without it,
+`build_java.sh` skips the TT variant.
 
 ```sh
 ./scripts/build_java.sh
 ./scripts/audit_java_variants.sh
-bash scripts/test_mhi2_tt_tile.sh
+QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_capture.sh
 ```
 
-The tile bridge is experimental; native integration and rendering remain
-unfinished. The TT omits the UpMix sound-menu row.
+`java_patch_mhi2_tt/` overlays the shared `java_patch/` sources, like the CN
+variant: remove entries in `remove.txt`, copy `src/`, apply patches with
+`patch -p1 -F0`, then compile. Output is `build/carplay_hook_mhi2_tt.jar`.
+The TT omits the UpMix sound-menu row and uses the stock maneuver tile; see
+[TT route guidance](../cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
+
+The native build produces `build/mhi2_tt/libcarplay_iap2_capture.so`. It reuses
+the shared RGD parser, cache and TCP bus. The build checks unresolved symbols,
+the two exported entry points, TLS and unwanted platform dependencies.
+This is a passive capture prototype; request negotiation and target runtime
+validation remain pending. The current [TT installer](DEPLOY_AND_RELEASE.md#audi-tt-installation)
+ships the Java jar only.
+
+Host checks:
+
+```sh
+bash scripts/test_mhi2_tt_tile.sh
+python3 -I tests/test_mhi2_tt_installer.py
+python3 -I tests/test_mhi2_capture.py
+python3 -I tests/test_mhi2_iap2_config.py
+# Optional: ARM binutils and Python unicorn
+python3 tests/test_mhi2_trampoline.py
+```
+
+The capture test uses the real parser and TCP bus under ASan/UBSan, including
+reconnect, state resets and malformed input. The optional ARM test checks
+register preservation, stack alignment and continuation through the trampoline.
 
 ## 📊 The renderers
 

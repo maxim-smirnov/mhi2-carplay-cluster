@@ -43,6 +43,33 @@ sequenceDiagram
   VC-->>BB: FctID 44 visibility, FctID 54 stage
 ```
 
+## Audi TT route guidance
+
+The TT variant shares `RouteGuidance`, `BAPBridge`, the native RGD parser and
+the TCP protocol. `hook/mhi2/` captures incoming semantic iAP2 frames in
+`mm-ipod`, then publishes state on `127.0.0.1:19810`. It validates the frame
+header (`40 40`, big-endian length and message ID) and TLV boundaries before
+handling `0x5201`, `0x5202` and `0x5204`. Identification restart/rejection and
+authentication failure clear the route state. `[code]`
+
+The driver binds its dispatcher internally, so the capture observes `dlopen`
+and installs an ARM detour before driver initialization. It checks the code
+layout against `driver_profile.h`, copies the affected text page into private
+memory, preserves CPU state around the callback and resumes the original
+instructions. The on-disk driver is unchanged. Loader behavior and instruction
+cache synchronization still require target runtime validation. `[code]` / `[open]`
+
+On G24, `TtKdkTile` adds renderer window 98 above the stock maneuver tile
+(displayable 20) and mirrors its crop, position and opacity while CarPlay
+guides. `ClusterKDKHandlerImpl` makes the stock HMI show the tile only when
+that renderer layer is installed. `ClusterLayerController.maneuverViewport()`
+uses the tile's visible area. The UpMix sound-menu row is omitted. `[code]`
+
+This remains a passive prototype: it does not send `0x5200`/`0x5203` or add
+Identify components. Request negotiation, OpenKODE rendering and native
+installation remain unfinished. See [build and tests](../build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds)
+and [installation](../build-and-deploy/DEPLOY_AND_RELEASE.md#audi-tt-installation).
+
 ## 🔧 Slot mapping and LRU
 
 The C hook keeps a bounded cache and remaps iOS's ever-growing maneuver indices to local slots. `maneuver_list` carries slot indices, and `maneuverOrder[0]` is the current maneuver. `[code]`

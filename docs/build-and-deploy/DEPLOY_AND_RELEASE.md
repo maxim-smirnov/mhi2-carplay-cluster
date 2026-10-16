@@ -26,6 +26,25 @@ The E2P gate still needs an on-unit check. A full restart loads the jar.
 For removal, copy `uninstall_MoreIncredibleBash_mhi2_tt/mod/` to the card and
 run it the same way. It removes the TT jar; a full restart unloads it.
 
+The development config helper writes a separate file, preserving existing
+sections and message IDs:
+
+```sh
+python3 scripts/prepare_mhi2_iap2_config.py /path/to/iap2.cfg build/iap2-rgi.cfg
+```
+
+It adds receive IDs `0x5201,0x5202,0x5204` and send IDs `0x5200,0x5203` under
+`[ident]`, refusing ambiguous input or an existing output. The driver's
+64-ID limit includes built-in IDs; the helper can bound custom IDs only.
+Advertising these IDs alone does not subscribe to guidance.
+
+Native launch integration must apply `LD_PRELOAD` for
+`libcarplay_iap2_capture.so` and `MHI2_MM_IPOD_CAPTURE=1` to the existing
+`mm-ipod` service, preserving its arguments. The capture is disabled in
+other processes and for unmatched driver layouts. Its log is
+`/tmp/carplay_mm_ipod.log`; the common `carplay_verbose` marker enables INFO.
+No native files or configuration are installed by the TT card yet.
+
 ## 📦 Builds emit binaries, not releases
 
 Each build script writes its outputs into `build/`. `scripts/prepare_install.sh <hook build dir>` (e.g. `build/unprotected`) rebuilds the jar and renderers (`SKIP_BUILD=1` reuses them), stages every file below at its on-unit path and writes `build/install_<name>/install_MoreIncredibleBash/` plus `build/install_<name>.zip`. A hook folder without `libcarplay_apac.so` (`HOOK_AUDIO=0`) also leaves out the upmix mask net. The old packaging and SSH-deploy scripts stay deleted. A release comes from three folders:

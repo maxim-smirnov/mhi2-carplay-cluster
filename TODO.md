@@ -1,5 +1,14 @@
 # TODO
 
+## Audi TT MHI2 port
+
+The TT Java tile bridge, Java-only installer and passive native capture exist.
+The implementation uses the shared RGD parser and TCP bus; see
+[TT route guidance](docs/cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
+
+Remaining: request negotiation (`0x5200` and Identify), target runtime validation,
+OpenKODE `maneuver_render`, and native installation. The statuses below describe MHI2Q.
+
 ## Current status — 2026-10-10
 
 October 10, the owner after the first SCENE drive of October 9: the SCENE upmix

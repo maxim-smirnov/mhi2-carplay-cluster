@@ -1,0 +1,188 @@
+/* Install before mm-ipod's iface_find() gets its driver entry points and
+ * starts iAP2 workers. DT_SYMBOLIC prevents a link_handle_iap2pkt interposer;
+ * mm-ipod itself imports dlopen through the PLT and has no DT_SYMBOLIC.
+ * The source file on disk is never changed. */
+#include "capture.h"
+#include "driver_profile.h"
+#include "../framework/logging.h"
+#include <sys/elf.h>
+#include <process.h>
+#include <sys/mman.h>
+
+#if !defined(__QNX__) || !defined(__arm__)
+#error This detour is only for QNX 6.5 ARM32
+#endif
+
+DEFINE_LOG_MODULE(MHI2);
+
+extern const uint8_t mhi2_trampoline_start[], mhi2_trampoline_end[];
+extern const uint8_t mhi2_trampoline_callback[], mhi2_trampoline_resume[];
+static void *(*g_real_dlopen)(const char *, int);
+static pthread_once_t g_loader_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *g_pinned_driver;
+
+static void resolve_loader(void) {
+    g_real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+}
+
+static const char *basename_of(const char *path) {
+    const char *slash = path ? strrchr(path, '/') : NULL;
+    return slash ? slash + 1 : path;
+}
+
+static bool enabled_in_mm_ipod(void) {
+    const char *enabled = getenv("MHI2_MM_IPOD_CAPTURE");
+    const char *name = _cmdname(NULL);
+    return enabled && !strcmp(enabled, "1") && name &&
+           !strcmp(basename_of(name), "mm-ipod");
+}
+
+/* The loader supplies a mapped base. Bound every subsequent fingerprint
+ * read by a file-backed RX PT_LOAD before reading code. */
+static bool matches_driver(const uint8_t *base, const void *entry) {
+    const Elf32_Ehdr *eh = (const Elf32_Ehdr *)base;
+    if (memcmp(eh->e_ident, "\177ELF\1\1\1", 7) ||
+        eh->e_type != ET_DYN || eh->e_machine != EM_ARM ||
+        eh->e_phentsize != sizeof(Elf32_Phdr) ||
+        eh->e_phnum == 0 || eh->e_phnum > 16 ||
+        eh->e_phoff > 4096 - eh->e_phnum * sizeof(Elf32_Phdr) ||
+        (const uint8_t *)entry != base + MHI2_ENTRY_VA)
+        return false;
+    const Elf32_Phdr *ph = (const Elf32_Phdr *)(base + eh->e_phoff);
+    bool mapped = false;
+    for (unsigned i = 0; i < eh->e_phnum; ++i) {
+        if (ph[i].p_type == PT_LOAD && ph[i].p_flags == (PF_R | PF_X) &&
+            ph[i].p_vaddr <= MHI2_TEXT_VA &&
+            ph[i].p_filesz >= MHI2_TEXT_VA + MHI2_TEXT_SIZE - ph[i].p_vaddr)
+            mapped = true;
+    }
+    return mapped && mhi2_crc32(base + MHI2_TEXT_VA, MHI2_TEXT_SIZE) == MHI2_TEXT_CRC32;
+}
+
+/* Called by the assembly with the driver's borrowed packet object, after
+ * session-type and 0x4040 checks. This is ARM32 little endian, not a host ABI. */
+static void capture_packet(const uint8_t *packet) {
+    uint32_t address;
+    uint16_t len;
+    int saved_errno = errno;
+    memcpy(&address, packet + 0x24, sizeof(address));
+    memcpy(&len, packet + 0x28, sizeof(len));
+    carplay_on_iap2_msg((const uint8_t *)(uintptr_t)address, len);
+    errno = saved_errno;
+}
+
+static int sync_code(void *page, size_t size) {
+    /* QNX 6.5's documented code-modification path. Both modified mappings
+     * below are anonymous, so no write can reach the on-disk driver. */
+    return msync(page, size, MS_SYNC | MS_CACHE_ONLY | MS_INVALIDATE_ICACHE);
+}
+
+static void install_capture(void *handle, const char *filename, int mode) {
+    Dl_info info;
+    void *entry = dlsym(handle, "link_handle_iap2pkt");
+    if (!entry || !dladdr(entry, &info) || !info.dli_fbase) return;
+    const uint8_t *base = info.dli_fbase;
+    if (!matches_driver(base, entry)) {
+        LOG_WARN(LOG_MODULE, "Unsupported iAP2 driver; MU1339 text fingerprint differs, capture disabled");
+        return;
+    }
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) return;
+    size_t template_size = (size_t)(mhi2_trampoline_end - mhi2_trampoline_start);
+    if (template_size > (size_t)page_size) return;
+    uint8_t *trampoline = mmap(NULL, (size_t)page_size, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (trampoline == MAP_FAILED) return;
+    memcpy(trampoline, mhi2_trampoline_start, template_size);
+    uint32_t callback = (uint32_t)(uintptr_t)capture_packet;
+    uint32_t resume = (uint32_t)(uintptr_t)(base + MHI2_RESUME_VA);
+    memcpy(trampoline + (mhi2_trampoline_callback - mhi2_trampoline_start), &callback, 4);
+    memcpy(trampoline + (mhi2_trampoline_resume - mhi2_trampoline_start), &resume, 4);
+    if (sync_code(trampoline, (size_t)page_size) ||
+        mprotect(trampoline, (size_t)page_size, PROT_READ | PROT_EXEC)) {
+        munmap(trampoline, (size_t)page_size);
+        LOG_WARN(LOG_MODULE, "Cannot prepare executable capture trampoline errno=%d", errno);
+        return;
+    }
+
+    /* Retain one driver reference for process lifetime. Its resume address
+     * and the trampoline must stay valid even if iface cleanup calls dlclose.
+     * Re-enter the real loader, never this interposer. */
+    void *pin = g_real_dlopen(filename, mode);
+    if (!pin) {
+        munmap(trampoline, (size_t)page_size);
+        return;
+    }
+    uint8_t *site = (uint8_t *)base + MHI2_CAPTURE_VA;
+    uintptr_t start = (uintptr_t)site / (uintptr_t)page_size * (uintptr_t)page_size;
+    uintptr_t end = ((uintptr_t)site + 8 + (uintptr_t)page_size - 1) /
+                    (uintptr_t)page_size * (uintptr_t)page_size;
+    size_t span = (size_t)(end - start);
+    if (start < (uintptr_t)base + MHI2_TEXT_VA ||
+        end > (uintptr_t)base + MHI2_TEXT_VA + MHI2_TEXT_SIZE) {
+        dlclose(pin);
+        munmap(trampoline, (size_t)page_size);
+        LOG_WARN(LOG_MODULE, "Capture page is not wholly inside verified driver text");
+        return;
+    }
+
+    /* Do not assume the loader's text mapping is private. Copy this verified
+     * text-only page to an anonymous mapping at the SAME virtual address.
+     * No driver worker has started yet; all original instructions/literals
+     * in the page are restored before the initial dlopen returns. */
+    uint8_t *copy = malloc(span);
+    if (!copy) {
+        dlclose(pin);
+        munmap(trampoline, (size_t)page_size);
+        return;
+    }
+    memcpy(copy, (const void *)start, span);
+    void *private_page = mmap((void *)start, span, PROT_READ | PROT_WRITE | PROT_EXEC,
+                              MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    if (private_page == MAP_FAILED) {
+        free(copy);
+        dlclose(pin);
+        munmap(trampoline, (size_t)page_size);
+        LOG_WARN(LOG_MODULE, "Cannot prepare private driver code page errno=%d", errno);
+        return;
+    }
+    memcpy(private_page, copy, span);
+    free(copy);
+
+    uint32_t original[2];
+    uint32_t branch[2] = {0xe51ff004u, (uint32_t)(uintptr_t)trampoline}; /* ldr pc,[pc,#-4] */
+    memcpy(original, site, sizeof(original));
+    memcpy(site, branch, sizeof(branch));
+    if (sync_code((void *)start, span)) {
+        memcpy(site, original, sizeof(original));
+        if (sync_code((void *)start, span))
+            LOG_ERROR(LOG_MODULE, "Driver instruction-cache rollback failed errno=%d", errno);
+        LOG_WARN(LOG_MODULE, "Capture code synchronization failed; restored original instructions");
+    } else {
+        LOG_INFO(LOG_MODULE, "MU1339 passive iAP2 capture installed at driver+0x%X", MHI2_CAPTURE_VA);
+    }
+    if (mprotect((void *)start, span, PROT_READ | PROT_EXEC))
+        LOG_ERROR(LOG_MODULE, "Cannot restore private driver page to RX errno=%d", errno);
+    /* Once code has been touched, keep both mappings alive even after a cache
+     * error: an already-fetched jump must never land in unmapped memory. */
+    g_pinned_driver = pin;
+}
+
+HOOK_EXPORT void *dlopen(const char *filename, int mode) {
+    pthread_once(&g_loader_once, resolve_loader);
+    if (!g_real_dlopen) { errno = ENOSYS; return NULL; }
+    void *handle = g_real_dlopen(filename, mode);
+    int saved_errno = errno;
+    if (handle && filename &&
+        !strcmp(basename_of(filename), "ipod-drvr-iap2.so") && enabled_in_mm_ipod()) {
+        pthread_mutex_lock(&g_install_lock);
+        if (!g_pinned_driver) {
+            mhi2_capture_log_init();
+            install_capture(handle, filename, mode);
+        }
+        pthread_mutex_unlock(&g_install_lock);
+    }
+    errno = saved_errno;
+    return handle;
+}
