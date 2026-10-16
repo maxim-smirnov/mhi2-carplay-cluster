@@ -1,0 +1,18 @@
+--- a/com/luka/carplay/core/UpmixSetting.java
++++ b/com/luka/carplay/core/UpmixSetting.java
+@@ -16,7 +16,6 @@
+ 
+ import com.luka.carplay.bus.CarplayBus;
+ import com.luka.carplay.framework.Log;
+-import com.luka.carplay.tone.UpmixToneUi;
+ import de.audi.atip.base.IFrameworkAccess;
+ import de.audi.atip.interapp.audio.AmplifierListener;
+ import de.audi.atip.storage.IStorageAccess;
+@@ -61,7 +60,6 @@
+             }
+             int level = read();
+             writeTmp(level);
+-            UpmixToneUi.show(level);
+             Log.i(TAG, "boot level " + level);
+         } catch (Throwable t) {
+             Log.w(TAG, "boot failed: " + t);

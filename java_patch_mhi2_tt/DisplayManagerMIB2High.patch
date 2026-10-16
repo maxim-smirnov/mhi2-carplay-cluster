@@ -1,0 +1,60 @@
+--- a/de/audi/tghu/fwhmi/DisplayManagerMIB2High.java
++++ b/de/audi/tghu/fwhmi/DisplayManagerMIB2High.java
+@@ -40,6 +40,8 @@
+     private static final int DC_SIZE_G24 = 158;   // stock + the +79 KDK-hoisted variants
+     private static final int G24_KDK_CTX_OFFSET = 79;
+     private int lastBlockedCarPlayContext = -1;
++    /** TT (G24) only: the CarPlay maneuver renderer in the stock maneuver tile, or null. */
++    private TtKdkTile ttTile;
+ 
+     public DisplayManagerMIB2High(IFrameworkAccess iframeworkaccess) {
+         super(iframeworkaccess);
+@@ -179,6 +181,7 @@
+             this.dc[CTX_CARPLAY_MAP] = new DisplayContext(CTX_CARPLAY_MAP, new int[]{99});
+         } else {
+             this.defineContextsForG24();
++            this.ttTile = TtKdkTile.install(this, this.dc, G24_KDK_CTX_OFFSET);
+         }
+ 
+         /* One-shot platform fingerprint.  The CarPlay cluster context is composed from the stock
+@@ -391,17 +394,40 @@
+ 
+     public void setKDKOpacity(int terminal, int opacity) {
+         if (this.visibleKDKs[terminal] != DISPLAYABLE_NONE) {
++            if (this.ttTile != null && this.ttTile.opacity(this.visibleKDKs[terminal], terminal, opacity)) return;
+             super.setOpacity(this.visibleKDKs[terminal], terminal, opacity);
+         }
+     }
+ 
+     public void setOpacity(int displayable, int terminal, int opacity) {
++        if (this.ttTile != null && this.ttTile.opacity(displayable, terminal, opacity)) return;
+         super.setOpacity(displayable, terminal, opacity);
+         if (SHOW_DM_INFO && this.getCurrentContextID(terminal) > -1) {
+             this.postStatisticInfoContextOpacity(this.getCurrentContextID(terminal), terminal);
+         }
++    }
++
++    public void setPosition(int displayable, int terminal, int x, int y) {
++        super.setPosition(displayable, terminal, x, y);
++        if (this.ttTile != null) this.ttTile.position(displayable, terminal, x, y);
++    }
++
++    public void setCropping(int displayable, int terminal, int srcX, int srcY, int srcW, int srcH,
++            int dstX, int dstY, int dstW, int dstH) {
++        super.setCropping(displayable, terminal, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
++        if (this.ttTile != null) this.ttTile.cropping(displayable, terminal, srcX, srcY, srcW, srcH, dstX, dstY);
+     }
+ 
++    /* TtKdkTile writes straight to the stock display manager. */
++    void stockSetOpacity(int displayable, int terminal, int opacity) {
++        super.setOpacity(displayable, terminal, opacity);
++    }
++
++    void stockSetCropping(int displayable, int terminal, int srcX, int srcY, int srcW, int srcH,
++            int dstX, int dstY, int dstW, int dstH) {
++        super.setCropping(displayable, terminal, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
++    }
++
+     private class DisplayManagerProvider implements DumpInfoProvider {
+         public String getName() {
+             return "DisplayManager-Info";

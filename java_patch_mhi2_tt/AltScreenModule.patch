@@ -1,0 +1,10 @@
+--- a/com/luka/carplay/core/AltScreenModule.java
++++ b/com/luka/carplay/core/AltScreenModule.java
+@@ -354,6 +354,7 @@
+     /** Navigation owns the context; VC alone controls KDK opacity. On route end,
+      * retain the composition until VC withdraws visibility, without a guessed timer. */
+     public static void setNavActive(boolean active) {
++        com.luka.carplay.tt.TtKdk.setGuidanceActive(active);
+         synchronized (LOCK) {
+             navHidePending = !active && navActive && ClusterLayerController.isKdkVisible();
+             navActive = active || navHidePending;

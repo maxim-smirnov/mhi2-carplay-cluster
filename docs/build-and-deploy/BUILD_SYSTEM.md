@@ -159,6 +159,23 @@ Trap: targeting 1.4 against a JDK 8 `rt.jar` does **not** restrict which APIs yo
 
 The build ID comes from `CARPLAY_BUILD_ID`, or failing that from `git describe --always --dirty` (`:52`). It is written into a generated copy of `CarPlayApp.java`, and the source tree is never edited (`:54-60`). The build also writes `build/carplay_hook-build.json`, which records the jar's size, SHA-256, build ID, commit, whether the source was dirty, and `deployed: false` (`:74-86`).
 
+## Audi TT builds
+
+Supply the TT stock HMI jar as `java_stock/MHI2_TT_lsd.jar`, or set
+`MHI2_TT_STOCK_JAR` to its location. The build skips TT when it is absent.
+`java_patch_mhi2_tt/` overlays the shared Java sources: remove entries in
+`remove.txt`, copy `src/`, apply patches with `patch -p1 -F0`, then compile
+`build/carplay_hook_mhi2_tt.jar`.
+
+```sh
+./scripts/build_java.sh
+./scripts/audit_java_variants.sh
+bash scripts/test_mhi2_tt_tile.sh
+```
+
+The tile bridge is experimental; native integration and rendering remain
+unfinished. The TT omits the UpMix sound-menu row.
+
 ## 📊 The renderers
 
 `build_renderers.sh` builds `maneuver_render` and `altscreen_render` in `qnx65-armv7-toolchain:latest` (`:23`).

@@ -4,9 +4,12 @@
 #
 #   ./scripts/build_java.sh
 #
-# Input:  java_patch/ (+ java_patch_cn/*.patch for the CN variant)
+# Input:  java_patch/ (+ java_patch_cn/*.patch for the CN variant, java_patch_mhi2_tt/ for MHI2 TT)
 # Output: build/carplay_hook.jar     US/EU (MU1316 P5087, MU1329 P5092: identical stock classes)
 #         build/carplay_hook_cn.jar  CN    (MU1003 K1004)
+#         build/carplay_hook_mhi2_tt.jar
+#                                    MHI2, Audi TT 8S (MU1339), only when java_stock/MHI2_TT_lsd.jar
+#                                    (or MHI2_TT_STOCK_JAR) is present; see docs/build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds
 #
 # The jar replaces whole stock classes, and six of them differ on CN (other superclass,
 # constructors, DSI resource API).  The CN variant is java_patch/ with the CN stock delta
@@ -43,6 +46,14 @@ SRC_DIR="$WORK/$VARIANT-src"
 OUTPUT_DIR="$WORK/$VARIANT-classes"
 mkdir -p "$SRC_DIR" "$OUTPUT_DIR"
 cp -R "$PROJECT_DIR/java_patch/." "$SRC_DIR/"
+if [ -n "$PATCH_DIR" ] && [ -f "$PATCH_DIR/remove.txt" ]; then
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        [ -f "$SRC_DIR/$f" ] || { echo "ERROR: $PATCH_DIR/remove.txt: $f is not in java_patch/"; exit 1; }
+        rm "$SRC_DIR/$f"
+    done < "$PATCH_DIR/remove.txt"
+fi
+[ -n "$PATCH_DIR" ] && [ -d "$PATCH_DIR/src" ] && cp -R "$PATCH_DIR/src/." "$SRC_DIR/"
 if [ -n "$PATCH_DIR" ]; then
     for p in "$PATCH_DIR"/*.patch; do
         patch -p1 -F0 -s -d "$SRC_DIR" < "$p" ||
@@ -90,7 +101,7 @@ receipt = {
     "sha256": hashlib.sha256(jar.read_bytes()).hexdigest(), "build_id": build_id,
     "commit": subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip(),
     "source_dirty": bool(subprocess.check_output([
-        "git", "-C", root, "status", "--porcelain", "--", "java_patch", "java_patch_cn", "java_resources"])),
+        "git", "-C", root, "status", "--porcelain", "--", "java_patch", "java_patch_cn", "java_patch_mhi2_tt", "java_resources"])),
     "deployed": False,
 }
 jar.with_name(jar.stem + "-build.json").write_text(json.dumps(receipt, indent=2) + "\n")
@@ -99,3 +110,9 @@ PY
 
 build_variant us "$PROJECT_DIR/java_stock/US_MU1316_lsd.jar" "$BUILD_DIR/carplay_hook.jar"
 build_variant cn "$PROJECT_DIR/java_stock/CN_MU1003_lsd.jar" "$BUILD_DIR/carplay_hook_cn.jar" "$PROJECT_DIR/java_patch_cn"
+MHI2_TT_STOCK_JAR=${MHI2_TT_STOCK_JAR:-$PROJECT_DIR/java_stock/MHI2_TT_lsd.jar}
+if [ -f "$MHI2_TT_STOCK_JAR" ]; then
+    build_variant mhi2_tt "$MHI2_TT_STOCK_JAR" "$BUILD_DIR/carplay_hook_mhi2_tt.jar" "$PROJECT_DIR/java_patch_mhi2_tt"
+else
+    echo "--- mhi2_tt: skipped, no $MHI2_TT_STOCK_JAR"
+fi

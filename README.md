@@ -2,6 +2,9 @@
 
 _CarPlay for the Audi MHI2Q head unit: the map and route guidance in the Virtual Cockpit, calls on the cluster, and 5.1 sound._
 
+This fork adds an experimental Audi TT 8S MHI2 Java variant. See the
+[TT build](docs/build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds).
+
 ---
 
 Production implementation for Audi MHI2Q (MU1316, QNX 6.5 ARMv7):
@@ -154,7 +157,7 @@ features below follow it automatically.
 | Path | Purpose |
 | --- | --- |
 | `hook/` | Shipping native `libcarplay_hook.so` source |
-| `java_patch/` | The only Java patch source |
+| `java_patch/`, `java_patch_cn/`, `java_patch_mhi2_tt/` | Shared Java sources and platform overlays |
 | `maneuver_render/` | GLES maneuver overlay renderer (cluster plane 98) |
 | `altscreen_render/` | OMX/GLES altScreen video renderer and PRISM loader (cluster plane 99) |
 | `apac_decoder/` | APAC decoder behind the optional `libcarplay_apac.so` |

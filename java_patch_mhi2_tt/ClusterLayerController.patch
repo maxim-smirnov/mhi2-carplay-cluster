@@ -1,0 +1,31 @@
+--- a/com/luka/carplay/cluster/ClusterLayerController.java
++++ b/com/luka/carplay/cluster/ClusterLayerController.java
+@@ -71,6 +71,19 @@
+     }
+ 
+     public static void setViewportListener(ViewportListener listener) { viewportListener = listener; }
++
++    /* TT: the renderer's visible area follows the stock maneuver tile (TtKdk). */
++    static {
++        com.luka.carplay.tt.TtKdk.setAreaListener(new com.luka.carplay.tt.TtKdk.AreaListener() {
++            public void onTileAreaChanged() {
++                ViewportListener listener = viewportListener;
++                if (listener != null) {
++                    try { listener.onManeuverViewportChanged(); }
++                    catch (Throwable t) { Log.w("ClusterLayers", "viewport listener failed: " + t); }
++                }
++            }
++        });
++    }
+     public static void clearViewportListener(ViewportListener listener) {
+         if (viewportListener == listener) viewportListener = null;
+     }
+@@ -78,6 +91,8 @@
+     /** Source pixels actually visible on VC, in the renderer's 328x181 frame.
+      * Use the same stage selection and crop as applyNow(), without moving the plane. */
+     public static int[] maneuverViewport() {
++        int[] tt = com.luka.carplay.tt.TtKdk.tileAreaIfActive();
++        if (tt != null) return tt;
+         synchronized (LOCK) {
+             boolean popup = haveVcStage ? vcPopup : lastStockPopup;
+             Geometry g = lastGeometry;
