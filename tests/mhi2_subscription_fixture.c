@@ -171,6 +171,12 @@ static void worker_tests(void) {
     pthread_mutex_unlock(&g_capture_lock);
     capture_tick();
     await_sender(2);
+    /* The packet thread never waits for route parsing or bus output. */
+    pthread_mutex_lock(&g_rgd_lock);
+    const uint8_t route[] = {0x40,0x40,0,11,0x52,1,0,5,0,1,1};
+    carplay_on_iap2_msg(route, sizeof(route));
+    incoming(0x1D02);
+    pthread_mutex_unlock(&g_rgd_lock);
     mhi2_capture_shutdown(); /* shutdown also does not wait for IPC */
     release_sender();
 }

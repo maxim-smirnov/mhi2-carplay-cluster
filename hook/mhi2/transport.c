@@ -2,7 +2,11 @@
  * The client API sends this 20-byte header plus a complete semantic frame;
  * the daemon selects control session 0 and adds the link header/checksum.
  * Keep every potentially blocking IPC in capture's single sender worker.
- * A server can defer a QNX reply timeout, so this is not a hard deadline. */
+ * A server can defer a QNX reply timeout, so this is not a hard deadline.
+ * TimerTimeout() covers only the next blocking kernel call. open() makes
+ * several (path resolution first, then the connect to the server), so the
+ * timeout armed before it bounds only the resolution step. The server here is
+ * mm-ipod's own resource manager; if it stalls, only this worker waits. */
 #include "capture.h"
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
