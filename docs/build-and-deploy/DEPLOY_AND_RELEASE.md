@@ -6,9 +6,9 @@
 
 ## Audi TT installation
 
-The TT card installs only `carplay_hook_mhi2_tt.jar`. Native capture, renderer
-and launch integration are still in development; the tile stays dormant
-without the renderer. Build and stage the jar:
+The TT card installs `carplay_hook_mhi2_tt.jar` and, when it is on the card,
+the iAP2 capture ([below](#iap2-capture)). The renderer is still in
+development; the tile stays dormant without it. Build and stage the jar:
 
 ```sh
 ./scripts/build_java.sh
@@ -50,26 +50,65 @@ It adds receive IDs `0x5201,0x5202,0x5204` and send IDs `0x5200,0x5203` under
 64-ID limit includes built-in IDs; the helper can bound custom IDs only.
 Advertising these IDs alone does not subscribe to guidance.
 
-Native launch integration must apply `LD_PRELOAD` for
-`libcarplay_iap2_capture.so` and `MHI2_MM_IPOD_CAPTURE=1` to the existing
-`mm-ipod` service, preserving its arguments. The capture is disabled in
-other processes and for unmatched driver layouts. Its log is
-`/tmp/carplay_mm_ipod.log`; the common `carplay_verbose` marker enables INFO.
-To opt into negotiation, also set `MHI2_RGI_SUBSCRIBE=1` and
-`MHI2_IAP2_DEVICE` to the active phone's resource-manager node (for example,
-`/dev/ipod0`; verify the node on the unit). Use the prepared message-ID config
-for that service. Missing message IDs, insufficient Identify capacity, or an
-unmatched Identify table leave subscription disabled. The hook waits for both
-authentication and Identify acceptance before requesting updates.
+### iAP2 capture
 
-Create `/mnt/app/carplay_tt_norgi` to request stop on the next timer tick;
-remove it to request updates again. Sends run one at a time. A stalled driver
-request is logged after two seconds, but QNX may defer its timeout; further
-subscription attempts wait for it while receive capture continues. Shutdown
-sends no messages. These paths still require target validation: confirm Identify
-acceptance, route/maneuver/lane traffic, stop/resume, and phone reconnect before
-integrating native startup. No native files or configuration are installed by
-the TT card yet.
+To install the capture too, stage the library next to the jar:
+
+```sh
+QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_capture.sh
+cp build/mhi2_tt/libcarplay_iap2_capture.so install_MoreIncredibleBash_mhi2_tt/mod/carplay/
+```
+
+Unplug the phone before running the card: `mm-ipod` runs while a phone is
+connected, and its file is replaced. With the library on the card the
+installer:
+
+- checks that `/mnt/app/armle/usr/sbin/mm-ipod` is the stock binary or this
+  card's wrapper. On anything else, or a stock binary with an `mm-ipod.orig`
+  already next to it, it stops before changing anything;
+- copies the library to `/mnt/app/root/hooks/`;
+- writes `/mnt/app/root/hooks/iap2-rgi.cfg`: the stock `/etc/mm/iap2.cfg`
+  plus an `[ident]` section with receive IDs `0x5201,0x5202,0x5204` and send
+  IDs `0x5200,0x5203`. If the stock file already has `[ident]`, it writes none
+  and route-guidance requests stay off;
+- keeps the stock binary as `mm-ipod.orig` and puts
+  `mod/mm-ipod-wrapper.sh` in its place.
+
+`usblauncher` starts `mm-ipod` on every phone plug. The wrapper runs
+`mm-ipod.orig` with the same arguments, the library in `LD_PRELOAD` and
+`MHI2_MM_IPOD_CAPTURE=1`. Two marker files change that, from the next plug on:
+
+| Marker | Effect |
+|---|---|
+| `/mnt/app/carplay_tt_nocapture` | run the stock `mm-ipod` as it is |
+| `/mnt/app/carplay_tt_rgi` | also request route guidance: `MHI2_RGI_SUBSCRIBE=1`, `MHI2_IAP2_DEVICE=/dev/ipod0` and `config=` pointed at `iap2-rgi.cfg` |
+| `/mnt/app/carplay_tt_norgi` | while requesting, send stop on the next timer tick; remove it to request again |
+
+Requests are off by default; passive capture comes first on the car. The CarLife
+config is never changed. `/dev/ipod0` is `mm-ipod`'s default node for the first
+device (`/dev/ipod#`); check it on the unit.
+
+The capture log is `/tmp/carplay_mm_ipod.log`; the common `carplay_verbose`
+marker enables INFO. Missing message IDs, insufficient Identify capacity or an
+unmatched Identify table leave requests off. The hook waits for both
+authentication and Identify acceptance before requesting updates. Sends run one
+at a time on their own thread. A stalled request is logged after two seconds;
+further requests wait for it while capture continues. Shutdown sends no
+messages.
+
+Uninstall puts the stock binary back from `mm-ipod.orig` and removes the
+library and `iap2-rgi.cfg`. If CarPlay does not start after the install,
+`touch /mnt/app/carplay_tt_nocapture` and replug the phone, or restore the
+binary by hand:
+
+```sh
+mount -uw /mnt/app
+cp /mnt/app/armle/usr/sbin/mm-ipod.orig /mnt/app/armle/usr/sbin/mm-ipod
+```
+
+Still to check on the car: the wrapper starts from `usblauncher`, the hook
+loads into `mm-ipod`, Identify acceptance, route/maneuver/lane traffic,
+stop/resume and phone reconnect.
 
 ## 📦 Builds emit binaries, not releases
 

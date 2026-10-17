@@ -3,10 +3,17 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from prepare_mhi2_iap2_config import prepare  # noqa: E402
+
+WRAPPER = ROOT / 'install_MoreIncredibleBash_mhi2_tt/mod/mm-ipod-wrapper.sh'
+STOCK_CFG = '[accessory]\nname=AUDI MMI\n\n[transport]\nid=1234\n'
+ELF = b'\x7fELF stock mm-ipod'
 
 
 class InstallerTest(unittest.TestCase):
@@ -36,6 +43,16 @@ class InstallerTest(unittest.TestCase):
                         CACHED_TRAIN=str(self.cached))
         self.env.pop('IGNORE_CONFLICTS', None)
         self.off = self.jars / 'carplay_hook.jar.carplay-off'
+        self.sbin = self.app / 'armle/usr/sbin'
+        self.sbin.mkdir(parents=True)
+        self.ipod = self.sbin / 'mm-ipod'
+        self.ipod.write_bytes(ELF)
+        self.orig = self.sbin / 'mm-ipod.orig'
+        self.hooks = self.app / 'root/hooks'
+        self.stock_cfg = self.root / 'iap2.cfg'
+        self.stock_cfg.write_text(STOCK_CFG)
+        self.env['STOCK_IAP2'] = str(self.stock_cfg)
+        (self.card / 'mm-ipod-wrapper.sh').write_bytes(WRAPPER.read_bytes())
 
     def command(self, name, body):
         path = self.bin / name
@@ -167,6 +184,136 @@ class InstallerTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn('DONE', result.stdout)
                 self.assertEqual(self.dest.read_bytes(), b'previous jar')
+
+
+    def add_lib(self):
+        (self.card / 'carplay/libcarplay_iap2_capture.so').write_bytes(b'capture lib')
+
+    def test_native_install_and_uninstall(self):
+        self.add_lib()
+        for uninstall in ('card', 'action'):
+            with self.subTest(uninstall=uninstall):
+                for _ in range(2):  # a second install refreshes the wrapper only
+                    result = self.run_card()
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self.ipod.read_bytes(), WRAPPER.read_bytes())
+                    self.assertEqual(self.orig.read_bytes(), ELF)
+                self.assertEqual((self.hooks / 'libcarplay_iap2_capture.so').read_bytes(),
+                                 b'capture lib')
+                self.assertEqual((self.hooks / 'iap2-rgi.cfg').read_text(), prepare(STOCK_CFG))
+                result = (self.run_card(uninstall=True) if uninstall == 'card'
+                          else self.run_card(action='uninstall'))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.ipod.read_bytes(), ELF)
+                self.assertFalse(self.orig.exists())
+                self.assertFalse((self.hooks / 'libcarplay_iap2_capture.so').exists())
+                self.assertFalse((self.hooks / 'iap2-rgi.cfg').exists())
+
+    def test_native_refuses_unknown_mm_ipod_state(self):
+        self.add_lib()
+        for ipod, orig in ((b'#!/bin/sh\nexec other-mod\n', None), (ELF, b'someone else'),
+                           (WRAPPER.read_bytes(), None)):
+            with self.subTest(ipod=ipod[:12], orig=orig):
+                self.ipod.write_bytes(ipod)
+                if orig is None:
+                    self.orig.unlink(missing_ok=True)
+                else:
+                    self.orig.write_bytes(orig)
+                result = self.run_card()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('nothing was changed', result.stdout)
+                self.assertEqual(self.ipod.read_bytes(), ipod)
+                self.assertEqual(self.dest.read_bytes(), b'previous jar')
+                self.assertTrue(self.conflict.exists())
+
+    def test_wrapper_failure_keeps_stock_mm_ipod(self):
+        self.add_lib()
+        self.command('mv', 'for a; do last=$a; done\n'
+                     'case $last in */mm-ipod) exit 1 ;; esac\n'
+                     'exec /bin/mv "$@"')
+        result = self.run_card()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('the iAP2 capture is not', result.stdout)
+        self.assertEqual(self.ipod.read_bytes(), ELF)
+        self.assertFalse(self.orig.exists())
+        self.assertFalse(list(self.sbin.glob('*.carplay-new.*')))
+
+    def test_existing_ident_section_leaves_requests_off(self):
+        self.add_lib()
+        self.stock_cfg.write_text(STOCK_CFG + '[ident]\nsendmsgs=0x1234\n')
+        result = self.run_card()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('already has an [ident] section', result.stdout)
+        self.assertFalse((self.hooks / 'iap2-rgi.cfg').exists())
+        self.assertEqual(self.ipod.read_bytes(), WRAPPER.read_bytes())
+
+
+class WrapperTest(unittest.TestCase):
+    """The installed mm-ipod wrapper, with its /mnt/app paths moved to a temp root."""
+    ARGS = ['-d', 'iap2,config=/etc/mm/iap2.cfg,probe,ppsdir=/ramdisk/pps/iap2',
+            '-a', 'i2c,addr=0x11,path=/dev/i2c8,speed=50000',
+            '-t', 'usbdevice,path=/dev/io-usb/otg_dev', '-l', '/dev/shmem/iap2.log', '-vvvvvv']
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.app = Path(self.tmp.name) / 'app'
+        sbin = self.app / 'armle/usr/sbin'
+        sbin.mkdir(parents=True)
+        self.hooks = self.app / 'root/hooks'
+        self.hooks.mkdir(parents=True)
+        real = sbin / 'mm-ipod.orig'
+        real.write_text('#!/bin/sh\n'
+                        'echo "env=${MHI2_MM_IPOD_CAPTURE:-}|${LD_PRELOAD:-}|'
+                        '${MHI2_RGI_SUBSCRIBE:-}|${MHI2_IAP2_DEVICE:-}"\n'
+                        'for a; do echo "arg=$a"; done\n')
+        real.chmod(0o755)
+        self.wrapper = sbin / 'mm-ipod'
+        self.wrapper.write_text(WRAPPER.read_text().replace('/mnt/app', str(self.app)))
+        self.wrapper.chmod(0o755)
+
+    def run_wrapper(self, args=None, shell='sh'):
+        env = {k: v for k, v in os.environ.items() if not k.startswith('MHI2_')}
+        env.pop('LD_PRELOAD', None)
+        out = subprocess.run([shell, str(self.wrapper), *(args or self.ARGS)], env=env,
+                             text=True, capture_output=True, timeout=10, check=True).stdout
+        lines = out.splitlines()
+        return lines[0][4:].split('|'), [l[4:] for l in lines[1:]]
+
+    def test_without_library_runs_stock(self):
+        env, args = self.run_wrapper()
+        self.assertEqual(env, ['', '', '', ''])
+        self.assertEqual(args, self.ARGS)
+
+    def test_capture_and_subscription(self):
+        lib = self.hooks / 'libcarplay_iap2_capture.so'
+        lib.write_bytes(b'lib')
+        for shell in ('sh', 'ksh'):
+            with self.subTest(shell=shell):
+                env, args = self.run_wrapper(shell=shell)
+                self.assertEqual(env, ['1', str(lib), '', ''])
+                self.assertEqual(args, self.ARGS)
+
+                (self.app / 'carplay_tt_rgi').touch()
+                env, args = self.run_wrapper(shell=shell)
+                self.assertEqual(env, ['1', str(lib), '', ''])
+                self.assertEqual(args, self.ARGS)  # no prepared config: requests stay off
+                cfg = self.hooks / 'iap2-rgi.cfg'
+                cfg.write_text('x')
+                env, args = self.run_wrapper(shell=shell)
+                self.assertEqual(env, ['1', str(lib), '1', '/dev/ipod0'])
+                self.assertEqual(args[1], f'iap2,config={cfg},probe,ppsdir=/ramdisk/pps/iap2')
+                self.assertEqual(args[:1] + args[2:], self.ARGS[:1] + self.ARGS[2:])
+                carlife = ['-d', 'iap2,config=/etc/mm/iap2-carlife.cfg,probe']
+                self.assertEqual(self.run_wrapper(carlife, shell)[1], carlife)
+
+                (self.app / 'carplay_tt_nocapture').touch()
+                env, args = self.run_wrapper(shell=shell)
+                self.assertEqual(env, ['', '', '', ''])
+                self.assertEqual(args, self.ARGS)
+                for marker in ('carplay_tt_rgi', 'carplay_tt_nocapture'):
+                    (self.app / marker).unlink()
+                cfg.unlink()
 
 
 if __name__ == '__main__':

@@ -2,13 +2,14 @@
 
 ## Audi TT MHI2 port
 
-The TT Java tile bridge, Java-only installer and native capture with opt-in
-Identify advertisement and route-guidance subscription exist.
+The TT Java tile bridge, native capture with opt-in Identify advertisement and
+route-guidance subscription, and an installer for both (jar, capture library,
+`mm-ipod` wrapper) exist.
 The implementation uses the shared RGD parser and TCP bus; see
 [TT route guidance](docs/cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
 
-Remaining: target validation of Identify acceptance, start/stop and reconnect,
-OpenKODE `maneuver_render`, and native installation. The statuses below describe MHI2Q.
+Remaining: target validation of the wrapper start, Identify acceptance,
+start/stop and reconnect, and OpenKODE `maneuver_render`. The statuses below describe MHI2Q.
 
 ## Current status — 2026-10-10
 

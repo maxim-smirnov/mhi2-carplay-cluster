@@ -59,6 +59,13 @@ memory, preserves CPU state around the callback and resumes the original
 instructions. The on-disk driver is unchanged. Loader behavior and instruction
 cache synchronization still require target runtime validation. `[code]` / `[open]`
 
+The callback runs on the driver's packet thread, so it only checks the frame,
+updates the subscription state (which must stay in wire order with the Identify
+builder) and queues the frame. One worker thread parses it, updates the route
+caches and writes the bus; a full queue (64 frames) drops new frames instead of
+blocking the driver. The TT card starts `mm-ipod` through a wrapper that
+preloads the library; see [iAP2 capture](../build-and-deploy/DEPLOY_AND_RELEASE.md#iap2-capture). `[code]`
+
 On G24, `TtKdkTile` adds renderer window 98 above the stock maneuver tile
 (displayable 20) and mirrors its crop, position and opacity while CarPlay
 guides. `ClusterKDKHandlerImpl` makes the stock HMI show the tile only when

@@ -3,8 +3,8 @@
 _CarPlay for the Audi MHI2Q head unit: the map and route guidance in the Virtual Cockpit, calls on the cluster, and 5.1 sound._
 
 This fork adds an experimental Audi TT 8S MHI2 variant. The Java tile bridge and
-native capture with opt-in route-guidance subscription are implemented. Target
-validation, OpenKODE rendering and native installation remain unfinished. See the [TT build](docs/build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds),
+native capture with opt-in route-guidance subscription are implemented, and the
+TT card installs both. Target validation and OpenKODE rendering remain unfinished. See the [TT build](docs/build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds),
 [installation](docs/build-and-deploy/DEPLOY_AND_RELEASE.md#audi-tt-installation) and
 [route-guidance path](docs/cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
 

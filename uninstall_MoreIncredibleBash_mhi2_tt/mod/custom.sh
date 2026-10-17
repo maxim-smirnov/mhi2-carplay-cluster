@@ -1,7 +1,8 @@
 #!/bin/sh
 # M.I.B. -> Advanced Settings -> Run Custom Script.  QNX 6.5 /bin/sh is ksh.
-# Self-contained MHI2 TT uninstaller: removes the one jar we added and switches back on the
-# jars the install renamed to *.carplay-off. Idempotent.
+# Self-contained MHI2 TT uninstaller: puts the stock mm-ipod back, removes the jar and the
+# iAP2 capture files, and switches back on the jars the install renamed to *.carplay-off.
+# Idempotent.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
 set -u
 PATH=/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin
@@ -21,10 +22,20 @@ JAR=carplay_hook_mhi2_tt.jar
 # Keep in step with OFF_JARS in the installer.
 OFF_JARS="carplay_hook.jar carplay_hook_cn.jar NavActiveIgnore.jar navignore_audi.jar navignore_vw.jar"
 OFF=.carplay-off
+SBIN=/mnt/app/armle/usr/sbin
+HOOKS=/mnt/app/root/hooks
+LIB=libcarplay_iap2_capture.so
 
 echo "custom.sh: CarPlay (MHI2 TT) uninstall"
 echo "Remounting app read-write..."
 mount -uw /mnt/app 2>/dev/null || { echo "FAILED remount app"; exit 1; }
+
+if grep -q 'carplay-tt mm-ipod wrapper' "$SBIN/mm-ipod" 2>/dev/null; then
+    [ -f "$SBIN/mm-ipod.orig" ] || { echo "FAILED: no $SBIN/mm-ipod.orig - left the wrapper in place"; exit 1; }
+    mv -f "$SBIN/mm-ipod.orig" "$SBIN/mm-ipod" || { echo "FAILED restore $SBIN/mm-ipod"; exit 1; }
+    echo "  restored the stock $SBIN/mm-ipod"
+fi
+rm -f "$HOOKS/$LIB" "$HOOKS/iap2-rgi.cfg" || { echo "FAILED remove the capture files"; exit 1; }
 
 if [ -e "$JARS/$JAR" ]; then
     rm -f "$JARS/$JAR" "$JARS/._$JAR" || { echo "FAILED remove $JARS/$JAR"; exit 1; }

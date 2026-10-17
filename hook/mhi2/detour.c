@@ -32,11 +32,13 @@ static const char *basename_of(const char *path) {
     return slash ? slash + 1 : path;
 }
 
+/* The TT wrapper runs the stock binary as mm-ipod.orig. */
 static bool enabled_in_mm_ipod(void) {
     const char *enabled = getenv("MHI2_MM_IPOD_CAPTURE");
     const char *name = _cmdname(NULL);
-    return enabled && !strcmp(enabled, "1") && name &&
-           !strcmp(basename_of(name), "mm-ipod");
+    if (!enabled || strcmp(enabled, "1") || !name) return false;
+    name = basename_of(name);
+    return !strcmp(name, "mm-ipod") || !strcmp(name, "mm-ipod.orig");
 }
 
 /* The loader supplies a mapped base. Bound every subsequent fingerprint
