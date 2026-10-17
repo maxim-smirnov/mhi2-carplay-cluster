@@ -8,7 +8,8 @@ public final class TtKdkTest {
         if (!value) throw new AssertionError(message);
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws InterruptedException {
+        TtKdk.setReleaseHold(0);
         TtKdk.setGuidanceListener(new TtKdk.GuidanceListener() {
             public void onGuidanceChanged(boolean active) {
                 // The stock handler only opens a tile when the display layer exists.
@@ -28,9 +29,25 @@ public final class TtKdkTest {
 
         events.setLength(0);
         TtKdk.setGuidanceActive(false);
-        check(events.toString().equals("restore;hide;"), "route end must restore before hiding");
+        check(events.toString().equals("hide;restore;"), "route end must hide before restoring");
         TtKdk.setGuidanceActive(false);
-        check(events.toString().equals("restore;hide;"), "duplicate state must not notify");
+        check(events.toString().equals("hide;restore;"), "duplicate state must not notify");
+
+        // A waypoint: the route ends and the next one starts inside the hold.
+        TtKdk.setReleaseHold(200);
+        TtKdk.setGuidanceActive(true);
+        events.setLength(0);
+        TtKdk.setGuidanceActive(false);
+        check(events.length() == 0 && TtKdk.isGuidanceActive(), "route end must be held");
+        TtKdk.setGuidanceActive(true);
+        Thread.sleep(400);
+        check(events.length() == 0 && TtKdk.isGuidanceActive(), "restart inside the hold must keep the tile");
+
+        TtKdk.setGuidanceActive(false);
+        Thread.sleep(400);
+        check(events.toString().equals("hide;restore;"), "held route end must release once");
+        check(!TtKdk.isGuidanceActive(), "held route end must clear guidance");
+        TtKdk.setReleaseHold(0);
 
         TtKdk.reportTileArea(10, 20, 30, 40);
         int[] area = TtKdk.tileAreaIfActive();
