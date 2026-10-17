@@ -1,0 +1,14 @@
+# Marker files the TT tools card switches in /mnt/app. One per line:
+#   +name   create /mnt/app/name
+#   -name   remove /mnt/app/name
+# Lines starting with # are ignored. Known markers:
+#   carplay_verbose        INFO logs on the Java, capture and renderer side
+#   carplay_tt_rgi         request route guidance from the phone (next phone plug)
+#   carplay_tt_norgi       while requesting, send stop (next timer tick)
+#   carplay_tt_nocapture   run the stock mm-ipod (next phone plug)
+#   carplay_tt_norender    do not start the renderer (next phone plug)
+#   carplay_tt_nokdk       leave the stock maneuver tile alone (next restart)
+#
+# Example: request route guidance with full logs
+#+carplay_verbose
+#+carplay_tt_rgi

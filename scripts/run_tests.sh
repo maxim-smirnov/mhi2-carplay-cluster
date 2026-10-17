@@ -192,6 +192,9 @@ python3 -I tests/test_mhi2_tt_installer.py
 printf '%-32s ' mhi2_tt_package_test
 python3 -I tests/test_mhi2_tt_package.py
 
+printf '%-32s ' mhi2_tt_tools_test
+python3 -I tests/test_mhi2_tt_tools.py
+
 printf '%-32s ' mhi2_capture_test
 python3 -I tests/test_mhi2_capture.py
 

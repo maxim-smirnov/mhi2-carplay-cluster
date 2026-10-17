@@ -1,6 +1,7 @@
 #!/bin/bash
 # Assemble the Audi TT M.I.B. cards from the current tree: an install card with the jar, the
-# iAP2 capture and the maneuver renderer, and an uninstall card.
+# iAP2 capture and the maneuver renderer, an uninstall card, and a tools card (logs and
+# marker files, for a unit without a shell).
 #
 #   JXE2JAR=<jxe2jar checkout> QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/prepare_mhi2_tt_install.sh
 #   SKIP_BUILD=1 ./scripts/prepare_mhi2_tt_install.sh    # reuse what build/ holds
@@ -8,6 +9,7 @@
 #
 # Output: build/install_mhi2_tt/mod/ + build/install_mhi2_tt.zip
 #         build/uninstall_mhi2_tt/mod/ + build/uninstall_mhi2_tt.zip
+#         build/tools_mhi2_tt/mod/ + build/tools_mhi2_tt.zip
 # Copy mod/ (or the zip's contents) to the root of an empty FAT32 card.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -31,8 +33,9 @@ need "$JAR" "build_java.sh needs java_stock/MHI2_TT_lsd.jar"
 
 INSTALL="$BUILD/install_mhi2_tt"
 UNINSTALL="$BUILD/uninstall_mhi2_tt"
-rm -rf "$INSTALL" "$INSTALL.zip" "$UNINSTALL" "$UNINSTALL.zip"
-mkdir -p "$INSTALL/mod/carplay" "$UNINSTALL/mod"
+TOOLS="$BUILD/tools_mhi2_tt"
+rm -rf "$INSTALL" "$INSTALL.zip" "$UNINSTALL" "$UNINSTALL.zip" "$TOOLS" "$TOOLS.zip"
+mkdir -p "$INSTALL/mod/carplay" "$UNINSTALL/mod" "$TOOLS/mod"
 
 SRC="$PROJECT_DIR/install_MoreIncredibleBash_mhi2_tt/mod"
 cp "$SRC/custom.sh" "$SRC/command.sh" "$SRC/mm-ipod-wrapper.sh" "$INSTALL/mod/"
@@ -41,18 +44,19 @@ cp "$JAR" "$INSTALL/mod/carplay/"
 [ -n "${NO_RENDERER:-}" ] || cp "$RENDERER" "$ATLAS" "$INSTALL/mod/carplay/"
 cp "$PROJECT_DIR/uninstall_MoreIncredibleBash_mhi2_tt/mod/custom.sh" \
    "$PROJECT_DIR/uninstall_MoreIncredibleBash_mhi2_tt/mod/command.sh" "$UNINSTALL/mod/"
+cp "$PROJECT_DIR/tools_MoreIncredibleBash_mhi2_tt/mod/"* "$TOOLS/mod/"
 
 VERSION="$(git -C "$PROJECT_DIR" describe --always --dirty 2>/dev/null || echo unknown) $(date -u +%Y-%m-%dT%H:%MZ)"
 echo "$VERSION" > "$INSTALL/mod/carplay/VERSION"
 
-python3 -I - "$INSTALL" "$UNINSTALL" <<'PY'
+python3 -I - "$INSTALL" "$UNINSTALL" "$TOOLS" <<'PY'
 import hashlib, pathlib, sys, zipfile
-install, uninstall = (pathlib.Path(p) for p in sys.argv[1:])
+install, uninstall, tools = (pathlib.Path(p) for p in sys.argv[1:])
 carplay = install / 'mod/carplay'
 sums = ''.join(f'{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n'
                for f in sorted(carplay.iterdir()) if f.name != 'SHA256SUMS')
 (carplay / 'SHA256SUMS').write_text(sums)
-for card in (install, uninstall):
+for card in (install, uninstall, tools):
     with zipfile.ZipFile(f'{card}.zip', 'w', zipfile.ZIP_DEFLATED) as z:
         for f in sorted((card / 'mod').rglob('*')):
             if f.is_file():
@@ -61,5 +65,6 @@ PY
 
 echo "Install card:   $INSTALL/mod  ($INSTALL.zip)"
 echo "Uninstall card: $UNINSTALL/mod  ($UNINSTALL.zip)"
+echo "Tools card:     $TOOLS/mod  ($TOOLS.zip)"
 echo "Version: $VERSION"
 ls -l "$INSTALL/mod/carplay" | sed 1d

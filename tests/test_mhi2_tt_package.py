@@ -49,6 +49,9 @@ class PackageTest(unittest.TestCase):
                          card.read_bytes())
         with zipfile.ZipFile(self.build / 'uninstall_mhi2_tt.zip') as z:
             self.assertEqual(set(z.namelist()), {'mod/custom.sh', 'mod/command.sh'})
+        with zipfile.ZipFile(self.build / 'tools_mhi2_tt.zip') as z:
+            self.assertEqual(set(z.namelist()),
+                             {'mod/custom.sh', 'mod/command.sh', 'mod/markers.txt'})
 
     def test_parts_left_out(self):
         result = self.package(NO_CAPTURE='1', NO_RENDERER='1')

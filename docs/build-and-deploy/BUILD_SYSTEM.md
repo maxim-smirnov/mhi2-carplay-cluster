@@ -203,6 +203,7 @@ Host checks:
 bash scripts/test_mhi2_tt_tile.sh
 python3 -I tests/test_mhi2_tt_installer.py
 python3 -I tests/test_mhi2_tt_package.py
+python3 -I tests/test_mhi2_tt_tools.py
 python3 -I tests/test_mhi2_capture.py
 python3 -I tests/test_mhi2_subscription.py
 python3 -I tests/test_mhi2_iap2_config.py

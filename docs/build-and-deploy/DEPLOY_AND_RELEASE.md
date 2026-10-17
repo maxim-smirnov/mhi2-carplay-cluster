@@ -107,7 +107,25 @@ cp /mnt/app/armle/usr/sbin/mm-ipod.orig /mnt/app/armle/usr/sbin/mm-ipod
 ```
 
 If the HMI does not come up, delete
-`/mnt/app/eso/hmi/lsd/jars/carplay_hook_mhi2_tt.jar` over telnet and restart.
+`/mnt/app/eso/hmi/lsd/jars/carplay_hook_mhi2_tt.jar` over telnet and restart, or
+use the rescue card below.
+
+### Without a shell on the unit
+
+Everything above can be done with cards from M.I.B. alone, without an
+Ethernet adapter:
+
+- **Tools card** (`build/tools_mhi2_tt/mod/`, written by the package script).
+  Each run switches the marker files listed in `mod/markers.txt` (`+name` to
+  create, `-name` to remove; only the markers in the table above and
+  `carplay_verbose`), saves the train, file listings, `pidin ar`, `sloginfo` and
+  the CarPlay logs to `<card>/tt_logs/NNN/`, and prints a summary: what is
+  installed, which markers are on, what runs, and the key line of each log.
+- **Uninstall card** to take everything off again.
+- **Rescue card** ([`rescue_MoreIncredibleBash_mhi2_tt/`](../../rescue_MoreIncredibleBash_mhi2_tt/README.md))
+  if the HMI no longer boots, so GEM and M.I.B. are gone: it runs from the
+  software-update path, removes the TT jar and puts the stock `mm-ipod` back.
+  Not yet tried on a TT.
 
 ### Config helper
 
