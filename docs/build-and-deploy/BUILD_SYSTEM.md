@@ -204,6 +204,8 @@ bash scripts/test_mhi2_tt_tile.sh
 python3 -I tests/test_mhi2_tt_installer.py
 python3 -I tests/test_mhi2_tt_package.py
 python3 -I tests/test_mhi2_tt_tools.py
+# Optional: the installer on the unit's own mm-ipod, iap2.cfg and jars/ names
+MHI2_TT_FIRMWARE=/path/to/extracted/firmware python3 -I tests/test_mhi2_tt_installer.py
 python3 -I tests/test_mhi2_capture.py
 python3 -I tests/test_mhi2_subscription.py
 python3 -I tests/test_mhi2_iap2_config.py

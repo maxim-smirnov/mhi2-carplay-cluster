@@ -4,7 +4,8 @@
 #
 # Each run:
 #   1. switches the marker files listed in mod/markers.txt (+name / -name) in /mnt/app;
-#   2. saves the unit's state and the CarPlay logs to <card>/tt_logs/NNN/;
+#   2. saves the unit's state, its configs, what the displaymanager reports (with a
+#      screenshot of the cluster) and the CarPlay logs to <card>/tt_logs/NNN/;
 #   3. prints a short summary on screen.
 # Numbered folders, because the unit's clock is often wrong. Nothing else is changed.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
@@ -25,6 +26,8 @@ APP=/mnt/app
 SRC=/tmp
 SBIN=$APP/armle/usr/sbin
 HOOKS=$APP/root/hooks
+ETC=/mnt/system/etc
+DMDT=$APP/eso/bin/apps/dmdt
 CARD=${D%/mod}
 KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk"
 echo "custom.sh: CarPlay (MHI2 TT) tools"
@@ -82,6 +85,17 @@ if can_write "$CARD"; then
     run files.txt ls -la "$SBIN" "$HOOKS" "$APP/eso/hmi/lsd/jars" "$APP"
     run pidin_ar.txt pidin ar
     run sloginfo.txt sloginfo
+    run dev_ipod.txt ls -l /dev/ipod*
+    # displaymanager: clients (window captions), contexts, system info; read-only.
+    run dmdt_gd.txt "$DMDT" gd
+    run dmdt_gc.txt "$DMDT" gc
+    run dmdt_gs.txt "$DMDT" gs
+    run dmdt_ts.txt "$DMDT" ts 0 "$OUT/screen0"
+    mkdir -p "$OUT/config"
+    for f in "$ETC"/mm/iap2*.cfg "$ETC"/usblauncher_otg.lua "$ETC"/eso/production/*.json \
+             "$HOOKS"/iap2-rgi.cfg; do
+        [ -f "$f" ] && cp "$f" "$OUT/config/" 2>/dev/null
+    done
     for f in "$SRC"/carplay_* "$SRC"/maneuver_render.log* "$SRC"/iap2.log*; do
         [ -f "$f" ] && cp "$f" "$OUT/tmp/" 2>/dev/null
     done
@@ -104,6 +118,9 @@ pidin ar 2>/dev/null > "$SRC/carplay_tt_pidin.$$"
 echo "  running:   mm-ipod: $(grep -c 'mm-ipod' "$SRC/carplay_tt_pidin.$$")  renderer: $(grep -c 'maneuver_render' "$SRC/carplay_tt_pidin.$$")"
 grep 'mm-ipod' "$SRC/carplay_tt_pidin.$$" | sed -n 's/.*config=\([^,]*\).*/  config:    \1/p' | sed -n 1p
 rm -f "$SRC/carplay_tt_pidin.$$"
+nodes=$(echo /dev/ipod*)
+[ "$nodes" = '/dev/ipod*' ] && nodes='none (no phone plugged in?)'
+echo "  ipod node: $nodes"
 # Last matching line of each log. QNX grep has no alternation (one pattern per call),
 # and tail is not on every PATH.
 show() { l=$(grep "$2" "$1" 2>/dev/null | sed -n '$p'); [ -n "$l" ] && echo "  > $l"; }

@@ -37,10 +37,20 @@ class ToolsTest(unittest.TestCase):
                            'pidin': "echo ' 1 mm-ipod.orig -d iap2,config=/x/iap2-rgi.cfg,probe'"}.items():
             (self.bin / name).write_text('#!/bin/sh\n' + body + '\n')
             (self.bin / name).chmod(0o755)
+        apps = self.app / 'eso/bin/apps'
+        apps.mkdir(parents=True)
+        (apps / 'dmdt').write_text('#!/bin/sh\necho "dmdt $*"\n')
+        (apps / 'dmdt').chmod(0o755)
+        self.etc = root / 'etc'
+        (self.etc / 'mm').mkdir(parents=True)
+        (self.etc / 'mm/iap2.cfg').write_text('[accessory]\n')
+        (self.etc / 'eso/production').mkdir(parents=True)
+        (self.etc / 'eso/production/displaymanager.json').write_text('{}')
         self.card = root / 'card'
         (self.card / 'mod').mkdir(parents=True)
         text = (CARD / 'custom.sh').read_text().replace('/mnt/app', str(self.app))
         text = text.replace('SRC=/tmp', f'SRC={self.logs}')
+        text = text.replace('ETC=/mnt/system/etc', f'ETC={self.etc}')
         text = text.replace('PATH=/proc/boot:', f'PATH={self.bin}:/proc/boot:')
         self.script = self.card / 'mod/custom.sh'
         self.script.write_text(text)
@@ -70,6 +80,11 @@ class ToolsTest(unittest.TestCase):
         self.assertTrue((saved / 'tmp/maneuver_render.log').exists())
         self.assertFalse((saved / 'tmp/unrelated_shmem_object').exists())
         self.assertIn('slog', (saved / 'sloginfo.txt').read_text())
+        self.assertEqual((saved / 'dmdt_gd.txt').read_text(), 'dmdt gd\n')
+        self.assertEqual((saved / 'dmdt_ts.txt').read_text(), f'dmdt ts 0 {saved}/screen0\n')
+        self.assertTrue((saved / 'config/iap2.cfg').exists())
+        self.assertTrue((saved / 'config/displaymanager.json').exists())
+        self.assertIn('ipod node:', out)
 
         self.assertIn('mm-ipod:   wrapper (mm-ipod.orig: yes)', out)
         self.assertIn('capture:   no  renderer: yes', out)

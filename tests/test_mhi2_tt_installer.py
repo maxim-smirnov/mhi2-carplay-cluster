@@ -282,6 +282,45 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(self.ipod.read_bytes(), WRAPPER.read_bytes())
 
 
+FIRMWARE = os.environ.get('MHI2_TT_FIRMWARE')
+
+
+@unittest.skipUnless(FIRMWARE, 'set MHI2_TT_FIRMWARE to an extracted MU1339 firmware')
+class FirmwareDryRunTest(unittest.TestCase):
+    """The installer on the unit's own files: stock mm-ipod, iap2.cfg and jars/ names."""
+    command = InstallerTest.command
+    run_card = InstallerTest.run_card
+    add_lib = InstallerTest.add_lib
+
+    def setUp(self):
+        InstallerTest.setUp(self)
+        fw = Path(FIRMWARE)
+        self.stock_ipod = (fw / 'app50/armle/usr/sbin/mm-ipod').read_bytes()
+        self.ipod.write_bytes(self.stock_ipod)
+        # Copies only: nothing here may write into the firmware tree.
+        self.stock_cfg.write_bytes((fw / 'efs-system/mnt/system/etc/mm/iap2.cfg').read_bytes())
+        self.dest.unlink()
+        self.conflict.unlink()
+        for jar in (fw / 'app50/eso/hmi/lsd/jars').iterdir():
+            (self.jars / jar.name).write_bytes(b'stock')
+        self.add_lib()
+        (self.card / 'carplay/maneuver_render').write_bytes(b'renderer')
+
+    def test_install_and_uninstall_on_unit_files(self):
+        result = self.run_card()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('unknown', result.stdout)
+        self.assertNotIn('note:', result.stdout)
+        self.assertEqual(self.orig.read_bytes(), self.stock_ipod)
+        self.assertEqual(self.ipod.read_bytes(), WRAPPER.read_bytes())
+        self.assertEqual((self.hooks / 'iap2-rgi.cfg').read_text(),
+                         prepare(self.stock_cfg.read_text()))
+        result = self.run_card(uninstall=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.ipod.read_bytes(), self.stock_ipod)
+        self.assertFalse(self.orig.exists())
+
+
 class WrapperTest(unittest.TestCase):
     """The installed mm-ipod wrapper, with its /mnt/app paths moved to a temp root."""
     ARGS = ['-d', 'iap2,config=/etc/mm/iap2.cfg,probe,ppsdir=/ramdisk/pps/iap2',
