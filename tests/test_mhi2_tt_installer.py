@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -233,10 +234,43 @@ class InstallerTest(unittest.TestCase):
                      'exec /bin/mv "$@"')
         result = self.run_card()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('the iAP2 capture is not', result.stdout)
+        self.assertIn('the native parts are not', result.stdout)
         self.assertEqual(self.ipod.read_bytes(), ELF)
         self.assertFalse(self.orig.exists())
         self.assertFalse(list(self.sbin.glob('*.carplay-new.*')))
+
+    def test_renderer_parts_follow_the_card(self):
+        renderer = self.card / 'carplay/maneuver_render'
+        atlas = self.card / 'carplay/flag_atlas.rgba'
+        renderer.write_bytes(b'renderer')
+        atlas.write_bytes(b'atlas')
+        result = self.run_card()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.hooks / 'maneuver_render').read_bytes(), b'renderer')
+        self.assertTrue(os.access(self.hooks / 'maneuver_render', os.X_OK))
+        self.assertEqual((self.hooks / 'flag_atlas.rgba').read_bytes(), b'atlas')
+        self.assertFalse((self.hooks / 'libcarplay_iap2_capture.so').exists())
+        self.assertEqual(self.ipod.read_bytes(), WRAPPER.read_bytes())
+
+        # Capture only: the renderer is removed, the wrapper stays.
+        renderer.unlink()
+        atlas.unlink()
+        self.add_lib()
+        result = self.run_card()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.hooks / 'maneuver_render').exists())
+        self.assertFalse((self.hooks / 'flag_atlas.rgba').exists())
+        self.assertTrue((self.hooks / 'libcarplay_iap2_capture.so').exists())
+        self.assertEqual(self.ipod.read_bytes(), WRAPPER.read_bytes())
+
+        # Jar only: the stock mm-ipod comes back.
+        (self.card / 'carplay/libcarplay_iap2_capture.so').unlink()
+        result = self.run_card()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.ipod.read_bytes(), ELF)
+        self.assertFalse(self.orig.exists())
+        self.assertFalse((self.hooks / 'libcarplay_iap2_capture.so').exists())
+        self.assertEqual(self.dest.read_bytes(), b'new jar')
 
     def test_existing_ident_section_leaves_requests_off(self):
         self.add_lib()
@@ -268,13 +302,27 @@ class WrapperTest(unittest.TestCase):
                         '${MHI2_RGI_SUBSCRIBE:-}|${MHI2_IAP2_DEVICE:-}"\n'
                         'for a; do echo "arg=$a"; done\n')
         real.chmod(0o755)
+        self.tmpdir = Path(self.tmp.name) / 'tmp'
+        self.tmpdir.mkdir()
+        self.proc = Path(self.tmp.name) / 'proc'
         self.wrapper = sbin / 'mm-ipod'
-        self.wrapper.write_text(WRAPPER.read_text().replace('/mnt/app', str(self.app)))
+        self.wrapper.write_text(WRAPPER.read_text().replace('/mnt/app', str(self.app))
+                                .replace('/tmp/', str(self.tmpdir) + '/'))
         self.wrapper.chmod(0o755)
+        self.pids = []
+        self.addCleanup(self.kill_renderers)
+
+    def kill_renderers(self):
+        for pid in self.pids:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
 
     def run_wrapper(self, args=None, shell='sh'):
         env = {k: v for k, v in os.environ.items() if not k.startswith('MHI2_')}
         env.pop('LD_PRELOAD', None)
+        env['CARPLAY_PROC'] = str(self.proc)
         out = subprocess.run([shell, str(self.wrapper), *(args or self.ARGS)], env=env,
                              text=True, capture_output=True, timeout=10, check=True).stdout
         lines = out.splitlines()
@@ -314,6 +362,54 @@ class WrapperTest(unittest.TestCase):
                 for marker in ('carplay_tt_rgi', 'carplay_tt_nocapture'):
                     (self.app / marker).unlink()
                 cfg.unlink()
+
+    def test_renderer_starts_once(self):
+        lib = self.hooks / 'libcarplay_iap2_capture.so'
+        lib.write_bytes(b'lib')
+        started = Path(self.tmp.name) / 'started'
+        renderer = self.hooks / 'maneuver_render'
+        renderer.write_text('#!/bin/sh\n'
+                            f'echo "${{LD_PRELOAD:-}}|${{MHI2_MM_IPOD_CAPTURE:-}}|$LD_LIBRARY_PATH" >> {started}\n'
+                            'exec sleep 30\n')
+        renderer.chmod(0o755)
+        pidfile = self.tmpdir / 'carplay_maneuver_render.pid'
+
+        def wait_started(count):
+            for _ in range(200):
+                if started.exists() and len(started.read_text().splitlines()) == count:
+                    return started.read_text().splitlines()
+                time.sleep(0.01)
+            self.fail(f'renderer did not start {count} time(s)')
+
+        env, args = self.run_wrapper()
+        self.assertEqual(env[0], '1')        # mm-ipod still gets the capture
+        self.assertEqual(args, self.ARGS)
+        lines = wait_started(1)
+        preload, capture, path = lines[0].split('|')
+        self.assertEqual((preload, capture), ('', ''))
+        self.assertIn('root/lib-target', path)
+        pid = int(pidfile.read_text())
+        self.pids.append(pid)
+
+        # Running and really ours: not started again.
+        (self.proc / str(pid)).mkdir(parents=True)
+        (self.proc / str(pid) / 'exefile').write_text(str(renderer))
+        self.run_wrapper()
+        time.sleep(0.2)
+        self.assertEqual(len(started.read_text().splitlines()), 1)
+
+        # A reused pid that is not the renderer: started again, previous log kept.
+        (self.proc / str(pid) / 'exefile').write_text('/bin/other')
+        self.run_wrapper()
+        wait_started(2)
+        self.pids.append(int(pidfile.read_text()))
+        self.assertTrue((self.tmpdir / 'maneuver_render.log.1').exists())
+
+        (self.app / 'carplay_tt_norender').touch()
+        os.kill(self.pids[-1], 9)
+        self.run_wrapper()
+        time.sleep(0.2)
+        self.assertEqual(len(started.read_text().splitlines()), 2)
 
 
 if __name__ == '__main__':

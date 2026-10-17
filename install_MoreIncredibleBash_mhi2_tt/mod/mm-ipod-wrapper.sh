@@ -2,16 +2,43 @@
 # carplay-tt mm-ipod wrapper
 # The TT card installs this in place of /mnt/app/armle/usr/sbin/mm-ipod and keeps the stock
 # binary next to it as mm-ipod.orig. usblauncher starts it on every phone plug. It runs the
-# stock mm-ipod with all of its arguments, with the iAP2 capture library preloaded.
+# stock mm-ipod with all of its arguments, with the iAP2 capture library preloaded, and
+# starts the maneuver renderer once (it then keeps running).
 #   /mnt/app/carplay_tt_nocapture  run the stock mm-ipod as it is
 #   /mnt/app/carplay_tt_rgi        also ask the phone for route guidance: advertise the
 #                                  route-guidance message IDs through iap2-rgi.cfg
+#   /mnt/app/carplay_tt_norender   do not start the renderer
 # A change takes effect on the next phone plug.
 REAL=/mnt/app/armle/usr/sbin/mm-ipod.orig
 HOOKS=/mnt/app/root/hooks
 LIB=$HOOKS/libcarplay_iap2_capture.so
 CFG=$HOOKS/iap2-rgi.cfg
 STOCK_CFG=/etc/mm/iap2.cfg
+RENDERER=$HOOKS/maneuver_render
+RENDERER_PID=/tmp/carplay_maneuver_render.pid
+PROC=${CARPLAY_PROC:-/proc}
+
+# QNX names a process's binary in /proc/<pid>/exefile; a reused pid is not ours.
+renderer_running() {
+    pid=
+    [ -r "$RENDERER_PID" ] && read -r pid < "$RENDERER_PID"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
+        [ "$(cat "$PROC/$pid/exefile" 2>/dev/null)" = "$RENDERER" ]
+}
+
+if [ -x "$RENDERER" ] && [ ! -e /mnt/app/carplay_tt_norender ] && ! renderer_running; then
+    # Its own environment: none of the capture variables, the library path of startup.sh
+    # (libGLESv2 loads the shader compiler from /mnt/app/root/lib-target).
+    (
+        unset LD_PRELOAD MHI2_MM_IPOD_CAPTURE MHI2_RGI_SUBSCRIBE MHI2_IAP2_DEVICE
+        LD_LIBRARY_PATH=/lib:/mnt/app/root/lib-target:/eso/lib:/mnt/app/usr/lib:/mnt/app/armle/lib:/mnt/app/armle/lib/dll:/mnt/app/armle/usr/lib
+        export LD_LIBRARY_PATH
+        # /tmp is RAM: keep this run's log and the previous one.
+        mv -f /tmp/maneuver_render.log /tmp/maneuver_render.log.1 2>/dev/null
+        exec "$RENDERER" < /dev/null > /tmp/maneuver_render.log 2>&1
+    ) &
+    echo $! > "$RENDERER_PID"
+fi
 
 if [ -e /mnt/app/carplay_tt_nocapture ] || [ ! -r "$LIB" ]; then
     exec "$REAL" "$@"

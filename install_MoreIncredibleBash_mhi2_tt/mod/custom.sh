@@ -3,11 +3,13 @@
 # QNX 6.5 /bin/sh is ksh (pdksh); this script stays inside its portable subset.
 # Copy the contents of this mod/ onto the M.I.B. SD card; the jar lives in mod/carplay/.
 #
-# MHI2 (Tegra) TT install. Installs carplay_hook_mhi2_tt.jar onto the HMI bootclasspath and,
-# when libcarplay_iap2_capture.so is on the card too, the iAP2 capture: the library, a
-# route-guidance copy of iap2.cfg and a wrapper in place of mm-ipod (stock binary kept as
-# mm-ipod.orig). The maneuver renderer is not ported yet, so the cluster maneuver tile stays
-# dormant (DisplayManagerMIB2High only arms it when /mnt/app/root/hooks/maneuver_render exists).
+# MHI2 (Tegra) TT install. Installs carplay_hook_mhi2_tt.jar onto the HMI bootclasspath and
+# the native parts that are on the card next to it:
+#   libcarplay_iap2_capture.so  the iAP2 capture, plus a route-guidance copy of iap2.cfg
+#   maneuver_render             the renderer in the cluster maneuver tile (+ flag_atlas.rgba);
+#                               DisplayManagerMIB2High arms the tile when it is installed
+# Either one puts a wrapper in place of mm-ipod (stock binary kept as mm-ipod.orig): it loads
+# the capture and starts the renderer. A part not on the card is removed from the unit.
 # Reversible: uninstall removes what was added and puts the stock mm-ipod back.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
 set -u
@@ -45,6 +47,8 @@ OFF=.carplay-off
 SBIN=/mnt/app/armle/usr/sbin
 HOOKS=/mnt/app/root/hooks
 LIB=libcarplay_iap2_capture.so
+RENDERER=maneuver_render
+ATLAS=flag_atlas.rgba
 STOCK_IAP2=${STOCK_IAP2:-/etc/mm/iap2.cfg}
 
 is_elf() {
@@ -74,15 +78,19 @@ native_check() {
     fi
 }
 
-native_install() {
-    mkdir -p "$HOOKS" || { echo "FAILED create $HOOKS"; return 1; }
-    t=$HOOKS/$LIB.carplay-new.$$
-    if ! { cp "$RES/$LIB" "$t" && chmod 755 "$t" && mv -f "$t" "$HOOKS/$LIB"; }; then
-        rm -f "$t"; echo "FAILED install $HOOKS/$LIB"; return 1
+# install_file <name> <mode>: card copy -> $HOOKS, staged then moved into place.
+install_file() {
+    t=$HOOKS/$1.carplay-new.$$
+    if ! { cp "$RES/$1" "$t" && chmod "$2" "$t" && mv -f "$t" "$HOOKS/$1"; }; then
+        rm -f "$t"; echo "FAILED install $HOOKS/$1"; return 1
     fi
-    echo "  $HOOKS/$LIB"
-    # The stock config plus the route-guidance message IDs; the wrapper uses it only
-    # with /mnt/app/carplay_tt_rgi.
+    echo "  $HOOKS/$1"
+}
+
+# The library and the stock config plus the route-guidance message IDs; the wrapper
+# uses the config only with /mnt/app/carplay_tt_rgi.
+install_capture() {
+    install_file "$LIB" 755 || return 1
     if grep -qi '^ *\[ident\]' "$STOCK_IAP2" 2>/dev/null; then
         rm -f "$HOOKS/iap2-rgi.cfg"
         echo "  note: $STOCK_IAP2 already has an [ident] section; route-guidance requests stay off"
@@ -96,6 +104,22 @@ native_install() {
         echo "  $HOOKS/iap2-rgi.cfg"
     else
         echo "  note: no $STOCK_IAP2; route-guidance requests stay off"
+    fi
+}
+
+native_install() {
+    mkdir -p "$HOOKS" || { echo "FAILED create $HOOKS"; return 1; }
+    if [ $HAVE_RENDERER = 1 ]; then
+        install_file "$RENDERER" 755 || return 1
+        if [ -f "$RES/$ATLAS" ]; then install_file "$ATLAS" 644 || return 1
+        else rm -f "$HOOKS/$ATLAS"; fi
+    else
+        rm -f "$HOOKS/$RENDERER" "$HOOKS/$ATLAS" || { echo "FAILED remove the renderer"; return 1; }
+    fi
+    if [ $HAVE_LIB = 1 ]; then
+        install_capture || return 1
+    else
+        rm -f "$HOOKS/$LIB" "$HOOKS/iap2-rgi.cfg" || { echo "FAILED remove the capture files"; return 1; }
     fi
     if [ "$IPOD_STATE" = stock ]; then
         t=$SBIN/mm-ipod.orig.carplay-new.$$
@@ -119,7 +143,8 @@ native_uninstall() {
         mv -f "$SBIN/mm-ipod.orig" "$SBIN/mm-ipod" || { echo "FAILED restore $SBIN/mm-ipod"; return 1; }
         echo "  restored the stock $SBIN/mm-ipod"
     fi
-    rm -f "$HOOKS/$LIB" "$HOOKS/iap2-rgi.cfg" || { echo "FAILED remove the capture files"; return 1; }
+    rm -f "$HOOKS/$LIB" "$HOOKS/iap2-rgi.cfg" "$HOOKS/$RENDERER" "$HOOKS/$ATLAS" ||
+        { echo "FAILED remove the native files"; return 1; }
 }
 
 # RCC EEPROM reads go through modifyE2P, which prints "0x<addr> <hex>" lines and can block
@@ -169,6 +194,7 @@ train_field() {   # $1 = field number (1 platform, 2 region, 3 brand+gen, 4 vers
 }
 
 echo "custom.sh: CarPlay (MHI2 TT) $ACTION"
+[ -r "$RES/VERSION" ] && echo "  Version: $(cat "$RES/VERSION")"
 
 case $ACTION in
 install)
@@ -188,8 +214,10 @@ install)
     fi
     [ -d "$JARS" ] || { echo "FAILED: no HMI jars dir at $JARS"; exit 1; }
     [ -f "$RES/$JAR" ] || { echo "FAILED: $JAR not on the card (copy mod/ again)"; exit 1; }
+    HAVE_LIB=0; [ -f "$RES/$LIB" ] && HAVE_LIB=1
+    HAVE_RENDERER=0; [ -f "$RES/$RENDERER" ] && HAVE_RENDERER=1
     NATIVE=0
-    if [ -f "$RES/$LIB" ]; then
+    if [ $HAVE_LIB = 1 ] || [ $HAVE_RENDERER = 1 ]; then
         native_check || exit 1
         NATIVE=1
     fi
@@ -252,13 +280,14 @@ install)
     trap - EXIT HUP INT TERM
     echo "  $DEST"
     if [ $NATIVE = 1 ]; then
-        native_install || { sync; echo "FAILED: the jar is installed, the iAP2 capture is not"; exit 1; }
+        native_install || { sync; echo "FAILED: the jar is installed, the native parts are not"; exit 1; }
     else
-        echo "  no $LIB on the card: iAP2 capture not installed"
+        echo "  no $LIB or $RENDERER on the card: native parts not installed"
+        native_uninstall || { sync; echo "FAILED: the jar is installed, the old native parts remain"; exit 1; }
     fi
     sync
     echo "DONE (install). Reboot the HU to load."
-    echo "Note: the cluster maneuver tile stays off until the renderer is installed;"
+    [ $HAVE_RENDERER = 1 ] || echo "Note: the cluster maneuver tile stays off until the renderer is installed."
     echo "      'touch /mnt/app/carplay_tt_nokdk' disables the tile layer entirely."
     ;;
 uninstall)
