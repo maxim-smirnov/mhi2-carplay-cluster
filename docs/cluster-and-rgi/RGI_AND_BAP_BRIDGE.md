@@ -64,7 +64,18 @@ updates the subscription state (which must stay in wire order with the Identify
 builder) and queues the frame. One worker thread parses it, updates the route
 caches and writes the bus; a full queue (64 frames) drops new frames instead of
 blocking the driver. The TT card starts `mm-ipod` through a wrapper that
-preloads the library; see [iAP2 capture](../build-and-deploy/DEPLOY_AND_RELEASE.md#iap2-capture). `[code]`
+preloads the library and starts the renderer; see
+[at run time](../build-and-deploy/DEPLOY_AND_RELEASE.md#at-run-time). `[code]`
+
+The TT renderer is the shared `maneuver_render` with an OpenKODE window layer
+(`maneuver_render/platform_kd.c`) instead of QNX Screen. The TT displaymanager is
+an NVIDIA OpenKODE GUI manager that composes every client window and takes the
+displayable id from the window caption, as the stock `libdisplayinit.so` does:
+`kdInitializeNV`, `kdCreateWindow`, caption `"98"`, size 328×181,
+`kdRealizeWindow`, then an EGL surface. Shaders compile at runtime (`libGLESv2`
+loads NVIDIA's `libcgdrv.so`); the driver has no `GL_OES_get_program_binary`,
+so the program cache always compiles. Whether the displaymanager composes the
+window over the tile, and the shaders compile, is checked on the car. `[code]` / `[open]`
 
 On G24, `TtKdkTile` adds renderer window 98 above the stock maneuver tile
 (displayable 20) and mirrors its crop, position and opacity while CarPlay
@@ -87,8 +98,8 @@ removing it resumes subscription. QNX send/reply timeouts are armed, but a serve
 can defer them: a stuck worker blocks further sends while capture and the bus
 continue. Reset and shutdown never wait for that worker. `[code]`
 
-Identify acceptance, raw IPC and reconnect behavior still need on-unit testing.
-OpenKODE rendering and native installation remain unfinished. See [build and tests](../build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds)
+Identify acceptance, raw IPC, reconnect behavior and the renderer window still
+need on-unit testing. See [build and tests](../build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds)
 and [installation](../build-and-deploy/DEPLOY_AND_RELEASE.md#audi-tt-installation).
 
 ## 🔧 Slot mapping and LRU

@@ -6,81 +6,74 @@
 
 ## Audi TT installation
 
-The TT card installs `carplay_hook_mhi2_tt.jar` and, when it is on the card,
-the iAP2 capture ([below](#iap2-capture)). The renderer is still in
-development; the tile stays dormant without it. Build and stage the jar:
+The TT card installs `carplay_hook_mhi2_tt.jar`, the iAP2 capture
+(`libcarplay_iap2_capture.so`) and the maneuver renderer (`maneuver_render`).
+Build all three and write both cards:
 
 ```sh
-./scripts/build_java.sh
-cp build/carplay_hook_mhi2_tt.jar install_MoreIncredibleBash_mhi2_tt/mod/carplay/
+JXE2JAR=/path/to/jxe2jar QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/prepare_mhi2_tt_install.sh
 ```
 
-Copy the `mod/` directory from `install_MoreIncredibleBash_mhi2_tt/` to an
-empty FAT32 card. Run **GEM → M.I.B. → Advanced Settings → Run Custom Script**
-(or **Run individual script** on older M.I.B. versions). The script reads the
-platform train from E2P, or from the RCC's
-`/mnt/efs-persist/SWDL/CachedTrain.txt` when E2P gives nothing, and accepts
-only MHI2 AU43x. The train check still needs an on-unit test.
+This writes `build/install_mhi2_tt/mod/` and `build/uninstall_mhi2_tt/mod/`, each
+with a zip next to it. `SKIP_BUILD=1` reuses what `build/` holds; `NO_CAPTURE=1`
+or `NO_RENDERER=1` leaves that part off the card. The install card carries a
+`VERSION` (printed by the installer) and `SHA256SUMS`.
 
-Before changing anything it lists every `*.jar` and `*.zip` under
-`/mnt/app/eso/hmi/lsd/jars/`, which `lsd.sh` all puts on the HMI classpath. On a
-jar that is neither stock MU1339 nor one it knows, it stops: another mod may
-replace the same stock classes. If you know the jars are harmless, put an empty
-`IGNORE_CONFLICTS` file in `mod/carplay/` (or run with `IGNORE_CONFLICTS=1`).
+### Install
 
-It then stages the jar, renames the MHI2Q jars of this project and M.I.B.'s
-NavActiveIgnore to `*.carplay-off` (lsd.sh does not load those) and activates
-the TT jar. If activation fails, the renamed jars are switched back on. A full
-restart loads the jar. `/mnt/app/carplay_tt_nokdk` disables the tile layer when
-present.
+Unplug the phone, then copy `mod/` to the root of an empty FAT32 card. Run
+**GEM → M.I.B. → Advanced Settings → Run Custom Script** (or **Run individual
+script** on older M.I.B. versions), read the log on screen, and restart the
+unit fully. Before changing anything the installer:
 
-For removal, copy `uninstall_MoreIncredibleBash_mhi2_tt/mod/` to the card and
-run it the same way. It removes the TT jar and renames the `*.carplay-off` jars
-back; a full restart unloads it.
-
-The development config helper writes a separate file, preserving existing
-sections and message IDs:
-
-```sh
-python3 scripts/prepare_mhi2_iap2_config.py /path/to/iap2.cfg build/iap2-rgi.cfg
-```
-
-It adds receive IDs `0x5201,0x5202,0x5204` and send IDs `0x5200,0x5203` under
-`[ident]`, refusing ambiguous input or an existing output. The driver's
-64-ID limit includes built-in IDs; the helper can bound custom IDs only.
-Advertising these IDs alone does not subscribe to guidance.
-
-### iAP2 capture
-
-To install the capture too, stage the library next to the jar:
-
-```sh
-QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_capture.sh
-cp build/mhi2_tt/libcarplay_iap2_capture.so install_MoreIncredibleBash_mhi2_tt/mod/carplay/
-```
-
-Unplug the phone before running the card: `mm-ipod` runs while a phone is
-connected, and its file is replaced. With the library on the card the
-installer:
-
+- reads the platform train from E2P, or from the RCC's
+  `/mnt/efs-persist/SWDL/CachedTrain.txt` when E2P gives nothing, and accepts
+  only MHI2 AU43x;
+- lists every `*.jar` and `*.zip` under `/mnt/app/eso/hmi/lsd/jars/`, which
+  `lsd.sh` all puts on the HMI classpath, and stops on one that is neither stock
+  MU1339 nor known: another mod may replace the same stock classes. If you know
+  they are harmless, put an empty `IGNORE_CONFLICTS` file in `mod/carplay/` (or
+  run with `IGNORE_CONFLICTS=1`);
 - checks that `/mnt/app/armle/usr/sbin/mm-ipod` is the stock binary or this
   card's wrapper. On anything else, or a stock binary with an `mm-ipod.orig`
-  already next to it, it stops before changing anything;
-- copies the library to `/mnt/app/root/hooks/`;
-- writes `/mnt/app/root/hooks/iap2-rgi.cfg`: the stock `/etc/mm/iap2.cfg`
-  plus an `[ident]` section with receive IDs `0x5201,0x5202,0x5204` and send
-  IDs `0x5200,0x5203`. If the stock file already has `[ident]`, it writes none
-  and route-guidance requests stay off;
-- keeps the stock binary as `mm-ipod.orig` and puts
-  `mod/mm-ipod-wrapper.sh` in its place.
+  already next to it, it stops.
 
-`usblauncher` starts `mm-ipod` on every phone plug. The wrapper runs
-`mm-ipod.orig` with the same arguments, the library in `LD_PRELOAD` and
-`MHI2_MM_IPOD_CAPTURE=1`. Two marker files change that, from the next plug on:
+It then renames the MHI2Q jars of this project and M.I.B.'s NavActiveIgnore to
+`*.carplay-off` (lsd.sh does not load those) and activates the TT jar; if that
+fails, the renamed jars are switched back on. Then the native parts that are on
+the card; one that is not on the card is removed from the unit:
+
+- `/mnt/app/root/hooks/libcarplay_iap2_capture.so`, and
+  `/mnt/app/root/hooks/iap2-rgi.cfg`: the stock `/etc/mm/iap2.cfg` plus an
+  `[ident]` section with receive IDs `0x5201,0x5202,0x5204` and send IDs
+  `0x5200,0x5203`. If the stock file already has `[ident]`, it writes none and
+  route-guidance requests stay off;
+- `/mnt/app/root/hooks/maneuver_render` and `flag_atlas.rgba`;
+- the stock binary kept as `mm-ipod.orig` and `mod/mm-ipod-wrapper.sh` in its
+  place. If the wrapper cannot be put in place, the stock binary stays.
+
+With no native part on the card the stock `mm-ipod` comes back.
+
+### At run time
+
+`usblauncher` starts `mm-ipod` on every phone plug. The wrapper starts the
+renderer once (it then keeps running; the pid is in
+`/tmp/carplay_maneuver_render.pid`) with its own environment: no capture
+variables and the `startup.sh` library path, since `libGLESv2` loads NVIDIA's
+shader compiler from `/mnt/app/root/lib-target`. Then it runs `mm-ipod.orig`
+with the same arguments, the library in `LD_PRELOAD` and
+`MHI2_MM_IPOD_CAPTURE=1`. `DisplayManagerMIB2High` arms the tile layer at HMI
+start when `maneuver_render` is installed, so the tile needs the restart after
+the install.
+
+Marker files, read from the next phone plug on (`carplay_tt_nokdk` at HMI
+start):
 
 | Marker | Effect |
 |---|---|
 | `/mnt/app/carplay_tt_nocapture` | run the stock `mm-ipod` as it is |
+| `/mnt/app/carplay_tt_norender` | do not start the renderer |
+| `/mnt/app/carplay_tt_nokdk` | leave the stock maneuver tile alone (no tile layer) |
 | `/mnt/app/carplay_tt_rgi` | also request route guidance: `MHI2_RGI_SUBSCRIBE=1`, `MHI2_IAP2_DEVICE=/dev/ipod0` and `config=` pointed at `iap2-rgi.cfg` |
 | `/mnt/app/carplay_tt_norgi` | while requesting, send stop on the next timer tick; remove it to request again |
 
@@ -88,26 +81,50 @@ Requests are off by default; passive capture comes first on the car. The CarLife
 config is never changed. `/dev/ipod0` is `mm-ipod`'s default node for the first
 device (`/dev/ipod#`); check it on the unit.
 
-The capture log is `/tmp/carplay_mm_ipod.log`; the common `carplay_verbose`
-marker enables INFO. Missing message IDs, insufficient Identify capacity or an
-unmatched Identify table leave requests off. The hook waits for both
+Logs: `/tmp/carplay_mm_ipod.log` for the capture (the common `carplay_verbose`
+marker enables INFO) and `/tmp/maneuver_render.log` for the renderer, with the
+previous run in `.log.1`. Missing message IDs, insufficient Identify capacity or
+an unmatched Identify table leave requests off. The hook waits for both
 authentication and Identify acceptance before requesting updates. Sends run one
-at a time on their own thread. A stalled request is logged after two seconds;
+at a time on their own thread; a stalled request is logged after two seconds and
 further requests wait for it while capture continues. Shutdown sends no
 messages.
 
-Uninstall puts the stock binary back from `mm-ipod.orig` and removes the
-library and `iap2-rgi.cfg`. If CarPlay does not start after the install,
-`touch /mnt/app/carplay_tt_nocapture` and replug the phone, or restore the
-binary by hand:
+### Uninstall and recovery
+
+Copy `build/uninstall_mhi2_tt/mod/` to the card and run it the same way. It puts
+the stock `mm-ipod` back from `mm-ipod.orig`, removes the jar, the capture files
+and the renderer, and renames the `*.carplay-off` jars back; a full restart
+unloads the jar.
+
+If CarPlay does not start after the install, `touch
+/mnt/app/carplay_tt_nocapture` and replug the phone, or restore the binary by
+hand:
 
 ```sh
 mount -uw /mnt/app
 cp /mnt/app/armle/usr/sbin/mm-ipod.orig /mnt/app/armle/usr/sbin/mm-ipod
 ```
 
+If the HMI does not come up, delete
+`/mnt/app/eso/hmi/lsd/jars/carplay_hook_mhi2_tt.jar` over telnet and restart.
+
+### Config helper
+
+`scripts/prepare_mhi2_iap2_config.py` writes the same route-guidance config on
+the host, preserving existing sections and message IDs, for an `iap2.cfg` that
+already has an `[ident]` section:
+
+```sh
+python3 scripts/prepare_mhi2_iap2_config.py /path/to/iap2.cfg build/iap2-rgi.cfg
+```
+
+It refuses ambiguous input or an existing output. The driver's 64-ID limit
+includes built-in IDs; the helper can bound custom IDs only.
+
 Still to check on the car: the wrapper starts from `usblauncher`, the hook
-loads into `mm-ipod`, Identify acceptance, route/maneuver/lane traffic,
+loads into `mm-ipod`, the displaymanager composes window "98" over the tile,
+shader compilation, Identify acceptance, route/maneuver/lane traffic,
 stop/resume and phone reconnect.
 
 ## 📦 Builds emit binaries, not releases

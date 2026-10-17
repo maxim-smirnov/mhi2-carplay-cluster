@@ -171,7 +171,11 @@ its location. Keep this local input outside version control. Without it,
 ./scripts/build_java.sh
 ./scripts/audit_java_variants.sh
 QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_capture.sh
+QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_renderer.sh
 ```
+
+`scripts/prepare_mhi2_tt_install.sh` runs all of these and writes the install and
+uninstall cards; see [TT installation](DEPLOY_AND_RELEASE.md#audi-tt-installation).
 
 `java_patch_mhi2_tt/` overlays the shared `java_patch/` sources, like the CN
 variant: remove entries in `remove.txt`, copy `src/`, apply patches with
@@ -183,14 +187,22 @@ The native build produces `build/mhi2_tt/libcarplay_iap2_capture.so`. It reuses
 the shared RGD parser, cache and TCP bus. The build checks unresolved symbols,
 the two exported entry points, TLS and unwanted platform dependencies.
 Capture is passive by default; Identify advertisement and start/stop negotiation
-require explicit opt-in. Target runtime validation remains pending. The current [TT installer](DEPLOY_AND_RELEASE.md#audi-tt-installation)
-ships the Java jar only.
+require explicit opt-in. Target runtime validation remains pending.
+
+`build_mhi2_renderer.sh` builds `build/mhi2_tt/maneuver_render`: the shared
+renderer sources and scene engine with `platform_kd.c` (`-DPLATFORM_KD`) in place
+of `platform_qnx.c` and `cluster_surface.c`. The SDP's GL libraries are named
+`*.so.1`, the unit's NVIDIA ones `libEGL.so`, `libGLESv2.so` and `libKD.so`, so
+it links import stubs with the unit's names, passed by path because the SDP's
+own `libKD.so` would win a `-l` search. The build fails on any other library
+dependency.
 
 Host checks:
 
 ```sh
 bash scripts/test_mhi2_tt_tile.sh
 python3 -I tests/test_mhi2_tt_installer.py
+python3 -I tests/test_mhi2_tt_package.py
 python3 -I tests/test_mhi2_capture.py
 python3 -I tests/test_mhi2_subscription.py
 python3 -I tests/test_mhi2_iap2_config.py
