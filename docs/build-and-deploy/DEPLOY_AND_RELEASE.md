@@ -18,13 +18,25 @@ cp build/carplay_hook_mhi2_tt.jar install_MoreIncredibleBash_mhi2_tt/mod/carplay
 Copy the `mod/` directory from `install_MoreIncredibleBash_mhi2_tt/` to an
 empty FAT32 card. Run **GEM → M.I.B. → Advanced Settings → Run Custom Script**
 (or **Run individual script** on older M.I.B. versions). The script reads the
-platform train from E2P, accepts only MHI2 AU43x, stages the jar, removes
-conflicting project jars and NavActiveIgnore, then activates the TT jar.
-The E2P gate still needs an on-unit check. A full restart loads the jar.
-`/mnt/app/carplay_tt_nokdk` disables the tile layer when present.
+platform train from E2P, or from the RCC's
+`/mnt/efs-persist/SWDL/CachedTrain.txt` when E2P gives nothing, and accepts
+only MHI2 AU43x. The train check still needs an on-unit test.
+
+Before changing anything it lists every `*.jar` and `*.zip` under
+`/mnt/app/eso/hmi/lsd/jars/`, which `lsd.sh` all puts on the HMI classpath. On a
+jar that is neither stock MU1339 nor one it knows, it stops: another mod may
+replace the same stock classes. If you know the jars are harmless, put an empty
+`IGNORE_CONFLICTS` file in `mod/carplay/` (or run with `IGNORE_CONFLICTS=1`).
+
+It then stages the jar, renames the MHI2Q jars of this project and M.I.B.'s
+NavActiveIgnore to `*.carplay-off` (lsd.sh does not load those) and activates
+the TT jar. If activation fails, the renamed jars are switched back on. A full
+restart loads the jar. `/mnt/app/carplay_tt_nokdk` disables the tile layer when
+present.
 
 For removal, copy `uninstall_MoreIncredibleBash_mhi2_tt/mod/` to the card and
-run it the same way. It removes the TT jar; a full restart unloads it.
+run it the same way. It removes the TT jar and renames the `*.carplay-off` jars
+back; a full restart unloads it.
 
 The development config helper writes a separate file, preserving existing
 sections and message IDs:

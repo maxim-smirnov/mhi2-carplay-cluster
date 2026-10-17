@@ -30,6 +30,17 @@ JARS=/mnt/app/eso/hmi/lsd/jars
 JAR=carplay_hook_mhi2_tt.jar
 DEST=$JARS/$JAR
 
+# lsd.sh puts every *.jar and *.zip under this dir (subdirs too) on j9's bootclasspath.
+# The stock MU1339 files:
+STOCK_JARS="AppDevelopment.jar DevelopmentStubEvo.jar RemoteHMI-Libs-Ext.jar diag.jar
+    lang_data.zip locale.zip xEventRecorder.jar xEventRecorderEvo.jar xTcpKeyPanel.jar xTcpLog.jar"
+# Jars that replace the same HMI classes: the MHI2Q variants of this project and M.I.B.'s
+# NavActiveIgnore (it replaces org.dsi.ifc.carplay.AppState, which the cluster lifecycle
+# relies on). Install renames them to *.carplay-off, which lsd.sh does not load; uninstall
+# renames them back.
+OFF_JARS="carplay_hook.jar carplay_hook_cn.jar NavActiveIgnore.jar navignore_audi.jar navignore_vw.jar"
+OFF=.carplay-off
+
 # RCC EEPROM reads go through modifyE2P, which prints "0x<addr> <hex>" lines and can block
 # until the RCC E2P service is up, so each read runs with a 10 s limit.
 e2p_bytes() {
@@ -53,13 +64,22 @@ e2p_bytes() {
 # Platform train from E2P, read like M.I.B. (modifyE2P r 3A0 19):
 # platform _ region _ brand(AU=Audi)+generation _ version.
 E2P_READ=${E2P_READ:-"on -f rcc /usr/apps/modifyE2P r 3A0 19"}
+# If E2P gives nothing, fall back to the train the RCC caches for SWDL, as M.I.B. does.
+CACHED_TRAIN=${CACHED_TRAIN:-/net/rcc/mnt/efs-persist/SWDL/CachedTrain.txt}
 read_train() {
     TRAIN=
+    TRAIN_SRC=E2P
     for b in $(e2p_bytes "$E2P_READ"); do
         d=$((16#$b))
         [ $d -ge 32 ] && [ $d -lt 127 ] || continue
         TRAIN=$TRAIN$(printf "\\$((d/64))$((d/8%8))$((d%8))")
     done
+    if [ -z "$TRAIN" ] && [ -r "$CACHED_TRAIN" ]; then
+        line=
+        read -r line < "$CACHED_TRAIN"
+        TRAIN=${line%%[!A-Za-z0-9_]*}
+        TRAIN_SRC=$CACHED_TRAIN
+    fi
 }
 train_field() {   # $1 = field number (1 platform, 2 region, 3 brand+gen, 4 version)
     t=$TRAIN; i=1
@@ -73,11 +93,11 @@ case $ACTION in
 install)
     read_train
     if [ -z "$TRAIN" ]; then
-        echo "FAILED: could not read the platform train from E2P - nothing was changed"
+        echo "FAILED: could not read the platform train (E2P, $CACHED_TRAIN) - nothing was changed"
         exit 1
     fi
     brand=$(train_field 3); gen=${brand#??}; brand=${brand%"$gen"}
-    echo "  Train: $TRAIN (platform $(train_field 1), region $(train_field 2), brand $brand, gen $gen)"
+    echo "  Train: $TRAIN from $TRAIN_SRC (platform $(train_field 1), region $(train_field 2), brand $brand, gen $gen)"
     # The jar replaces whole stock HMI classes of the Audi TT 8S (MHI2 AU43x, MU1339 line).
     # Only the supported platform may load these replacement HMI classes.
     if [ "$(train_field 1)" != MHI2 ] || [ "$brand" != AU ] || [ "$gen" != 43x ]; then
@@ -88,28 +108,61 @@ install)
     [ -d "$JARS" ] || { echo "FAILED: no HMI jars dir at $JARS"; exit 1; }
     [ -f "$RES/$JAR" ] || { echo "FAILED: $JAR not on the card (copy mod/ again)"; exit 1; }
 
+    # Another mod's jar may replace the same stock classes; two versions of one class can
+    # keep the HMI from starting. Stop on anything unknown before changing anything.
+    unknown=0
+    list=/tmp/carplay_jars.$$
+    find "$JARS" -name '*.jar' -or -name '*.zip' > "$list" 2>/dev/null
+    while IFS= read -r path; do
+        name=${path#"$JARS"/}
+        known=0
+        case $name in
+        */*) ;;
+        "$JAR"|"._$JAR") known=1 ;;
+        *) for j in $STOCK_JARS $OFF_JARS; do [ "$name" = "$j" ] && known=1; done ;;
+        esac
+        if [ $known = 0 ]; then
+            echo "  unknown: $path"
+            unknown=1
+        fi
+    done < "$list"
+    rm -f "$list"
+    if [ $unknown = 1 ]; then
+        if [ "${IGNORE_CONFLICTS:-0}" = 1 ] || [ -e "$RES/IGNORE_CONFLICTS" ]; then
+            echo "  IGNORE_CONFLICTS set: installing next to the unknown jars"
+        else
+            echo "FAILED: unknown jars on the HMI classpath - nothing was changed"
+            echo "        remove the other mod first, or put an empty IGNORE_CONFLICTS file"
+            echo "        in mod/carplay/ if you know they are harmless"
+            exit 1
+        fi
+    fi
+
     echo "Remounting app read-write..."
     mount -uw /mnt/app 2>/dev/null || { echo "FAILED remount app"; exit 1; }
     tmp=$DEST.carplay-new.$$
     cp "$RES/$JAR" "$tmp" || { echo "FAILED copy $tmp"; rm -f "$tmp"; exit 1; }
     chmod 644 "$tmp" || { echo "FAILED chmod $tmp"; rm -f "$tmp"; exit 1; }
-    trap 'rm -f "$tmp"' EXIT
+    # On any failure from here on: drop the staged copy, switch the renamed jars back on.
+    switched=
+    undo() {
+        rm -f "$tmp"
+        for j in $switched; do mv -f "$JARS/$j$OFF" "$JARS/$j" && echo "  restored $JARS/$j"; done
+    }
+    trap undo EXIT
     trap 'exit 1' HUP INT TERM
 
-    # lsd.sh puts every *.jar and *.zip in this dir on j9's bootclasspath, so only our one
-    # variant may stay. Remove the MHI2Q variants of this project and M.I.B.'s NavActiveIgnore
-    # (it replaces org.dsi.ifc.carplay.AppState, which the cluster lifecycle relies on). None
-    # of these has a stock backup - they are added files - so they are simply deleted.
-    for j in carplay_hook.jar carplay_hook_cn.jar NavActiveIgnore.jar navignore_audi.jar navignore_vw.jar; do
+    for j in $OFF_JARS; do
         if [ -e "$JARS/$j" ]; then
-            rm -f "$JARS/$j" || { echo "FAILED remove $JARS/$j"; exit 1; }
-            echo "  removed $JARS/$j"
+            mv -f "$JARS/$j" "$JARS/$j$OFF" || { echo "FAILED switch off $JARS/$j"; exit 1; }
+            switched="$switched $j"
+            echo "  switched off $JARS/$j (now $j$OFF)"
         fi
     done
     # AppleDouble junk from a Mac-written card would also land on the bootclasspath.
     rm -f "$JARS/._$JAR"
 
-    mv -f "$tmp" "$DEST" || { echo "FAILED activate $DEST"; rm -f "$tmp"; exit 1; }
+    mv -f "$tmp" "$DEST" || { echo "FAILED activate $DEST"; exit 1; }
     trap - EXIT HUP INT TERM
     echo "  $DEST"
     sync
@@ -121,6 +174,12 @@ uninstall)
     mount -uw /mnt/app 2>/dev/null || { echo "FAILED remount app"; exit 1; }
     rm -f "$DEST" "$JARS/._$JAR" || { echo "FAILED remove $DEST"; exit 1; }
     echo "  removed $DEST"
+    for j in $OFF_JARS; do
+        if [ -e "$JARS/$j$OFF" ] && [ ! -e "$JARS/$j" ]; then
+            mv -f "$JARS/$j$OFF" "$JARS/$j" || { echo "FAILED switch on $JARS/$j"; exit 1; }
+            echo "  switched $JARS/$j back on"
+        fi
+    done
     sync
     echo "DONE (uninstall). Reboot the HU."
     ;;

@@ -1,6 +1,7 @@
 #!/bin/sh
 # M.I.B. -> Advanced Settings -> Run Custom Script.  QNX 6.5 /bin/sh is ksh.
-# Self-contained MHI2 TT uninstaller: removes the one jar we added. Idempotent.
+# Self-contained MHI2 TT uninstaller: removes the one jar we added and switches back on the
+# jars the install renamed to *.carplay-off. Idempotent.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
 set -u
 PATH=/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin
@@ -17,6 +18,9 @@ fi
 
 JARS=/mnt/app/eso/hmi/lsd/jars
 JAR=carplay_hook_mhi2_tt.jar
+# Keep in step with OFF_JARS in the installer.
+OFF_JARS="carplay_hook.jar carplay_hook_cn.jar NavActiveIgnore.jar navignore_audi.jar navignore_vw.jar"
+OFF=.carplay-off
 
 echo "custom.sh: CarPlay (MHI2 TT) uninstall"
 echo "Remounting app read-write..."
@@ -28,5 +32,11 @@ if [ -e "$JARS/$JAR" ]; then
 else
     echo "  nothing to remove"
 fi
+for j in $OFF_JARS; do
+    if [ -e "$JARS/$j$OFF" ] && [ ! -e "$JARS/$j" ]; then
+        mv -f "$JARS/$j$OFF" "$JARS/$j" || { echo "FAILED switch on $JARS/$j"; exit 1; }
+        echo "  switched $JARS/$j back on"
+    fi
+done
 sync
 echo "DONE (uninstall). Reboot the HU."
