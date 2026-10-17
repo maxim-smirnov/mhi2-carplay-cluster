@@ -43,7 +43,21 @@ Native launch integration must apply `LD_PRELOAD` for
 `mm-ipod` service, preserving its arguments. The capture is disabled in
 other processes and for unmatched driver layouts. Its log is
 `/tmp/carplay_mm_ipod.log`; the common `carplay_verbose` marker enables INFO.
-No native files or configuration are installed by the TT card yet.
+To opt into negotiation, also set `MHI2_RGI_SUBSCRIBE=1` and
+`MHI2_IAP2_DEVICE` to the active phone's resource-manager node (for example,
+`/dev/ipod0`; verify the node on the unit). Use the prepared message-ID config
+for that service. Missing message IDs, insufficient Identify capacity, or an
+unmatched Identify table leave subscription disabled. The hook waits for both
+authentication and Identify acceptance before requesting updates.
+
+Create `/mnt/app/carplay_tt_norgi` to request stop on the next timer tick;
+remove it to request updates again. Sends run one at a time. A stalled driver
+request is logged after two seconds, but QNX may defer its timeout; further
+subscription attempts wait for it while receive capture continues. Shutdown
+sends no messages. These paths still require target validation: confirm Identify
+acceptance, route/maneuver/lane traffic, stop/resume, and phone reconnect before
+integrating native startup. No native files or configuration are installed by
+the TT card yet.
 
 ## 📦 Builds emit binaries, not releases
 

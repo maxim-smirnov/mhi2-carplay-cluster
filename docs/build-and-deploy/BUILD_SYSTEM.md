@@ -32,7 +32,7 @@ The BSP client libraries (`libscreen`, `libEGL`, `libGLESv2`, `libOmxCore`) expo
 | Script | Input | Output | Notes |
 |---|---|---|---|
 | `scripts/build_hook.sh` | `hook/`, `apac_decoder/` | `build/unprotected/libcarplay_hook.so` (+ `libcarplay_apac.so`) | It takes no arguments, sets `OUTDIR_REL=build/unprotected` and calls the shared core. |
-| `scripts/build_mhi2_capture.sh` | `hook/mhi2/`, shared RGD and bus | `build/mhi2_tt/libcarplay_iap2_capture.so` | Experimental TT passive capture; see [TT builds](#audi-tt-builds). |
+| `scripts/build_mhi2_capture.sh` | `hook/mhi2/`, shared RGD and bus | `build/mhi2_tt/libcarplay_iap2_capture.so` | Experimental TT capture/subscription; see [TT builds](#audi-tt-builds). |
 | `scripts/build_hook_common.sh` | — | — | The one shared compile+verify core, `carplay_build_hook()`, sourced by the hook build scripts. |
 | `scripts/build_java.sh` | `java_patch/` (+ `java_patch_cn/*.patch`) + `java_resources/` | `build/carplay_hook.jar` (US/EU) + `build/carplay_hook_cn.jar` (CN), each with a `-build.json` receipt | Targets Foundation 1.1 with `-source 1.4 -target 1.4`. It takes no arguments. |
 | `scripts/build_renderers.sh [grid]` | `maneuver_render/`, `altscreen_render/`, `common/` | `build/maneuver_render`, `build/altscreen_render` (+ `build/libmaneuver_scene.a`) | The `grid` argument adds `-DCR_DEBUG_GRID` to the maneuver build. |
@@ -182,8 +182,8 @@ The TT omits the UpMix sound-menu row and uses the stock maneuver tile; see
 The native build produces `build/mhi2_tt/libcarplay_iap2_capture.so`. It reuses
 the shared RGD parser, cache and TCP bus. The build checks unresolved symbols,
 the two exported entry points, TLS and unwanted platform dependencies.
-This is a passive capture prototype; request negotiation and target runtime
-validation remain pending. The current [TT installer](DEPLOY_AND_RELEASE.md#audi-tt-installation)
+Capture is passive by default; Identify advertisement and start/stop negotiation
+require explicit opt-in. Target runtime validation remains pending. The current [TT installer](DEPLOY_AND_RELEASE.md#audi-tt-installation)
 ships the Java jar only.
 
 Host checks:
@@ -192,13 +192,17 @@ Host checks:
 bash scripts/test_mhi2_tt_tile.sh
 python3 -I tests/test_mhi2_tt_installer.py
 python3 -I tests/test_mhi2_capture.py
+python3 -I tests/test_mhi2_subscription.py
 python3 -I tests/test_mhi2_iap2_config.py
 # Optional: ARM binutils and Python unicorn
 python3 tests/test_mhi2_trampoline.py
 ```
 
 The capture test uses the real parser and TCP bus under ASan/UBSan, including
-reconnect, state resets and malformed input. The optional ARM test checks
+reconnect, state resets and malformed input. Subscription tests cover Identify
+capacity and message-list checks, start/stop bytes, retries, stale completions,
+blocked-send reset/shutdown, and the raw IPC header and timeout error paths.
+The optional ARM test checks
 register preservation, stack alignment and continuation through the trampoline.
 
 ## 📊 The renderers

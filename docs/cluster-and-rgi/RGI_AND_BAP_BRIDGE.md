@@ -65,9 +65,23 @@ guides. `ClusterKDKHandlerImpl` makes the stock HMI show the tile only when
 that renderer layer is installed. `ClusterLayerController.maneuverViewport()`
 uses the tile's visible area. The UpMix sound-menu row is omitted. `[code]`
 
-This remains a passive prototype: it does not send `0x5200`/`0x5203` or add
-Identify components. Request negotiation, OpenKODE rendering and native
-installation remain unfinished. See [build and tests](../build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds)
+Capture is passive by default. With subscription enabled, the hook wraps the
+last Identify builder through a private copy of its verified function table.
+It adds route-guidance component `0x001E` within the existing packet capacity,
+only if both required message lists are present, or reuses an existing component
+identifier. Authentication and Identify acceptance gate `0x5200`; rejection
+invalidates the session. New authentication/Identify restarts negotiation, and
+completions from an earlier generation cannot reactivate its state. `[code]`
+
+A single detached worker sends raw messages through the selected `/dev/ipod*`
+resource manager. Start retries back off from two to ten seconds until a valid
+route-guidance response arrives. The `carplay_tt_norgi` marker requests `0x5203`;
+removing it resumes subscription. QNX send/reply timeouts are armed, but a server
+can defer them: a stuck worker blocks further sends while capture and the bus
+continue. Reset and shutdown never wait for that worker. `[code]`
+
+Identify acceptance, raw IPC and reconnect behavior still need on-unit testing.
+OpenKODE rendering and native installation remain unfinished. See [build and tests](../build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds)
 and [installation](../build-and-deploy/DEPLOY_AND_RELEASE.md#audi-tt-installation).
 
 ## 🔧 Slot mapping and LRU

@@ -192,6 +192,9 @@ python3 -I tests/test_mhi2_tt_installer.py
 printf '%-32s ' mhi2_capture_test
 python3 -I tests/test_mhi2_capture.py
 
+printf '%-32s ' mhi2_subscription_test
+python3 -I tests/test_mhi2_subscription.py
+
 printf '%-32s ' mhi2_iap2_config_test
 python3 -I tests/test_mhi2_iap2_config.py
 

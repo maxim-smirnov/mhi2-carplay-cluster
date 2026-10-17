@@ -148,7 +148,6 @@ static void write_bus_snapshot_from_cache(int extra_slot, const rgd_maneuver_t* 
 static void write_slot_data_keys(bus_text_builder_t* b, unsigned slot, const rgd_maneuver_t* man);
 static void write_lane_data_keys(bus_text_builder_t* b, unsigned slot, const rgd_lane_guidance_t* lane);
 static void write_lane_clear_keys(bus_text_builder_t* b, unsigned slot);
-static void rgd_lazy_init(void);
 
 static void rgd_update_cache_reset(void) {
     memset(&g_rgd.update_cache, 0, sizeof(g_rgd.update_cache));
@@ -1049,7 +1048,7 @@ static void rgd_mark_first_response(uint16_t msgid) {
 
 /* Message handler - incoming 0x5201/0x5202/0x5204 */
 static bool rgd_message_handler(hook_context_t* ctx, const iap2_frame_t* frame) {
-    rgd_lazy_init();  /* Ensure bus/session state is ready */
+    rgd_init();  /* Ensure bus/session state is ready */
 
     if (frame->msgid == IAP2_MSG_ROUTE_GUIDANCE_UPDATE) {
 #if RGD_TRACE_RAW_FULL
@@ -1207,7 +1206,7 @@ static void rgd_transport_handler(hook_context_t* ctx, uint16_t msgid) {
 
 /* Identify patcher */
 static size_t rgd_identify_patcher(hook_context_t* ctx, uint8_t* buf, size_t len, size_t max_len) {
-    rgd_lazy_init();  /* Ensure initialized */
+    rgd_init();  /* Ensure initialized */
     if (!buf || len < 6) return len;
 
     uint16_t existing_len = 0;
@@ -1375,7 +1374,7 @@ void rgd_periodic_tick(void) {
 
 /* Called lazily on first message — now only used to mark initialization
  * boundary and (re)publish the cleared snapshot over the bus. */
-static void rgd_lazy_init(void) {
+void rgd_init(void) {
     static bool initialized = false;
     if (initialized) return;
     initialized = true;

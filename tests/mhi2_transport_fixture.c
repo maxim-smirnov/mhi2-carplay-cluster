@@ -1,0 +1,111 @@
+/* Host substitutes at the QNX syscall boundary; transport.c is unmodified. */
+#include "mhi2/capture.h"
+#include <assert.h>
+struct _io_msg { uint16_t type, combine_len, mgrid, subtype; };
+typedef struct { void *base; size_t len; } iov_t;
+#define _IO_MSG 0x113
+#define _NTO_TIMEOUT_SEND 1
+#define _NTO_TIMEOUT_REPLY 2
+#define SETIOV(i, p, n) ((i)->base = (void *)(p), (i)->len = (n))
+static unsigned arms, cancels, sends, opens, closes, detaches, fail_arm;
+static int open_error, send_error, close_error;
+static bool armed;
+static const uint8_t *expected_frame;
+static size_t expected_length;
+static int mock_timeout(clockid_t clock, int flags, const void *event,
+                        const uint64_t *duration, uint64_t *old) {
+    assert(clock == CLOCK_MONOTONIC && !event && !old);
+    if (!flags) {
+        assert(!duration);
+        ++cancels;
+        armed = false;
+        return 3;
+    }
+    assert(flags == (_NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY));
+    assert(duration && *duration == 500000000);
+    if (++arms == fail_arm) { errno = EPERM; return -1; }
+    armed = true;
+    return 3; /* Success returns previous flags, which need not be zero. */
+}
+static int mock_open(const char *path, int flags) {
+    assert(armed && !strcmp(path, "/dev/ipod0"));
+    assert(flags == (O_RDWR | O_NONBLOCK));
+    ++opens;
+    errno = open_error;
+    return open_error ? -1 : 27;
+}
+static int mock_send(int fd, const iov_t *iov, int count, void *reply, int size) {
+    assert(armed && fd == 27 && count == 2 && !reply && !size);
+    /* The raw client ABI is native endian, followed by the semantic frame. */
+    const uint16_t header[] = {0x113,20,0x13,0x3000};
+    const uint32_t tail[] = {0,(uint32_t)expected_length,0};
+    assert(iov[0].len == 20 && !memcmp(iov[0].base, header, 8));
+    assert(!memcmp((uint8_t *)iov[0].base + 8, tail, 12));
+    assert(iov[1].len == expected_length &&
+           !memcmp(iov[1].base, expected_frame, expected_length));
+    ++sends;
+    errno = send_error;
+    return send_error ? -1 : 0;
+}
+static int mock_close(int fd) {
+    assert(armed && fd == 27);
+    ++closes;
+    errno = close_error;
+    return close_error ? -1 : 0;
+}
+static int mock_detach(int fd) {
+    assert(fd == 27);
+    ++detaches;
+    return 0;
+}
+#define TimerTimeout mock_timeout
+#define open mock_open
+#define MsgSendvs mock_send
+#define close mock_close
+#define ConnectDetach mock_detach
+#include "../hook/mhi2/transport.c"
+
+static void reset(void) {
+    arms = cancels = sends = opens = closes = detaches = fail_arm = 0;
+    open_error = send_error = close_error = 0;
+    armed = false;
+}
+int main(void) {
+    uint8_t start[24] = {0x40,0x40,0,24,0x52,0,0,6,0,0,0,16,
+                        0,4,0,1,0,4,0,2,0,4,0,3};
+    uint8_t stop[12] = {0x40,0x40,0,12,0x52,3,0,6,0,0,0,16};
+    unsetenv("MHI2_IAP2_DEVICE");
+    assert(mhi2_transport_send(start, sizeof(start)) == EINVAL && !arms);
+    setenv("MHI2_IAP2_DEVICE", "/dev/ipod0", 1);
+    assert(mhi2_transport_send(NULL, 24) == EINVAL && !arms);
+    assert(mhi2_transport_send(start, 23) == EINVAL && !arms);
+    start[4] = 0;
+    assert(mhi2_transport_send(start, 24) == EINVAL && !arms);
+    start[4] = 0x52;
+    expected_frame = start; expected_length = sizeof(start);
+    assert(mhi2_transport_send(start, sizeof(start)) == 0);
+    assert(arms == 3 && cancels == 3 && sends == 1 && closes == 1 && !armed);
+    reset();
+    expected_frame = stop; expected_length = sizeof(stop);
+    assert(mhi2_transport_send(stop, sizeof(stop)) == 0 && sends == 1);
+    reset();
+    open_error = ENOENT;
+    assert(mhi2_transport_send(stop, sizeof(stop)) == ENOENT);
+    assert(arms == 1 && cancels == 1 && !sends && !closes && !armed);
+    reset();
+    send_error = ETIMEDOUT;
+    assert(mhi2_transport_send(stop, sizeof(stop)) == ETIMEDOUT);
+    assert(closes == 1 && !armed);
+    reset();
+    close_error = EIO;
+    assert(mhi2_transport_send(stop, sizeof(stop)) == EIO && !armed);
+    for (unsigned failure = 1; failure <= 3; ++failure) {
+        reset(); fail_arm = failure;
+        assert(mhi2_transport_send(stop, sizeof(stop)) != 0);
+        assert(!armed);
+        if (failure == 1) assert(!opens && !sends && !closes);
+        if (failure == 2) assert(opens == 1 && !sends && closes == 1);
+        if (failure == 3) assert(sends == 1 && !closes && detaches == 1);
+    }
+    return 0;
+}

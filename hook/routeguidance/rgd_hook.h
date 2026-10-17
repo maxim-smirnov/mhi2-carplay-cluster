@@ -29,6 +29,10 @@
 /* Registered by the framework from hook_module_table (hook/main.c). */
 extern const hook_module_def_t rgd_module_def;
 
+/* Idempotent setup. An adapter supplying its own serialized timer calls this
+ * before registering that timer and starting the bus. */
+void rgd_init(void);
+
 /* Shutdown route guidance module (module def's on_shutdown) */
 void rgd_shutdown(void);
 

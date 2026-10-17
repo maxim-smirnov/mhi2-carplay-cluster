@@ -21,6 +21,7 @@ static void *(*g_real_dlopen)(const char *, int);
 static pthread_once_t g_loader_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *g_pinned_driver;
+static int (*g_identify_last)(void *, void *);
 
 static void resolve_loader(void) {
     g_real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
@@ -62,14 +63,77 @@ static bool matches_driver(const uint8_t *base, const void *entry) {
 
 /* Called by the assembly with the driver's borrowed packet object, after
  * session-type and 0x4040 checks. This is ARM32 little endian, not a host ABI. */
-static void capture_packet(const uint8_t *packet) {
+static void capture_packet(const uint8_t *packet, const uint8_t *instance) {
     uint32_t address;
     uint16_t len;
     int saved_errno = errno;
     memcpy(&address, packet + 0x24, sizeof(address));
     memcpy(&len, packet + 0x28, sizeof(len));
-    carplay_on_iap2_msg((const uint8_t *)(uintptr_t)address, len);
+    uint32_t flags;
+    memcpy(&flags, instance + 0x5c, sizeof(flags));
+    mhi2_capture_driver_frame((const uint8_t *)(uintptr_t)address, len, flags & 1u);
     errno = saved_errno;
+}
+
+/* Last stock Identify builder; parameter lengths exclude the six-byte header.
+ * Appending uses the stock packet's existing capacity and ownership. */
+static int identify_last(void *instance, void *packet) {
+    int rc = g_identify_last(instance, packet);
+    if (rc == -1) return rc;
+    int saved_errno = errno;
+    uint8_t *p = packet;
+    uint32_t buffer, payload, capacity, total;
+    uint16_t len;
+    memcpy(&buffer, p + 0x18, 4);
+    memcpy(&total, p + 0x1c, 4);
+    memcpy(&capacity, p + 0x20, 4);
+    memcpy(&payload, p + 0x24, 4);
+    memcpy(&len, p + 0x28, 2);
+    if (buffer && capacity >= 16 && capacity <= UINT16_MAX &&
+        buffer <= UINT32_MAX - capacity && payload == buffer + 9 &&
+        len == total && len <= capacity - 16) {
+        size_t next = mhi2_capture_identify((uint8_t *)(uintptr_t)payload + 6,
+                                           len, capacity - 16);
+        uint16_t updated = (uint16_t)next;
+        total += (uint32_t)(next - len);
+        memcpy(p + 0x28, &updated, 2);
+        memcpy(p + 0x1c, &total, 4);
+    }
+    errno = saved_errno;
+    return rc;
+}
+
+static void install_subscription(const uint8_t *base, void *handle, size_t page_size) {
+    const char *enabled = getenv("MHI2_RGI_SUBSCRIBE");
+    const char *device = getenv("MHI2_IAP2_DEVICE");
+    if (!enabled || strcmp(enabled, "1") || !device || strncmp(device, "/dev/ipod", 9)) return;
+    uint32_t *table = dlsym(handle, "ident_info_funcs");
+    if ((const uint8_t *)table != base + MHI2_IDENT_TABLE_VA) return;
+    uintptr_t start = (uintptr_t)table / page_size * page_size;
+    uintptr_t end = ((uintptr_t)(table + 48) + page_size - 1) / page_size * page_size;
+    const Elf32_Ehdr *eh = (const Elf32_Ehdr *)base;
+    const Elf32_Phdr *ph = (const Elf32_Phdr *)(base + eh->e_phoff);
+    bool mapped = false;
+    for (unsigned i = 0; i < eh->e_phnum; ++i)
+        if (ph[i].p_type == PT_LOAD && ph[i].p_flags == (PF_R | PF_W) &&
+            (uintptr_t)base + ph[i].p_vaddr <= start &&
+            end - ((uintptr_t)base + ph[i].p_vaddr) <= ph[i].p_memsz)
+            mapped = true;
+    if (!mapped || table[46] != 0x18 || table[47] != (uintptr_t)base + MHI2_IDENT_LAST_VA)
+        return;
+    size_t span = end - start;
+    void *copy = malloc(span);
+    if (!copy) return;
+    memcpy(copy, (void *)start, span);
+    void *page = mmap((void *)start, span, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    if (page == MAP_FAILED) { free(copy); return; }
+    memcpy(page, copy, span);
+    free(copy);
+    g_identify_last = (int (*)(void *, void *))(uintptr_t)table[47];
+    mhi2_capture_enable_subscription(mhi2_transport_send);
+    table[47] = (uint32_t)(uintptr_t)identify_last;
+    LOG_INFO(LOG_MODULE, "TT Identify component and RGI subscription enabled");
 }
 
 static int sync_code(void *page, size_t size) {
@@ -161,6 +225,7 @@ static void install_capture(void *handle, const char *filename, int mode) {
         LOG_WARN(LOG_MODULE, "Capture code synchronization failed; restored original instructions");
     } else {
         LOG_INFO(LOG_MODULE, "MU1339 passive iAP2 capture installed at driver+0x%X", MHI2_CAPTURE_VA);
+        install_subscription(base, handle, (size_t)page_size);
     }
     if (mprotect((void *)start, span, PROT_READ | PROT_EXEC))
         LOG_ERROR(LOG_MODULE, "Cannot restore private driver page to RX errno=%d", errno);

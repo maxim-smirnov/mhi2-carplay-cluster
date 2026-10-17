@@ -29,7 +29,7 @@ class CaptureTest(unittest.TestCase):
     def test_capture_bus_and_lifecycle(self):
         with tempfile.TemporaryDirectory(prefix='mhi2-capture-') as tmp:
             executable = str(Path(tmp) / 'capture')
-            sources = ['tests/mhi2_capture_fixture.c', 'hook/mhi2/capture.c',
+            sources = ['tests/mhi2_capture_fixture.c', 'hook/mhi2/capture.c', 'hook/mhi2/subscription.c',
                        'hook/routeguidance/rgd_hook.c', 'hook/routeguidance/rgd_tlv.c',
                        'hook/framework/iap2_protocol.c', 'hook/framework/bus.c',
                        'hook/framework/signal_guard.c']
@@ -105,7 +105,7 @@ class CaptureTest(unittest.TestCase):
                         self.feed(malformed)
                     self.assertEqual(self.drain(), [])
 
-                    for reset_id in (0x1D00, 0x1D03, 0xAA04):
+                    for reset_id in (0x1D00, 0x1D03, 0xAA00, 0xAA04):
                         self.feed(frame(reset_id))
                         cleared = self.until(lambda d: d.get('route_state') == '0')
                         self.assertNotEqual(cleared['route_generation'], generation)

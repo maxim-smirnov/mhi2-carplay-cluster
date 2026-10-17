@@ -10,6 +10,8 @@
 #define MHI2_TEXT_CRC32     0xb53c3c17u
 #define MHI2_CAPTURE_VA     0x1340cu
 #define MHI2_RESUME_VA      0x13414u
+#define MHI2_IDENT_TABLE_VA 0xa9c40u
+#define MHI2_IDENT_LAST_VA  0x0abf8u
 
 static inline uint32_t mhi2_crc32(const uint8_t *p, size_t n) {
     uint32_t crc = UINT32_MAX;

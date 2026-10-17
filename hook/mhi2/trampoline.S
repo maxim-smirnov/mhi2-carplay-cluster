@@ -19,6 +19,7 @@ mhi2_trampoline_start:
     vpush {d0-d7}
     vpush {d16-d31}
     mov r0, r8
+    mov r1, r5
     ldr r12, mhi2_trampoline_callback
     blx r12
     vpop {d16-d31}

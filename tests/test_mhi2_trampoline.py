@@ -63,6 +63,7 @@ class TrampolineTest(unittest.TestCase):
                 if address != 0x200000:
                     return
                 seen.append(machine.reg_read(arm.UC_ARM_REG_R0))
+                self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R1), initial[arm.UC_ARM_REG_R5])
                 self.assertEqual(machine.reg_read(arm.UC_ARM_REG_SP) % 8, 0)
                 resume = machine.reg_read(arm.UC_ARM_REG_LR)
                 for reg in [*regs[:4], arm.UC_ARM_REG_R12, arm.UC_ARM_REG_LR]:
