@@ -274,8 +274,10 @@ the card; one that is not on the card is removed from the unit:
 - `/mnt/app/root/hooks/libcarplay_iap2_capture.so`, and
   `/mnt/app/root/hooks/iap2-rgi.cfg`: the stock `/etc/mm/iap2.cfg` plus an
   `[ident]` section with receive IDs `0x5201,0x5202,0x5204` and send IDs
-  `0x5200,0x5203`. If the stock file already has `[ident]`, it writes none and
-  route-guidance requests stay off;
+  `0x5200,0x5203`. `iap2-dest.cfg` does the same for destination sharing
+  (receive `0x10DB`, send `0x10DA,0x10DC,0x10DD`), `iap2-rgi-dest.cfg` for both.
+  If the stock file already has `[ident]`, it writes none and all requests stay
+  off;
 - `/mnt/app/root/hooks/maneuver_render` and `flag_atlas.rgba`;
 - the stock binary kept as `mm-ipod.orig` and `mod/mm-ipod-wrapper.sh` in its
   place. If the wrapper cannot be put in place, the stock binary stays.
@@ -304,12 +306,22 @@ start):
 | `/mnt/app/carplay_tt_nokdk` | leave the stock maneuver tile alone (no tile layer) |
 | `/mnt/app/carplay_tt_rgi` | also request route guidance: `MHI2_RGI_SUBSCRIBE=1`, `MHI2_IAP2_DEVICE=/dev/ipod0` and `config=` pointed at `iap2-rgi.cfg` |
 | `/mnt/app/carplay_tt_norgi` | while requesting, send stop on the next timer tick; remove it to request again |
+| `/mnt/app/carplay_tt_dest` | offer "Share with Audi" in Apple Maps, see below: `MHI2_DEST_SHARE=1` and `config=` pointed at `iap2-dest.cfg`, or `iap2-rgi-dest.cfg` together with `carplay_tt_rgi` |
 | `/mnt/app/carplay_tt_keys` | console key shortcuts while CarPlay is connected, see below; works at once |
 
 With `carplay_tt_keys`, a short press of NAV opens CarPlay Maps, MEDIA opens Now
 Playing and TEL opens Phone. Hold the key for its Audi function: 0.6 s for MEDIA,
 about 1.1 s for NAV and TEL, whose press the HMI delays by 0.5 s because they also
 start the service key combinations. RADIO, MENU and BACK stay stock.
+
+With `carplay_tt_dest`, the unit introduces itself to the iPhone as "Audi" for
+Apple Maps' share menu ([how it works](../cluster-and-rgi/DESTINATION_SHARING.md)).
+What a shared place does depends on the coding:
+
+- with the emergency call module (car functions 50 and 51), Audi's own
+  confirmation popup asks before navigation starts;
+- without it that popup does not exist. The Audi map opens at the place instead;
+  press the knob for "Destination details" and "Start route guidance".
 
 Requests are off by default; passive capture comes first on the car. The CarLife
 config is never changed. `/dev/ipod0` is `mm-ipod`'s default node for the first
@@ -377,4 +389,4 @@ includes built-in IDs; the helper can bound custom IDs only.
 Still to check on the car: the wrapper starts from `usblauncher`, the hook
 loads into `mm-ipod`, the displaymanager composes window "98" over the tile,
 shader compilation, Identify acceptance, route/maneuver/lane traffic,
-stop/resume and phone reconnect.
+stop/resume, phone reconnect, the shared destination and its popup.

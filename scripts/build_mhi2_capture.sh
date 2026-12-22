@@ -24,10 +24,10 @@ docker run --rm --pull=never --platform=linux/amd64 -v "$ROOT":/src "$IMAGE" bas
     $CC -shared -fPIC -O2 -std=gnu99 -Wall -Wextra -marm -mfpu=neon -mfloat-abi=softfp \
         -D__QNX__ -fvisibility=hidden -I. \
         mhi2/capture.c mhi2/subscription.c mhi2/transport.c mhi2/detour.c mhi2/trampoline.S \
-        routeguidance/rgd_hook.c routeguidance/rgd_tlv.c \
+        routeguidance/rgd_hook.c routeguidance/rgd_tlv.c destination/dest_hook.c \
         framework/iap2_protocol.c framework/bus.c framework/signal_guard.c framework/logging.c \
         -Wl,--no-undefined -Wl,-soname,libcarplay_iap2_capture.so \
-        -Wl,--version-script=mhi2/capture.exports.map -lsocket -lc -o "$SO"
+        -Wl,--version-script=mhi2/capture.exports.map -lsocket -lm -lc -o "$SO"
     $NM -D --defined-only "$SO" | awk "NF >= 3 {print \$3}" | sort > /tmp/capture.actual
     printf "%s\n" carplay_on_iap2_msg dlopen > /tmp/capture.expected
     diff -u /tmp/capture.expected /tmp/capture.actual

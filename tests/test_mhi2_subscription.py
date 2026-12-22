@@ -3,10 +3,13 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+# macOS has no monotonic condition clock; dest_hook.c then uses the wall clock.
+CLOCK = ['-Dpthread_condattr_setclock(a,c)=(-1)'] if sys.platform == 'darwin' else []
 
 
 class SubscriptionTest(unittest.TestCase):
@@ -22,14 +25,14 @@ class SubscriptionTest(unittest.TestCase):
                             '-Wno-unused-variable', '-Wno-unused-but-set-variable',
                             '-Wno-unused-function', '-fsanitize=address,undefined',
                             '-fno-omit-frame-pointer', '-DENABLE_LOGGING=0',
-                            '-Ihook', '-I' + tmp, fixture, *sources, '-lpthread',
+                            '-Ihook', '-I' + tmp, *CLOCK, fixture, *sources, '-lpthread', '-lm',
                             '-o', executable], cwd=ROOT, check=True)
             subprocess.run([executable], cwd=ROOT, check=True, timeout=15)
 
     def test_state_and_blocked_sender(self):
         self.compile_run('tests/mhi2_subscription_fixture.c', [
             'hook/mhi2/subscription.c', 'hook/routeguidance/rgd_hook.c',
-            'hook/routeguidance/rgd_tlv.c', 'hook/framework/iap2_protocol.c',
+            'hook/routeguidance/rgd_tlv.c', 'hook/destination/dest_hook.c', 'hook/framework/iap2_protocol.c',
             'hook/framework/signal_guard.c'])
 
     def test_transport(self):

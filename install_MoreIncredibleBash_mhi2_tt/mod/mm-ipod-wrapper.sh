@@ -7,12 +7,13 @@
 #   /mnt/app/carplay_tt_nocapture  run the stock mm-ipod as it is
 #   /mnt/app/carplay_tt_rgi        also ask the phone for route guidance: advertise the
 #                                  route-guidance message IDs through iap2-rgi.cfg
+#   /mnt/app/carplay_tt_dest       also offer "Share with Audi" in Apple Maps, through
+#                                  iap2-dest.cfg (iap2-rgi-dest.cfg with carplay_tt_rgi)
 #   /mnt/app/carplay_tt_norender   do not start the renderer
 # A change takes effect on the next phone plug.
 REAL=/mnt/app/armle/usr/sbin/mm-ipod.orig
 HOOKS=/mnt/app/root/hooks
 LIB=$HOOKS/libcarplay_iap2_capture.so
-CFG=$HOOKS/iap2-rgi.cfg
 STOCK_CFG=/etc/mm/iap2.cfg
 RENDERER=$HOOKS/maneuver_render
 RENDERER_PID=/tmp/carplay_maneuver_render.pid
@@ -30,7 +31,7 @@ if [ -x "$RENDERER" ] && [ ! -e /mnt/app/carplay_tt_norender ] && ! renderer_run
     # Its own environment: none of the capture variables, the library path of startup.sh
     # (libGLESv2 loads the shader compiler from /mnt/app/root/lib-target).
     (
-        unset LD_PRELOAD MHI2_MM_IPOD_CAPTURE MHI2_RGI_SUBSCRIBE MHI2_IAP2_DEVICE
+        unset LD_PRELOAD MHI2_MM_IPOD_CAPTURE MHI2_RGI_SUBSCRIBE MHI2_DEST_SHARE MHI2_IAP2_DEVICE
         LD_LIBRARY_PATH=/lib:/mnt/app/root/lib-target:/eso/lib:/mnt/app/usr/lib:/mnt/app/armle/lib:/mnt/app/armle/lib/dll:/mnt/app/armle/usr/lib
         export LD_LIBRARY_PATH
         # /tmp is RAM: keep this run's log and the previous one.
@@ -48,11 +49,16 @@ MHI2_MM_IPOD_CAPTURE=1
 LD_PRELOAD=$LIB${LD_PRELOAD:+:$LD_PRELOAD}
 export MHI2_MM_IPOD_CAPTURE LD_PRELOAD
 
-if [ -e /mnt/app/carplay_tt_rgi ] && [ -r "$CFG" ]; then
-    MHI2_RGI_SUBSCRIBE=1
+WANT=
+[ -e /mnt/app/carplay_tt_rgi ] && WANT=-rgi
+[ -e /mnt/app/carplay_tt_dest ] && WANT=$WANT-dest
+CFG=$HOOKS/iap2$WANT.cfg
+if [ -n "$WANT" ] && [ -r "$CFG" ]; then
+    case $WANT in *-rgi*) MHI2_RGI_SUBSCRIBE=1; export MHI2_RGI_SUBSCRIBE ;; esac
+    case $WANT in *-dest) MHI2_DEST_SHARE=1; export MHI2_DEST_SHARE ;; esac
     # mm-ipod's node is /dev/ipod# unless usblauncher passes -m.
     MHI2_IAP2_DEVICE=${MHI2_IAP2_DEVICE:-/dev/ipod0}
-    export MHI2_RGI_SUBSCRIBE MHI2_IAP2_DEVICE
+    export MHI2_IAP2_DEVICE
     # Point the driver's config= option at the prepared copy; leave every other argument,
     # and the CarLife config, as usblauncher passed them.
     n=$#

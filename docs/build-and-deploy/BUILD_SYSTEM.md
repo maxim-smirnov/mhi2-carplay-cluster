@@ -200,7 +200,7 @@ and the map on the cluster. The TT uses the stock maneuver tile; see
 [TT route guidance](../cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
 
 The native build produces `build/mhi2_tt/libcarplay_iap2_capture.so`. It reuses
-the shared RGD parser, cache and TCP bus. The build checks unresolved symbols,
+the shared RGD parser, cache and TCP bus, and the destination sharing hook. The build checks unresolved symbols,
 the two exported entry points, TLS and unwanted platform dependencies.
 Capture is passive by default; Identify advertisement and start/stop negotiation
 require explicit opt-in. Target runtime validation remains pending.
@@ -223,6 +223,7 @@ python3 -I tests/test_mhi2_tt_tools.py
 # Optional: the installer on the unit's own mm-ipod, iap2.cfg and jars/ names
 MHI2_TT_FIRMWARE=/path/to/extracted/firmware python3 -I tests/test_mhi2_tt_installer.py
 python3 -I tests/test_mhi2_capture.py
+python3 -I tests/test_mhi2_destination.py
 python3 -I tests/test_mhi2_subscription.py
 python3 -I tests/test_mhi2_iap2_config.py
 # Optional: ARM binutils and Python unicorn
@@ -233,6 +234,9 @@ The capture test uses the real parser and TCP bus under ASan/UBSan, including
 reconnect, state resets and malformed input. Subscription tests cover Identify
 capacity and message-list checks, start/stop bytes, retries, stale completions,
 blocked-send reset/shutdown, and the raw IPC header and timeout error paths.
+The destination test runs a phone session from Identify to the shared place on
+the bus and the reply. The capture, subscription and destination tests share
+port 19810: run them one at a time.
 The optional ARM test checks
 register preservation, stack alignment and continuation through the trampoline.
 

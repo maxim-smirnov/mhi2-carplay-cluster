@@ -6,11 +6,14 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+# macOS has no monotonic condition clock; dest_hook.c then uses the wall clock.
+CLOCK = ['-Dpthread_condattr_setclock(a,c)=(-1)'] if sys.platform == 'darwin' else []
 
 
 def tlv(key, value):
@@ -31,6 +34,7 @@ class CaptureTest(unittest.TestCase):
             executable = str(Path(tmp) / 'capture')
             sources = ['tests/mhi2_capture_fixture.c', 'hook/mhi2/capture.c', 'hook/mhi2/subscription.c',
                        'hook/routeguidance/rgd_hook.c', 'hook/routeguidance/rgd_tlv.c',
+                       'hook/destination/dest_hook.c',
                        'hook/framework/iap2_protocol.c', 'hook/framework/bus.c',
                        'hook/framework/signal_guard.c']
             subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu99', '-O1', '-g',
@@ -38,7 +42,7 @@ class CaptureTest(unittest.TestCase):
                             '-Wno-unused-variable', '-Wno-unused-but-set-variable',
                             '-Wno-unused-function',
                             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-                            '-DENABLE_LOGGING=0', '-Ihook', *sources, '-lpthread',
+                            '-DENABLE_LOGGING=0', '-Ihook', *sources, *CLOCK, '-lpthread', '-lm',
                             '-o', executable], cwd=ROOT, check=True)
             with socket.socket() as listener:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

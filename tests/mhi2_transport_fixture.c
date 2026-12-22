@@ -88,6 +88,19 @@ int main(void) {
     reset();
     expected_frame = stop; expected_length = sizeof(stop);
     assert(mhi2_transport_send(stop, sizeof(stop)) == 0 && sends == 1);
+    /* Destination sharing: start and stop carry no parameters, the reply varies. */
+    uint8_t status[24] = {0x40,0x40,0,24,0x10,0xDD};
+    uint8_t request[6] = {0x40,0x40,0,6,0x10,0xDA};
+    reset();
+    expected_frame = status; expected_length = sizeof(status);
+    assert(mhi2_transport_send(status, sizeof(status)) == 0 && sends == 1);
+    expected_frame = request; expected_length = sizeof(request);
+    assert(mhi2_transport_send(request, sizeof(request)) == 0 && sends == 2);
+    request[5] = 0xDD; /* a reply without parameters */
+    assert(mhi2_transport_send(request, sizeof(request)) == EINVAL);
+    request[5] = 0xDB; /* the phone's message, not ours */
+    assert(mhi2_transport_send(request, sizeof(request)) == EINVAL && sends == 2);
+    expected_frame = stop; expected_length = sizeof(stop);
     reset();
     open_error = ENOENT;
     assert(mhi2_transport_send(stop, sizeof(stop)) == ENOENT);

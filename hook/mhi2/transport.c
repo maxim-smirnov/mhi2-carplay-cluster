@@ -1,7 +1,7 @@
 /* The iap2 client's raw-message resource-manager request.
  * The client API sends this 20-byte header plus a complete semantic frame;
  * the daemon selects control session 0 and adds the link header/checksum.
- * Keep every potentially blocking IPC in capture's single sender worker.
+ * Keep every potentially blocking IPC on a worker, never the packet thread.
  * A server can defer a QNX reply timeout, so this is not a hard deadline.
  * TimerTimeout() covers only the next blocking kernel call. open() makes
  * several (path resolution first, then the connect to the server), so the
@@ -28,12 +28,23 @@ static void cancel_timeout(void) {
     TimerTimeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
 }
 
+/* Only the requests this library makes. */
+static bool known_request(uint16_t id, size_t len) {
+    switch (id) {
+    case 0x5200: return len == 24;
+    case 0x5203: return len == 12;
+    case 0x10DA:
+    case 0x10DC: return len == 6;
+    case 0x10DD: return len > 6 && len <= 256;
+    default: return false;
+    }
+}
+
 int mhi2_transport_send(const uint8_t *frame, size_t len) {
     const char *device = getenv("MHI2_IAP2_DEVICE");
     if (!device || strncmp(device, "/dev/ipod", 9) || !frame ||
-        (len != 12 && len != 24) || frame[0] != 0x40 || frame[1] != 0x40 ||
-        read_be16(frame + 2) != len ||
-        read_be16(frame + 4) != (len == 24 ? 0x5200 : 0x5203))
+        len < 6 || frame[0] != 0x40 || frame[1] != 0x40 ||
+        read_be16(frame + 2) != len || !known_request(read_be16(frame + 4), len))
         return EINVAL;
     if (arm_timeout()) return errno;
     int fd = open(device, O_RDWR | O_NONBLOCK);

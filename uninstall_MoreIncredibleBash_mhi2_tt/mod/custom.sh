@@ -35,7 +35,7 @@ if grep -q 'carplay-tt mm-ipod wrapper' "$SBIN/mm-ipod" 2>/dev/null; then
     mv -f "$SBIN/mm-ipod.orig" "$SBIN/mm-ipod" || { echo "FAILED restore $SBIN/mm-ipod"; exit 1; }
     echo "  restored the stock $SBIN/mm-ipod"
 fi
-rm -f "$HOOKS/$LIB" "$HOOKS/iap2-rgi.cfg" "$HOOKS/maneuver_render" "$HOOKS/flag_atlas.rgba" ||
+rm -f "$HOOKS/$LIB" "$HOOKS/iap2-rgi.cfg" "$HOOKS/iap2-dest.cfg" "$HOOKS/iap2-rgi-dest.cfg" "$HOOKS/maneuver_render" "$HOOKS/flag_atlas.rgba" ||
     { echo "FAILED remove the native files"; exit 1; }
 
 if [ -e "$JARS/$JAR" ]; then

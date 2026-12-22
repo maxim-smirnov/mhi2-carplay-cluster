@@ -106,9 +106,11 @@ static int identify_last(void *instance, void *packet) {
 }
 
 static void install_subscription(const uint8_t *base, void *handle, size_t page_size) {
-    const char *enabled = getenv("MHI2_RGI_SUBSCRIBE");
+    const char *rgi = getenv("MHI2_RGI_SUBSCRIBE");
+    const char *dest = getenv("MHI2_DEST_SHARE");
+    bool enabled = (rgi && !strcmp(rgi, "1")) || (dest && !strcmp(dest, "1"));
     const char *device = getenv("MHI2_IAP2_DEVICE");
-    if (!enabled || strcmp(enabled, "1") || !device || strncmp(device, "/dev/ipod", 9)) return;
+    if (!enabled || !device || strncmp(device, "/dev/ipod", 9)) return;
     uint32_t *table = dlsym(handle, "ident_info_funcs");
     if ((const uint8_t *)table != base + MHI2_IDENT_TABLE_VA) return;
     uintptr_t start = (uintptr_t)table / page_size * page_size;
@@ -135,7 +137,7 @@ static void install_subscription(const uint8_t *base, void *handle, size_t page_
     g_identify_last = (int (*)(void *, void *))(uintptr_t)table[47];
     mhi2_capture_enable_subscription(mhi2_transport_send);
     table[47] = (uint32_t)(uintptr_t)identify_last;
-    LOG_INFO(LOG_MODULE, "TT Identify component and RGI subscription enabled");
+    LOG_INFO(LOG_MODULE, "TT Identify additions and requests enabled");
 }
 
 static int sync_code(void *page, size_t size) {

@@ -211,13 +211,19 @@ class InstallerTest(unittest.TestCase):
                 self.assertEqual((self.hooks / 'libcarplay_iap2_capture.so').read_bytes(),
                                  b'capture lib')
                 self.assertEqual((self.hooks / 'iap2-rgi.cfg').read_text(), prepare(STOCK_CFG))
+                self.assertEqual((self.hooks / 'iap2-dest.cfg').read_text(),
+                                 STOCK_CFG + '\n[ident]\nrecvmsgs=0x10DB\n'
+                                 'sendmsgs=0x10DA,0x10DC,0x10DD\n')
+                self.assertEqual((self.hooks / 'iap2-rgi-dest.cfg').read_text(),
+                                 STOCK_CFG + '\n[ident]\nrecvmsgs=0x5201,0x5202,0x5204,0x10DB\n'
+                                 'sendmsgs=0x5200,0x5203,0x10DA,0x10DC,0x10DD\n')
                 result = (self.run_card(uninstall=True) if uninstall == 'card'
                           else self.run_card(action='uninstall'))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.ipod.read_bytes(), ELF)
                 self.assertFalse(self.orig.exists())
                 self.assertFalse((self.hooks / 'libcarplay_iap2_capture.so').exists())
-                self.assertFalse((self.hooks / 'iap2-rgi.cfg').exists())
+                self.assertEqual(list(self.hooks.glob('iap2-*')), [])
 
     def test_native_refuses_unknown_mm_ipod_state(self):
         self.add_lib()
@@ -347,7 +353,7 @@ class WrapperTest(unittest.TestCase):
         real = sbin / 'mm-ipod.orig'
         real.write_text('#!/bin/sh\n'
                         'echo "env=${MHI2_MM_IPOD_CAPTURE:-}|${LD_PRELOAD:-}|'
-                        '${MHI2_RGI_SUBSCRIBE:-}|${MHI2_IAP2_DEVICE:-}"\n'
+                        '${MHI2_RGI_SUBSCRIBE:-}|${MHI2_IAP2_DEVICE:-}|${MHI2_DEST_SHARE:-}"\n'
                         'for a; do echo "arg=$a"; done\n')
         real.chmod(0o755)
         self.tmpdir = Path(self.tmp.name) / 'tmp'
@@ -378,7 +384,7 @@ class WrapperTest(unittest.TestCase):
 
     def test_without_library_runs_stock(self):
         env, args = self.run_wrapper()
-        self.assertEqual(env, ['', '', '', ''])
+        self.assertEqual(env, ['', '', '', '', ''])
         self.assertEqual(args, self.ARGS)
 
     def test_capture_and_subscription(self):
@@ -387,17 +393,17 @@ class WrapperTest(unittest.TestCase):
         for shell in ('sh', 'ksh'):
             with self.subTest(shell=shell):
                 env, args = self.run_wrapper(shell=shell)
-                self.assertEqual(env, ['1', str(lib), '', ''])
+                self.assertEqual(env, ['1', str(lib), '', '', ''])
                 self.assertEqual(args, self.ARGS)
 
                 (self.app / 'carplay_tt_rgi').touch()
                 env, args = self.run_wrapper(shell=shell)
-                self.assertEqual(env, ['1', str(lib), '', ''])
+                self.assertEqual(env, ['1', str(lib), '', '', ''])
                 self.assertEqual(args, self.ARGS)  # no prepared config: requests stay off
                 cfg = self.hooks / 'iap2-rgi.cfg'
                 cfg.write_text('x')
                 env, args = self.run_wrapper(shell=shell)
-                self.assertEqual(env, ['1', str(lib), '1', '/dev/ipod0'])
+                self.assertEqual(env, ['1', str(lib), '1', '/dev/ipod0', ''])
                 self.assertEqual(args[1], f'iap2,config={cfg},probe,ppsdir=/ramdisk/pps/iap2')
                 self.assertEqual(args[:1] + args[2:], self.ARGS[:1] + self.ARGS[2:])
                 carlife = ['-d', 'iap2,config=/etc/mm/iap2-carlife.cfg,probe']
@@ -405,11 +411,28 @@ class WrapperTest(unittest.TestCase):
 
                 (self.app / 'carplay_tt_nocapture').touch()
                 env, args = self.run_wrapper(shell=shell)
-                self.assertEqual(env, ['', '', '', ''])
+                self.assertEqual(env, ['', '', '', '', ''])
                 self.assertEqual(args, self.ARGS)
                 for marker in ('carplay_tt_rgi', 'carplay_tt_nocapture'):
                     (self.app / marker).unlink()
                 cfg.unlink()
+
+    def test_destination_sharing(self):
+        lib = self.hooks / 'libcarplay_iap2_capture.so'
+        lib.write_bytes(b'lib')
+        for name in ('iap2-rgi.cfg', 'iap2-dest.cfg', 'iap2-rgi-dest.cfg'):
+            (self.hooks / name).write_text('x')
+        (self.app / 'carplay_tt_dest').touch()
+        for shell in ('sh', 'ksh'):
+            with self.subTest(shell=shell):
+                env, args = self.run_wrapper(shell=shell)
+                self.assertEqual(env, ['1', str(lib), '', '/dev/ipod0', '1'])
+                self.assertIn(f'config={self.hooks}/iap2-dest.cfg,', args[1])
+                (self.app / 'carplay_tt_rgi').touch()
+                env, args = self.run_wrapper(shell=shell)
+                self.assertEqual(env, ['1', str(lib), '1', '/dev/ipod0', '1'])
+                self.assertIn(f'config={self.hooks}/iap2-rgi-dest.cfg,', args[1])
+                (self.app / 'carplay_tt_rgi').unlink()
 
     def test_renderer_starts_once(self):
         lib = self.hooks / 'libcarplay_iap2_capture.so'

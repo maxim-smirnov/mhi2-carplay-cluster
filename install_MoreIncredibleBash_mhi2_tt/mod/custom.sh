@@ -87,24 +87,34 @@ install_file() {
     echo "  $HOOKS/$1"
 }
 
-# The library and the stock config plus the route-guidance message IDs; the wrapper
-# uses the config only with /mnt/app/carplay_tt_rgi.
+IAP2_CFGS="$HOOKS/iap2-rgi.cfg $HOOKS/iap2-dest.cfg $HOOKS/iap2-rgi-dest.cfg"
+
+# install_cfg <name> <messages from the phone> <messages to the phone>: the stock config
+# with the extra message IDs. The wrapper picks one by the marker files.
+install_cfg() {
+    t=$HOOKS/$1.carplay-new.$$
+    # The unit has no printf (no ksh builtin, no binary); ksh's print takes the same escapes.
+    if ! { { cat "$STOCK_IAP2" &&
+             print -n "\\n[ident]\\nrecvmsgs=$2\\nsendmsgs=$3\\n"; } > "$t" &&
+           mv -f "$t" "$HOOKS/$1"; }; then
+        rm -f "$t"; echo "FAILED write $HOOKS/$1"; return 1
+    fi
+    echo "  $HOOKS/$1"
+}
+
 install_capture() {
     install_file "$LIB" 755 || return 1
     if grep -qi '^ *\[ident\]' "$STOCK_IAP2" 2>/dev/null; then
-        rm -f "$HOOKS/iap2-rgi.cfg"
-        echo "  note: $STOCK_IAP2 already has an [ident] section; route-guidance requests stay off"
+        rm -f $IAP2_CFGS
+        echo "  note: $STOCK_IAP2 already has an [ident] section; route-guidance and destination requests stay off"
     elif [ -r "$STOCK_IAP2" ]; then
-        t=$HOOKS/iap2-rgi.cfg.carplay-new.$$
-        # The unit has no printf (no ksh builtin, no binary); ksh's print takes the same escapes.
-        if ! { { cat "$STOCK_IAP2" &&
-                 print -n '\n[ident]\nrecvmsgs=0x5201,0x5202,0x5204\nsendmsgs=0x5200,0x5203\n'; } > "$t" &&
-               mv -f "$t" "$HOOKS/iap2-rgi.cfg"; }; then
-            rm -f "$t"; echo "FAILED write $HOOKS/iap2-rgi.cfg"; return 1
-        fi
-        echo "  $HOOKS/iap2-rgi.cfg"
+        # From the phone, then to the phone.
+        R1=0x5201,0x5202,0x5204; R2=0x5200,0x5203; D1=0x10DB; D2=0x10DA,0x10DC,0x10DD
+        install_cfg iap2-rgi.cfg "$R1" "$R2" &&
+        install_cfg iap2-dest.cfg "$D1" "$D2" &&
+        install_cfg iap2-rgi-dest.cfg "$R1,$D1" "$R2,$D2" || return 1
     else
-        echo "  note: no $STOCK_IAP2; route-guidance requests stay off"
+        echo "  note: no $STOCK_IAP2; route-guidance and destination requests stay off"
     fi
 }
 
@@ -120,7 +130,7 @@ native_install() {
     if [ $HAVE_LIB = 1 ]; then
         install_capture || return 1
     else
-        rm -f "$HOOKS/$LIB" "$HOOKS/iap2-rgi.cfg" || { echo "FAILED remove the capture files"; return 1; }
+        rm -f "$HOOKS/$LIB" $IAP2_CFGS || { echo "FAILED remove the capture files"; return 1; }
     fi
     if [ "$IPOD_STATE" = stock ]; then
         t=$SBIN/mm-ipod.orig.carplay-new.$$
@@ -144,7 +154,7 @@ native_uninstall() {
         mv -f "$SBIN/mm-ipod.orig" "$SBIN/mm-ipod" || { echo "FAILED restore $SBIN/mm-ipod"; return 1; }
         echo "  restored the stock $SBIN/mm-ipod"
     fi
-    rm -f "$HOOKS/$LIB" "$HOOKS/iap2-rgi.cfg" "$HOOKS/$RENDERER" "$HOOKS/$ATLAS" ||
+    rm -f "$HOOKS/$LIB" $IAP2_CFGS "$HOOKS/$RENDERER" "$HOOKS/$ATLAS" ||
         { echo "FAILED remove the native files"; return 1; }
 }
 

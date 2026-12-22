@@ -1,4 +1,4 @@
-/* MHI2 iAP2 capture and optional route-guidance subscription. */
+/* MHI2 iAP2 capture, optional route-guidance subscription and destination sharing. */
 #ifndef MHI2_CAPTURE_H
 #define MHI2_CAPTURE_H
 
