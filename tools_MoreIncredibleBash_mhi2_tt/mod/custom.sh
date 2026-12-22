@@ -87,10 +87,18 @@ if can_write "$CARD"; then
     run sloginfo.txt sloginfo
     run dev_ipod.txt ls -l /dev/ipod*
     # displaymanager: clients (window captions), contexts, system info; read-only.
-    run dmdt_gd.txt "$DMDT" gd
-    run dmdt_gc.txt "$DMDT" gc
-    run dmdt_gs.txt "$DMDT" gs
-    run dmdt_ts.txt "$DMDT" ts 0 "$OUT/screen0"
+    # dmdt needs libdmdt_core.so from eso/lib and the production config dir; without the
+    # config dir it aborts and leaves a core dump.
+    dmdt() (
+        LD_LIBRARY_PATH=$APP/eso/lib:/eso/lib:$APP/armle/lib:$APP/armle/usr/lib
+        IPL_CONFIG_DIR=/etc/eso/production
+        export LD_LIBRARY_PATH IPL_CONFIG_DIR
+        exec "$DMDT" "$@"
+    )
+    run dmdt_gd.txt dmdt gd
+    run dmdt_gc.txt dmdt gc
+    run dmdt_gs.txt dmdt gs
+    run dmdt_ts.txt dmdt ts 0 "$OUT/screen0"
     mkdir -p "$OUT/config"
     for f in "$ETC"/mm/iap2*.cfg "$ETC"/usblauncher_otg.lua "$ETC"/eso/production/*.json \
              "$HOOKS"/iap2-rgi.cfg; do

@@ -96,8 +96,9 @@ install_capture() {
         echo "  note: $STOCK_IAP2 already has an [ident] section; route-guidance requests stay off"
     elif [ -r "$STOCK_IAP2" ]; then
         t=$HOOKS/iap2-rgi.cfg.carplay-new.$$
+        # The unit has no printf (no ksh builtin, no binary); ksh's print takes the same escapes.
         if ! { { cat "$STOCK_IAP2" &&
-                 printf '\n[ident]\nrecvmsgs=0x5201,0x5202,0x5204\nsendmsgs=0x5200,0x5203\n'; } > "$t" &&
+                 print -n '\n[ident]\nrecvmsgs=0x5201,0x5202,0x5204\nsendmsgs=0x5200,0x5203\n'; } > "$t" &&
                mv -f "$t" "$HOOKS/iap2-rgi.cfg"; }; then
             rm -f "$t"; echo "FAILED write $HOOKS/iap2-rgi.cfg"; return 1
         fi
@@ -178,7 +179,8 @@ read_train() {
     for b in $(e2p_bytes "$E2P_READ"); do
         d=$((16#$b))
         [ $d -ge 32 ] && [ $d -lt 127 ] || continue
-        TRAIN=$TRAIN$(printf "\\$((d/64))$((d/8%8))$((d%8))")
+        # print, not printf (none on the unit); print wants octal as \0nnn.
+        TRAIN=$TRAIN$(print -n "\\0$((d/64))$((d/8%8))$((d%8))")
     done
     if [ -z "$TRAIN" ] && [ -r "$CACHED_TRAIN" ]; then
         line=

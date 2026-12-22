@@ -70,8 +70,17 @@ class InstallerTest(unittest.TestCase):
         script = self.card / 'custom.sh'
         script.write_text(text)
         self.env['E2P_BYTES'] = '0x3A0 ' + train.encode().hex()
-        return subprocess.run(['bash', str(script)] + ([action] if action else []), env=self.env,
+        # The unit's /bin/sh is a ksh; the scripts use its print builtin.
+        return subprocess.run(['ksh', str(script)] + ([action] if action else []), env=self.env,
                               text=True, capture_output=True, timeout=10)
+
+    def test_no_printf_in_unit_scripts(self):
+        # The unit has no printf: no ksh builtin and no binary on any PATH.
+        for card in ('install', 'uninstall', 'tools', 'rescue'):
+            for path in (ROOT / f'{card}_MoreIncredibleBash_mhi2_tt').rglob('*.sh'):
+                for number, line in enumerate(path.read_text().splitlines(), 1):
+                    code = line.split('#', 1)[0] if line.lstrip().startswith('#') else line
+                    self.assertNotIn('printf', code, f'{path.relative_to(ROOT)}:{number}')
 
     def test_install_and_uninstall(self):
         result = self.run_card()
