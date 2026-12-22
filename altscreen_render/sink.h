@@ -34,6 +34,11 @@ int av_sink_frame_ex(const uint8_t *annexb, uint32_t len, uint64_t received_ms,
  * by the control thread; the implementation must synchronize the snapshot
  * with its decode callbacks and suppress readiness during teardown. */
 int  av_sink_video_ready(void);
+/* A fresh waiting frame was posted for the current session. False at teardown
+ * and after video takes over; the control channel also fences decode generations. */
+int  av_sink_loader_ready(void);
+
+enum { ALT_PRESENT_OFF = 0, ALT_PRESENT_VIDEO = 1, ALT_PRESENT_LOADER = 2 };
 
 /* Select the startup-loader geometry.  style: 0=Sport,
  * 1=Classic, 255=unknown (preserve the current/default Sport geometry).
@@ -46,5 +51,21 @@ void av_sink_session_end(void);
 
 /* Called once before process exit. */
 void av_sink_close(void);
+
+/* Wedged-video-core exit path, shared by the sink and main.c's watchdogs
+ * (88/90/93).  One-shot guarded: the first caller writes the death marker
+ * (deaths/backoff, /tmp — RAM, reset by the reboot that fixes the core),
+ * captures a bounded sloginfo snapshot, then _exit(exit_code).  Later callers
+ * park forever; the first caller's exit is guaranteed (evidence is
+ * deadline-bounded).  Never call from a signal handler; never hold sink or
+ * queue locks across it.  exit 92 (Screen/EGL startup) deliberately does NOT
+ * come through here: it cannot be gated by the marker and must not consume
+ * the video-core death budget. */
+void av_sink_fatal_exit(int exit_code, const char *reason);
+
+/* Current teardown-helper stage ("idle_stop"/"loaded_release"/"free_buffers"/
+ * "free_handle"/"deinit") or NULL when no teardown is in flight.  Watchdogs
+ * append it to their reason ("worker_stuck:free_handle"). */
+const char *av_sink_omx_stage(void);
 
 #endif /* ALTSCREEN_RENDER_SINK_H */

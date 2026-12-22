@@ -13,7 +13,7 @@ abstract class LifecycleTestModule implements Module {
         } catch (Exception e) { throw new AssertionError(e); }
     }
     static final Object gate = new Object();
-    static final int[] starts = new int[4], stops = new int[4];
+    static final int[] starts = new int[5], stops = new int[5];
     static int blockIndex = -1, entered = -1;
     static boolean released;
     static volatile boolean badLockOrder;
@@ -51,8 +51,16 @@ abstract class LifecycleTestModule implements Module {
 final class AltScreenModule extends LifecycleTestModule { AltScreenModule() { super(0); } }
 final class RgdModule extends LifecycleTestModule { RgdModule() { super(1); } }
 final class SteeringWheelInputModule extends LifecycleTestModule { SteeringWheelInputModule() { super(2); } }
-final class VehicleDataModule extends LifecycleTestModule { VehicleDataModule() { super(3); } }
+final class VehicleDataModule extends LifecycleTestModule {
+    VehicleDataModule() { super(3); }
+    boolean moving() { return false; }
+}
+final class DestinationSharingModule extends LifecycleTestModule { DestinationSharingModule() { super(4); } }
 final class AltscreenControlServer { static void start() { } }
+final class CarPlayFuelSearch {
+    static void ensureStarted() { }
+    static void session(boolean active) { }
+}
 final class FrameworkRef {
     static volatile boolean failNext;
     FrameworkRef(IContext context) {
@@ -60,4 +68,5 @@ final class FrameworkRef {
     }
     boolean isReady() { return true; }
     IFrameworkAccess framework() { return null; }
+    de.audi.app.terminalmode.device.IDeviceManager deviceManager() { return null; }
 }

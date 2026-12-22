@@ -3,8 +3,13 @@
 # It never controls USB, OTG, dio_manager or the SI retry state machine.
 
 H=${H:-/mnt/app/root/hooks}
+if [ -r "$H/carplay.env" ]; then
+    . "$H/carplay.env"
+elif [ -r "${0%/*}/carplay.env" ]; then
+    . "${0%/*}/carplay.env"
+fi
 WLOG=${WLOG:-/tmp/carplay_wrapper.log}
-OWNER_FILE=${OWNER_FILE:-/tmp/carplay_supervisor.owner}
+OWNER_FILE=${OWNER_FILE:-/ramdisk/var/run/.carplay_dio_generation}
 DIO_PID=${1:-}
 
 case "$DIO_PID" in
@@ -121,6 +126,9 @@ monitor_main()
 
     MON_TICKS=0
     while monitor_current; do
+        if [ ! -r /tmp/ncm_session_generation ] && [ -r /tmp/ncm_generation_carplay0 ]; then
+            cp /tmp/ncm_generation_carplay0 /tmp/ncm_session_generation 2>/dev/null || :
+        fi
         start_renderer altscreen_render restart
         start_renderer maneuver_render restart
         sleep 2

@@ -2,7 +2,7 @@
 
 Offline candidate for the original MU1316 AirPlay 210.81. The module is C,
 uses the existing hook framework, and links a private archive built from the
-owner-provided 280.33.8 SDK. It is **not** a replacement `libairplay.so` or a
+SDK sources in `wireless/vendor/carplay/sdk/AccessorySDK/`. It is **not** a replacement `libairplay.so` or a
 separate pairing daemon. The Bluetooth/iAP2 bridge remains in the Rust daemon.
 
 Implemented here:
@@ -15,9 +15,13 @@ Implemented here:
 - Pinned 210 ABI guard, at most eight connections, bounded pairing bodies,
   private SDK symbols, and no private CF object crossing into stock 210.
 
-Events and media adapters are implemented behind the additional development
-flag `MHI2Q_CP_WIRELESS_MEDIA=1`: events, screen 110 and 16-bit PCM 100/101,
-including microphone encryption. Without this flag, encrypted SETUP returns 461.
+Events, media (screen 110, AltScreen 111), compressed audio (MainHigh-102 AAC-LC
+and Opus voice 100/101), and 16-bit PCM fallback are all enabled by default in
+wireless owner mode (`CARPLAY_DIO_OWNER_MODE=wireless`). Individual subsystems can
+be disabled with `=0` (`CP_WIRELESS_PAIRING=0`, `CP_WIRELESS_MEDIA=0`,
+`CP_WIRELESS_AUDIO=0`, `CP_WIRELESS_ALT=0`) for isolated tests or
+diagnostics. Wired mode (`CARPLAY_DIO_OWNER_MODE=wired` or unset) never enables
+any wireless hook feature.
 Bonjour and `/info` now publish the persisted `pi` and supported capabilities.
 The stock210 bridge acknowledges readiness only after the hook, advertisement
 and listener agree; iAP2 StartSession uses that same identity.
@@ -26,7 +30,7 @@ This build must not be installed by the older 280 replacement bundle.
 ## Offline build and test
 
 ```sh
-bash scripts/build_hook_wireless.sh
+bash scripts/build_hook.sh
 python3 tests/carplay_lab/qnx/qemu_capture.py --wireless-hook-qemu \
   --mesh --start-experiment --seed-display --skip-hid-qemu \
   --mdnsd --mock-mac-qemu --interface-lo0-qemu
@@ -37,19 +41,33 @@ python3 wireless/integration/build_stock210_review.py
 cargo test --manifest-path wireless/daemon/Cargo.toml
 ```
 
-The dedicated build writes `build/wireless/libcarplay_hook.so`; the ordinary
-wired build keeps `HOOK_WIRELESS=0`. `HOOK_AUDIO=0` can isolate control testing.
-The SDK builder reads `Refferences/Carplay` in place, records source hashes,
-and renames SDK globals `cp280_*`. All those symbols remain hidden.
-The build requires the local `qnx65-armv7-toolchain:latest` Docker image.
+The unified build writes `build/wireless/libcarplay_hook.so` (and
+`libcarplay_apac.so`) with wired, wireless, audio, and the
+production receiver bridge (`wireless/receiver_bridge`, formerly the separate
+`libdio_receiver_bridge.so`): `dio_bridge_*.c` compile each bridge source under
+`dio_bridge_profile.h`. It adds eight interposers to the export allowlist
+(`kill`, `bind`, `CFObjectSetPropertyCString`, `_ZnwjRKSt9nothrow_t`, `_ZdlPv`,
+`AirPlayReceiverServerCreate`, `AirPlayReceiverServerSetDelegate`,
+`DNSServiceRegister`) and serves CPRX on `127.0.0.1:57343`. All of them pass
+straight through to the stock symbol unless `CARPLAY_DIO_OWNER_MODE=wireless`,
+so the same library is the only DIO preload for wired and wireless.
+To build just the pairing archive, run this from the repository root with
+Python 3, Docker and the local `qnx65-armv7-toolchain:latest` image:
+
+```sh
+python3 hook/wireless/build_pairing.py
+```
+
+The builder compiles the pairing subset of `wireless/vendor/carplay/sdk/AccessorySDK/` and the QNX
+wrappers `pairing_sdk.c` and `mfi_stock.c` with `hook/wireless/shims/glib.h`.
+It writes `build/wireless-sdk/libwireless_pairing.a` and a source hash manifest.
+SDK globals receive the private `cp280_` prefix.
 
 Runtime configuration for the offline candidate:
 
 ```text
-MHI2Q_DIO_OWNER_MODE=wireless
-MHI2Q_CP_WIRELESS_PAIRING=1
-MHI2Q_CP_WIRELESS_MEDIA=1
-MHI2Q_CP_PAIRING_DIR=/mnt/persist/mhi2q-carplay/pairing
+CARPLAY_DIO_OWNER_MODE=wireless
+CP_PAIRING_DIR=/mnt/persist/carplay/pairing
 ```
 
 Default pairing parent is created with mode 0700. A configured directory must

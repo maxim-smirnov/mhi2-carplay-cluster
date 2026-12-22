@@ -72,11 +72,12 @@ def main() -> int:
         report["openssl"] = run("openssl-version", ["openssl", "version"]).strip()
         cargo = ["cargo", "--offline", "--manifest-path", str(MANIFEST)]
         run("default-tests", [cargo[0], "test", *cargo[1:], "--all-targets"])
-        run("default-build", [cargo[0], "build", *cargo[1:], "--bin", "mhi2q-wireless-daemon"])
-        binary = out / "host-target/debug/mhi2q-wireless-daemon"
+        run("default-build", [cargo[0], "build", *cargo[1:], "--bin", "wireless-daemon"])
+        binary = out / "host-target/debug/wireless-daemon"
         data = binary.read_bytes()
         markers = [b"NOT_A_REAL_MFI_IDENTITY", b"mhi2q-test-only-mfi",
-                   b"synthetic MFi OpenSSL", b"mfiq_verify"]
+                   b"synthetic MFi OpenSSL", b"mfiq_verify", b"[native-api-lab]",
+                   b"10.0.3.2:32502", b"native API lab requires"]
         if any(marker in data for marker in markers):
             raise RuntimeError("synthetic provider marker in default daemon")
         report["checks"].append({"name": "default-binary-isolation", "passed": True,
@@ -100,11 +101,11 @@ def main() -> int:
             qnx_build = [
                 "docker", "run", "--rm", "--platform=linux/amd64",
                 "-v", f"{ROOT.parents[1]}:/src", "-w", "/src/Patches/mhi2-carplay",
-                "qnx65-armv7-toolchain:latest", "/opt/rust/qnx-cargo", "build",
+                os.environ.get("QNX_RUST_IMAGE", "qnx65-armv7-toolchain:rust"), "/opt/rust/qnx-cargo", "build", "--frozen",
                 "--manifest-path", "/src/Patches/mhi2-carplay/wireless/daemon/Cargo.toml",
-                "--bin", "mhi2q-wireless-daemon"]
+                "--bin", "wireless-daemon"]
             run("qnx-default-build", qnx_build)
-            qnx_binary = MANIFEST.parent / "target/armv7-unknown-nto-qnx650/release/mhi2q-wireless-daemon"
+            qnx_binary = MANIFEST.parent / "target/armv7-unknown-nto-qnx650/release/wireless-daemon"
             qnx_data = qnx_binary.read_bytes()
             if any(marker in qnx_data for marker in markers):
                 raise RuntimeError("synthetic provider marker in QNX daemon")

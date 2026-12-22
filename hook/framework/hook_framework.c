@@ -15,11 +15,55 @@
 #include <string.h>
 #include <time.h>
 #include <errno.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <net/if.h>
 
 DEFINE_LOG_MODULE(HOOK);
 
-#define MAX_MODULES 16
-#define INJECT_QUEUE_CAPACITY 8
+#include "../wireless/iap2_semantic.h"
+#define SEMANTIC_QUEUE_CAP 64u
+static pthread_mutex_t semantic_rx=PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t semantic_tx=PTHREAD_MUTEX_INITIALIZER;
+static struct { uint8_t bytes[512];size_t length; } semantic_queue[SEMANTIC_QUEUE_CAP];
+static unsigned semantic_head,semantic_count;
+static int semantic_active;
+static unsigned semantic_location;
+static uint16_t semantic_msgid(const uint8_t *frame, size_t size) {
+    return (frame && size >= 6) ? (uint16_t)(((uint16_t)frame[4] << 8) | frame[5]) : 0;
+}
+static hook_result_t semantic_send(const uint8_t *frame,size_t size) {
+    pthread_mutex_lock(&semantic_tx);
+    if(!semantic_active||!frame||!size||size>512){pthread_mutex_unlock(&semantic_tx);return HOOK_ERR_IO;}
+    if(semantic_count==SEMANTIC_QUEUE_CAP) {
+        /* Never let periodic GPS/NMEA (0xFFFB) starve telephony or RGI commands:
+         * drop incoming GPS when full, or evict the oldest queued 0xFFFB for control frames. */
+        if(semantic_msgid(frame,size)==0xfffbu) {
+            pthread_mutex_unlock(&semantic_tx);return HOOK_ERR_IO;
+        }
+        unsigned evicted=SEMANTIC_QUEUE_CAP;
+        for(unsigned k=0;k<semantic_count;++k) {
+            unsigned idx=(semantic_head+k)%SEMANTIC_QUEUE_CAP;
+            if(semantic_msgid(semantic_queue[idx].bytes,semantic_queue[idx].length)==0xfffbu) {
+                evicted=k;
+                break;
+            }
+        }
+        if(evicted==SEMANTIC_QUEUE_CAP){pthread_mutex_unlock(&semantic_tx);return HOOK_ERR_IO;}
+        for(unsigned k=evicted;k+1<semantic_count;++k) {
+            unsigned dst=(semantic_head+k)%SEMANTIC_QUEUE_CAP;
+            unsigned src=(semantic_head+k+1)%SEMANTIC_QUEUE_CAP;
+            semantic_queue[dst]=semantic_queue[src];
+        }
+        --semantic_count;
+    }
+    unsigned i=(semantic_head+semantic_count)%SEMANTIC_QUEUE_CAP;
+    memcpy(semantic_queue[i].bytes,frame,size);semantic_queue[i].length=size;++semantic_count;
+    pthread_mutex_unlock(&semantic_tx);return HOOK_OK;
+}
+
+#define MAX_MODULES 24
+#define INJECT_QUEUE_CAPACITY 16
 #define INJECT_FRAME_CAPACITY 512
 #define INJECT_SHUTDOWN_WAIT_MS 500
 /* True only for the main dio_manager process.  dio_manager exec()s helper processes that
@@ -28,17 +72,27 @@ DEFINE_LOG_MODULE(HOOK);
  * churn the server (Java keeps only the last) and steal it from dio_manager — where iAP2 +
  * libairplay + the cover-art tap actually run — so RGI/cover-art frames from dio_manager's
  * connection are silently dropped.  Gate the bus to dio_manager only.  Fail-open if /proc is
- * unreadable (unchanged behaviour). */
+ * unreadable (unchanged behaviour).  Cached per PID so 60 Hz callers (cursor_magnet) never
+ * re-open /proc/self/cmdline on every frame. */
 int hook_process_is_dio_manager(void) {
+    static pid_t cached_pid = -1;
+    static int cached_val = 1;
+    pid_t pid = getpid();
+    if (cached_pid == pid) return cached_val;
     char buf[256];
     int fd = open("/proc/self/cmdline", O_RDONLY);
-    int n;
-    if (fd < 0) return 1;
-    n = (int)read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 1;
-    buf[n] = 0;
-    return strstr(buf, "dio_manager") != NULL;
+    int n, res = 1;
+    if (fd >= 0) {
+        n = (int)read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            buf[n] = 0;
+            res = strstr(buf, "dio_manager") != NULL;
+        }
+    }
+    cached_val = res;
+    cached_pid = pid;
+    return res;
 }
 
 struct hook_module {
@@ -63,6 +117,16 @@ static struct {
      * real dio -> libNmeSDK CinemoCreateIAP PLT boundary. */
     void* cinemo_iap;
     int cinemo_iap_owner_pid;
+
+    /* Per-session carplay0 carrier readiness tracking (IFF_UP vs IFF_RUNNING).
+     * devnp-usbdnet.so sets IFF_RUNNING (0x40) only after usbdif_iface_detected
+     * (SET_INTERFACE on the NCM data interface); until then io-pkt returns
+     * ENETDOWN (250) to mdnsd multicast announcements on carplay0. */
+    uint64_t ncm_identify_start_ms;
+    uint64_t ncm_last_poll_ms;
+    bool ncm_carrier_running_seen;
+    bool ncm_carrier_warned_not_running;
+    bool ncm_airplay_info_seen;
 
     /* Function pointers (only the Cinemo NME seams we actually act on).
      * write/writev/MsgSend/MsgSendv were interposed but did nothing except
@@ -156,15 +220,33 @@ static void inject_deadline_after_ms(struct timespec* deadline, long ms) {
     }
 }
 
+static bool inject_worker_sleep_ms(long ms) {
+    struct timespec deadline;
+    int wait_rc = 0;
+    bool shutdown;
+
+    inject_deadline_after_ms(&deadline, ms);
+    pthread_mutex_lock(&g_inject_lock);
+    while (!g_inject_shutdown && wait_rc != ETIMEDOUT) {
+        wait_rc = pthread_cond_timedwait(&g_inject_cond, &g_inject_lock, &deadline);
+        if (wait_rc != 0 && wait_rc != ETIMEDOUT && wait_rc != EINTR) break;
+    }
+    shutdown = g_inject_shutdown;
+    pthread_mutex_unlock(&g_inject_lock);
+    return !shutdown;
+}
+
 static void* inject_worker_main(void* arg) {
+    uint32_t last_send_ok_gen = 0;
+    uint32_t last_link_err_gen = 0;
     (void)arg;
     LOG_INFO(LOG_MODULE, "iAP2 injection worker started");
     for (;;) {
         inject_item_t item;
-        void* iap = NULL;
-        int (*send_iap2)(void*, int, const void*, int) = NULL;
-        int (*release_iap)(void*) = NULL;
-        int ret;
+        unsigned int attempt = 0;
+        int ret = -1;
+        bool dropped = false;
+        bool aborted = false;
 
         pthread_mutex_lock(&g_inject_lock);
         while (!g_inject_shutdown && g_inject_count == 0)
@@ -178,41 +260,78 @@ static void* inject_worker_main(void* arg) {
         --g_inject_count;
         pthread_mutex_unlock(&g_inject_lock);
 
-        /* Revalidate immediately before sending.  A queued frame from an old
-         * phone generation is simply discarded after Identify/reconnect. */
-        ensure_fw_lock_init();
-        pthread_mutex_lock(&g_fw.lock);
-        if (!g_fw.shutting_down && g_fw.initialized &&
-            g_fw.ctx.inject.valid &&
-            g_fw.ctx.inject.generation == item.generation &&
-            g_fw.ctx.inject.link_session == item.link_session &&
-            g_fw.cinemo_iap && g_fw.cinemo_iap_owner_pid == (int)getpid() &&
-            g_fw.real_iap_send_iap2 && g_fw.real_iap_addref &&
-            g_fw.real_iap_release) {
-            iap = g_fw.cinemo_iap;
-            g_fw.real_iap_addref(iap);
-            send_iap2 = g_fw.real_iap_send_iap2;
-            release_iap = g_fw.real_iap_release;
-        }
-        pthread_mutex_unlock(&g_fw.lock);
+        for (;;) {
+            void* iap = NULL;
+            int (*send_iap2)(void*, int, const void*, int) = NULL;
+            int (*release_iap)(void*) = NULL;
+            long delay_ms;
 
-        if (!iap) {
+            /* Revalidate immediately before every attempt.  A queued frame from
+             * an old phone generation is simply discarded after Identify/reconnect. */
+            ensure_fw_lock_init();
+            pthread_mutex_lock(&g_fw.lock);
+            if (!g_fw.shutting_down && g_fw.initialized &&
+                g_fw.ctx.inject.valid &&
+                g_fw.ctx.inject.generation == item.generation &&
+                g_fw.ctx.inject.link_session == item.link_session &&
+                g_fw.cinemo_iap && g_fw.cinemo_iap_owner_pid == (int)getpid() &&
+                g_fw.real_iap_send_iap2 && g_fw.real_iap_addref &&
+                g_fw.real_iap_release) {
+                iap = g_fw.cinemo_iap;
+                g_fw.real_iap_addref(iap);
+                send_iap2 = g_fw.real_iap_send_iap2;
+                release_iap = g_fw.real_iap_release;
+            }
+            pthread_mutex_unlock(&g_fw.lock);
+
+            if (!iap) {
+                dropped = true;
+                break;
+            }
+
+            /* No hook/framework lock is held across the stock synchronous call. */
+            ret = send_iap2(iap, (int)item.link_session, item.frame, (int)item.len);
+            release_iap(iap);
+
+            if (ret == 0) {
+                last_send_ok_gen = item.generation;
+                break;
+            }
+
+            delay_ms = inject_not_ready_retry_delay_ms(
+                ret, attempt, item.generation, last_send_ok_gen, last_link_err_gen);
+            if (delay_ms <= 0L) {
+                if (ret != INJECT_CINEMO_RC_NOT_READY) {
+                    last_link_err_gen = item.generation;
+                }
+                break;
+            }
+
+            ++attempt;
+            if (!inject_worker_sleep_ms(delay_ms)) {
+                aborted = true;
+                break;
+            }
+        }
+
+        if (aborted) break;
+
+        if (dropped) {
             /* WARN: never expected in a live session (a lost StartListUpdates
              * or call command), so it must reach the log without carplay_verbose. */
             LOG_WARN(LOG_MODULE,
                      "Dropped stale semantic frame gen=%u session=%u len=%u",
                      (unsigned)item.generation, (unsigned)item.link_session,
                      (unsigned)item.len);
-            continue;
-        }
-
-        /* No hook/framework lock is held across the stock synchronous call. */
-        ret = send_iap2(iap, (int)item.link_session, item.frame, (int)item.len);
-        release_iap(iap);
-        if (ret != 0) {
+        } else if (ret != 0) {
             LOG_WARN(LOG_MODULE,
-                     "Stock ICinemoIAP::SendIAP2 failed session=%u len=%u rc=%d",
-                     (unsigned)item.link_session, (unsigned)item.len, ret);
+                     "Stock ICinemoIAP::SendIAP2 failed session=%u len=%u rc=%d attempts=%u",
+                     (unsigned)item.link_session, (unsigned)item.len, ret,
+                     attempt + 1u);
+        } else if (attempt > 0) {
+            LOG_INFO(LOG_MODULE,
+                     "Injected semantic frame via stock SendIAP2 session=%u len=%u (after %u retries)",
+                     (unsigned)item.link_session, (unsigned)item.len, attempt);
         } else {
             LOG_INFO(LOG_MODULE,
                      "Injected semantic frame via stock SendIAP2 session=%u len=%u",
@@ -357,6 +476,7 @@ static void log_unknown_52xx_msg(const uint8_t* buf, size_t len, uint16_t msgid,
     if (is_known_52xx_msg(msgid)) return;
 
     const char* dir_str = (dir == MSG_DIR_INCOMING) ? "IN" : "OUT";
+    (void)dir_str;
     LOG_WARN(LOG_MODULE, "Unknown 0x52xx msgid=0x%04X dir=%s len=%zu", msgid, dir_str, len);
     LOG_HEXDUMP(LOG_MODULE, "IAP2 0x52xx raw", buf, len);
 }
@@ -423,18 +543,122 @@ static bool module_wants_message(hook_module_t* mod, uint16_t msgid) {
     return false;
 }
 
-static bool dispatch_message(const iap2_frame_t* frame) {
+static bool dispatch_message(const iap2_frame_t* frame, msg_direction_t direction,
+                             const uint8_t* raw_buf, size_t raw_len) {
     bool consumed = false;
+    hook_context_t ctx = g_fw.ctx;
+    ctx.direction = direction;
+    ctx.msgid = frame->msgid;
+    ctx.raw_buf = raw_buf;
+    ctx.raw_len = raw_len;
+    ctx._priv = NULL;
     for (int i = 0; i < g_fw.module_count && !consumed; i++) {
         hook_module_t* mod = &g_fw.modules[i];
         if (!mod->active || !mod->def.on_message) continue;
         if (!module_wants_message(mod, frame->msgid)) continue;
-        g_fw.ctx.current_module = mod;
-        g_fw.ctx.msgid = frame->msgid;
-        consumed = mod->def.on_message(&g_fw.ctx, frame);
+        ctx.current_module = mod;
+        consumed = mod->def.on_message(&ctx, frame);
     }
-    g_fw.ctx.current_module = NULL;
     return consumed;
+}
+
+static uint64_t framework_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static int query_carplay0_flags(unsigned int* out_ifindex, unsigned int* out_flags) {
+    struct ifreq ifr;
+    unsigned int ifindex = if_nametoindex("carplay0");
+    int fd;
+    int rc;
+
+    if (out_ifindex) *out_ifindex = ifindex;
+    if (out_flags) *out_flags = 0;
+    if (ifindex == 0) return -1;
+
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, "carplay0", sizeof(ifr.ifr_name) - 1);
+    rc = ioctl(fd, SIOCGIFFLAGS, &ifr);
+    close(fd);
+    if (rc != 0) return -1;
+
+    if (out_flags) *out_flags = (unsigned int)(uint16_t)ifr.ifr_flags;
+    return 0;
+}
+
+void hook_note_ncm_carrier(const char* stage) {
+    unsigned int ifindex = 0;
+    unsigned int flags = 0;
+    uint64_t now_ms;
+    unsigned long long elapsed_ms;
+    int up, running;
+    bool is_transport;
+
+    if (!stage) return;
+    if (cp_dio_owner_is_wireless()) return;
+    is_transport = (strcmp(stage, "transport") == 0);
+    if (is_transport) {
+        if ((!g_fw.ctx.identify_accepted && !g_fw.ctx.auth_done) ||
+            g_fw.ncm_carrier_running_seen || g_fw.ncm_airplay_info_seen)
+            return;
+        now_ms = framework_now_ms();
+        if (now_ms != 0 && g_fw.ncm_last_poll_ms != 0 &&
+            now_ms - g_fw.ncm_last_poll_ms < 100ULL)
+            return;
+        g_fw.ncm_last_poll_ms = now_ms;
+    } else {
+        if (strcmp(stage, "airplay_info") == 0) {
+            if (g_fw.ncm_airplay_info_seen) return;
+            g_fw.ncm_airplay_info_seen = true;
+        }
+        now_ms = framework_now_ms();
+    }
+
+    (void)query_carplay0_flags(&ifindex, &flags);
+    up = (flags & IFF_UP) ? 1 : 0;
+    running = (flags & IFF_RUNNING) ? 1 : 0;
+    elapsed_ms = (now_ms != 0 && g_fw.ncm_identify_start_ms != 0 &&
+                  now_ms >= g_fw.ncm_identify_start_ms) ?
+                 (unsigned long long)(now_ms - g_fw.ncm_identify_start_ms) : 0ULL;
+    (void)up;
+    (void)elapsed_ms;
+
+    if (is_transport) {
+        if (!running) return;
+        g_fw.ncm_carrier_running_seen = true;
+        STATE_TRACE("NCM_CARRIER_STATE",
+                    "stage=carrier_ready ifindex=%u flags=0x%04x up=%d running=%d elapsed_ms=%llu",
+                    ifindex, flags, up, running, elapsed_ms);
+        LOG_WARN(LOG_MODULE,
+                 "carplay0 carrier became RUNNING after %llu ms (ifindex=%u flags=0x%04x)",
+                 elapsed_ms, ifindex, flags);
+        return;
+    }
+
+    if (running) g_fw.ncm_carrier_running_seen = true;
+    STATE_TRACE("NCM_CARRIER_STATE",
+                "stage=%s ifindex=%u flags=0x%04x up=%d running=%d elapsed_ms=%llu",
+                stage, ifindex, flags, up, running, elapsed_ms);
+
+    if (!running || g_fw.ncm_carrier_warned_not_running ||
+        strcmp(stage, "shutdown_before_info") == 0) {
+        if (!running) g_fw.ncm_carrier_warned_not_running = true;
+        LOG_WARN(LOG_MODULE,
+                 "carplay0 carrier stage=%s ifindex=%u flags=0x%04x up=%d running=%d "
+                 "running_ever=%d elapsed=%llums",
+                 stage, ifindex, flags, up, running,
+                 g_fw.ncm_carrier_running_seen ? 1 : 0, elapsed_ms);
+    } else {
+        LOG_INFO(LOG_MODULE,
+                 "carplay0 carrier stage=%s ifindex=%u flags=0x%04x up=%d running=%d elapsed=%llums",
+                 stage, ifindex, flags, up, running, elapsed_ms);
+    }
 }
 
 static void handle_state_messages(uint16_t msgid) {
@@ -448,6 +672,11 @@ static void handle_state_messages(uint16_t msgid) {
             g_fw.ctx.auth_done = false;
             g_fw.ctx.session_active = false;
             g_fw.ctx.rgd_component_valid = false;
+            g_fw.ncm_identify_start_ms = framework_now_ms();
+            g_fw.ncm_last_poll_ms = 0;
+            g_fw.ncm_carrier_running_seen = false;
+            g_fw.ncm_carrier_warned_not_running = false;
+            g_fw.ncm_airplay_info_seen = false;
 #if ENABLE_STATE_TRACE
             g_fw.ctx.lifecycle_generation = state_trace_begin_generation();
 #endif
@@ -461,6 +690,7 @@ static void handle_state_messages(uint16_t msgid) {
             g_fw.ctx.identify_accepted = true;
             LOG_INFO(LOG_MODULE, "Identify accepted (0x1D02)");
             STATE_TRACE("IAP_IDENTIFY_ACCEPTED", "msg=0x1d02");
+            hook_note_ncm_carrier("identify_accepted");
             notify_state(HOOK_EVENT_IDENTIFY_OK, NULL);
             break;
         case IAP2_MSG_IDENTIFY_END:
@@ -474,6 +704,7 @@ static void handle_state_messages(uint16_t msgid) {
             g_fw.ctx.auth_done = true;
             LOG_INFO(LOG_MODULE, "Auth complete (0xAA05)");
             STATE_TRACE("IAP_AUTH_COMPLETE", "msg=0xaa05");
+            hook_note_ncm_carrier("auth_complete");
             notify_state(HOOK_EVENT_AUTH_DONE, NULL);
             break;
         case IAP2_MSG_STOP_LOCATION:
@@ -505,12 +736,6 @@ static bool parse_array_bytes(void* arr, uint8_t** out_data, unsigned int* out_l
     *out_data = *(uint8_t**)((char*)arr + 0);
     *out_len = *(unsigned int*)((char*)arr + 4);
     return (*out_data != NULL && *out_len > 0);
-}
-
-static uint64_t framework_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
 /* bus_init() used to be fire-and-forget.  A single pthread/socket failure then
@@ -594,9 +819,17 @@ hook_result_t hook_framework_init(void) {
     /* One production-visible breadcrumb.  Absence means no interposed Cinemo
      * boundary was ever reached; presence proves ldqnx completed the preload
      * and the hook entered only after normal dio runtime began. */
+#ifdef CARPLAY_BUILD_STAMP
+#define CP_BUILD_STR_1(x) #x
+#define CP_BUILD_STR(x)   CP_BUILD_STR_1(x)
+#define CP_BUILD_TAG      CP_BUILD_STR(CARPLAY_BUILD_STAMP)
+#else
+#define CP_BUILD_TAG      __DATE__ " " __TIME__
+#endif
     if (!already_initialized)
         LOG_WARN(LOG_MODULE,
-                 "lazy runtime init complete (constructor-free; first Cinemo boundary)");
+                 "lazy runtime init complete (constructor-free; first Cinemo boundary; build=%s)",
+                 CP_BUILD_TAG);
     if (!already_initialized)
         STATE_TRACE("HOOK_RUNTIME_INIT", "pid=%d", (int)getpid());
 
@@ -638,7 +871,20 @@ void hook_framework_shutdown(void) {
     memset(&g_fw.ctx.inject, 0, sizeof(g_fw.ctx.inject));
     pthread_mutex_unlock(&g_fw.lock);
 
+    /* Fence in-flight wireless semantic / NMEA callbacks before tearing down modules. */
+    pthread_mutex_lock(&semantic_rx);
+    pthread_mutex_lock(&semantic_tx);
+    semantic_active = 0;
+    semantic_head = semantic_count = 0;
+    semantic_location = 0;
+    pthread_mutex_unlock(&semantic_tx);
+    pthread_mutex_unlock(&semantic_rx);
+
     notify_state(HOOK_EVENT_SHUTDOWN, NULL);
+    if ((g_fw.ctx.identify_accepted || g_fw.ctx.auth_done) &&
+        !g_fw.ncm_airplay_info_seen) {
+        hook_note_ncm_carrier("shutdown_before_info");
+    }
     STATE_TRACE("HOOK_SHUTDOWN", "pid=%d", (int)getpid());
 
     /* Module destructors used to run in unspecified ELF order, including when
@@ -757,6 +1003,7 @@ hook_result_t hook_inject_frame(const uint8_t* frame, size_t frame_len) {
         read_be16(frame + 2) != frame_len)
         return HOOK_ERR_PARAM;
     if (!g_fw.initialized || g_fw.shutting_down) return HOOK_ERR_INIT;
+    if(cp_dio_owner_is_wireless())return semantic_send(frame,frame_len);
 
     resolve_functions();
     if (!g_fw.real_iap_send_iap2 || !g_fw.real_iap_addref || !g_fw.real_iap_release)
@@ -916,10 +1163,6 @@ HOOK_EXPORT int _ZN14NmeIAP2Message6DecodeEPKhi(void* self, const uint8_t* buf, 
 
     uint16_t msgid = read_be16(buf + 4);
 
-    g_fw.ctx.direction = MSG_DIR_INCOMING;
-    g_fw.ctx.raw_buf = buf;
-    g_fw.ctx.raw_len = (size_t)len;
-
     {
         size_t dump_len = (frame_len <= (uint16_t)len) ? (size_t)frame_len : (size_t)len;
         log_unknown_52xx_msg(buf, dump_len, msgid, MSG_DIR_INCOMING);
@@ -934,9 +1177,19 @@ HOOK_EXPORT int _ZN14NmeIAP2Message6DecodeEPKhi(void* self, const uint8_t* buf, 
         .payload = (frame_len > 6) ? (buf + 6) : NULL,
         .payload_len = (frame_len > 6) ? (frame_len - 6) : 0
     };
+    if (msgid == IAP2_MSG_IDENTIFY_END) {
+        char hex[193];
+        size_t i, n = frame.payload_len > 64 ? 64 : frame.payload_len;
+        hex[0] = '\0';
+        for (i = 0; i < n; i++) {
+            snprintf(hex + i * 3, 4, "%02X ", frame.payload[i]);
+        }
+        LOG_WARN(LOG_MODULE, "Identify rejected (0x1D03) len=%zu payload=[%s]%s",
+                 frame.payload_len, hex, frame.payload_len > 64 ? "..." : "");
+    }
     state_trace_note_iap_semantic(MSG_DIR_INCOMING, msgid,
                                   frame.payload, frame.payload_len);
-    dispatch_message(&frame);
+    dispatch_message(&frame, MSG_DIR_INCOMING, buf, (size_t)len);
 
     return ret;
 }
@@ -995,10 +1248,6 @@ HOOK_EXPORT int _ZNK14NmeIAP2Message6EncodeER8NmeArrayIhE(const void* self, void
         .payload_len = (len > 6) ? (len - 6) : 0
     };
 
-    g_fw.ctx.direction = MSG_DIR_OUTGOING;
-    g_fw.ctx.raw_buf = data;
-    g_fw.ctx.raw_len = len;
-
     {
         size_t dump_len = (frame.frame_len <= len) ? frame.frame_len : len;
         log_unknown_52xx_msg(data, dump_len, frame.msgid, MSG_DIR_OUTGOING);
@@ -1012,7 +1261,7 @@ HOOK_EXPORT int _ZNK14NmeIAP2Message6EncodeER8NmeArrayIhE(const void* self, void
     state_trace_note_iap_semantic(MSG_DIR_OUTGOING, frame.msgid,
                                   frame.payload, frame.payload_len);
 
-    dispatch_message(&frame);
+    dispatch_message(&frame, MSG_DIR_OUTGOING, data, (size_t)len);
 
     return ret;
 }
@@ -1049,6 +1298,7 @@ HOOK_EXPORT int _ZN12NmeTransport4SendEPKhjPj(void* self, const uint8_t* buf, un
     if (ret != 0 || !have_frame) return ret;
 
     store_injection_context(buf, (size_t)len, frame.offset);
+    hook_note_ncm_carrier("transport");
     notify_transport_send(frame.msgid);
 
     return ret;
@@ -1094,6 +1344,7 @@ HOOK_EXPORT int _ZN12NmeTransport4RecvER8NmeArrayIhE(void* self, void* out_array
     /* Tap only on success.  On an error return the array may hold stale bytes;
      * re-feeding them would corrupt the reassembler with duplicates. */
     if (ret == 0 && have) {
+        hook_note_ncm_carrier("transport");
         state_trace_feed_iap_transport_rx(data, len);
         notify_transport_recv(data, len);
     }
@@ -1109,6 +1360,107 @@ HOOK_EXPORT int _ZN12NmeTransport4RecvER8NmeArrayIhE(void* self, void* out_array
  * dio_manager's dlopen/link, before dio has initialised itself.  Every hooked Cinemo/NME
  * boundary lazily calls hook_framework_init() on its first invocation, so all hook-owned
  * work starts on the first real iAP2 call. */
+HOOK_EXPORT int wireless_iap2_receive(unsigned kind,const uint8_t *data,size_t size) {
+    if(!cp_dio_owner_is_wireless()||!getenv("CP_SI_EPOCH")||!data||!size||size>8191||
+       (kind==CP_IAP2_BEGIN&&size>4096)||kind>CP_IAP2_FILE)return -1;
+    if(hook_framework_init()!=HOOK_OK||g_fw.shutting_down)return 0;
+    pthread_mutex_lock(&semantic_rx);
+    if(g_fw.shutting_down){pthread_mutex_unlock(&semantic_rx);return 0;}
+    int result=-1;
+    if(kind==CP_IAP2_BEGIN) {
+        iap2_tlv_t component,id;
+        if(!iap2_validate_frame(data,size)||read_be16(data+2)!=size||read_be16(data+4)!=0x1d01||
+           !iap2_find_tlv(data+6,size-6,30,&component)||
+           !iap2_find_tlv(component.value,component.value_len,0,&id)||id.value_len!=2||read_be16(id.value)!=16)goto done;
+        pthread_mutex_lock(&semantic_tx);
+        int already=semantic_active;
+        pthread_mutex_unlock(&semantic_tx);
+        if(already){
+            notify_transport_recv_reset();
+            pthread_mutex_lock(&semantic_tx);semantic_head=semantic_count=0;pthread_mutex_unlock(&semantic_tx);
+            notify_state(HOOK_EVENT_RESYNC,NULL);
+            uint8_t request[144];size_t length=iap2_build_now_playing_start(request,sizeof(request));
+            if(length)(void)hook_inject_message(0x5000,request,length);
+            result=1;goto done;
+        }
+        handle_state_messages(IAP2_MSG_IDENTIFY_START);
+        semantic_location=0;
+        /* Run the same module preparation as wired Encode on bounded owned
+         * storage. Identification on the daemon already advertised these
+         * capabilities; this initializes their parsers/subscriptions. */
+        uint8_t identify[8192];memcpy(identify,data,size);size_t used=size;
+        for(int i=0;i<g_fw.module_count;++i) {
+            hook_module_t *mod=&g_fw.modules[i];
+            if(mod->active&&mod->def.on_identify)used=mod->def.on_identify(&g_fw.ctx,identify,used,sizeof(identify));
+            if(used>sizeof(identify))goto done;
+        }
+        pthread_mutex_lock(&semantic_tx);semantic_active=1;semantic_head=semantic_count=0;pthread_mutex_unlock(&semantic_tx);
+        handle_state_messages(IAP2_MSG_IDENTIFY_ACCEPTED);
+        handle_state_messages(IAP2_MSG_AUTH_SUCCESS);
+        /* Route subscription must not depend on an incidental GPS packet. */
+        notify_transport_send(IAP2_MSG_LOCATION_INFO);result=1;
+    } else if(semantic_active&&kind==CP_IAP2_CONTROL) {
+        iap2_frame_t frame;
+        if(!iap2_validate_frame(data,size)||read_be16(data+2)!=size||!iap2_find_frame(data,size,&frame))goto done;
+        switch(frame.msgid) {
+        case 0x10db:case 0x5001:case 0x5201:case 0x5202:case 0x5204:case 0xa100:case 0xa102:case 0xfffa:case 0xfffc:
+        case 0x4155:case 0x4158:case 0x4171:case 0xae01:case 0xad01:case 0xad04:break;
+        default:goto done;
+        }
+        if(frame.msgid==0xfffc)semantic_location=0;
+        if(frame.msgid==0xfffa) {
+            unsigned requested=0;size_t off=6;
+            while(off<size) {
+                iap2_tlv_t t;if(!iap2_parse_tlv(data+off,size-off,&t))goto done;
+                if(t.id==1)requested|=1;
+                if(t.id==2)requested|=2;
+                off+=t.len;
+            }
+            semantic_location=requested;
+        }
+        (void)dispatch_message(&frame, MSG_DIR_INCOMING, data, size);result=1;
+    } else if(semantic_active&&kind==CP_IAP2_FILE) {
+        for(int i=0;i<g_fw.module_count;++i) {
+            hook_module_t *mod=&g_fw.modules[i];
+            if(mod->active&&mod->def.on_file_transfer)mod->def.on_file_transfer(data,size);
+        }
+        result=1;
+    }
+done:
+    pthread_mutex_unlock(&semantic_rx);return result;
+}
+HOOK_EXPORT int wireless_iap2_outgoing(uint8_t *data,size_t capacity) {
+    if(!data||capacity<512||!cp_dio_owner_is_wireless())return -1;
+    pthread_mutex_lock(&semantic_tx);int result=0;
+    if(semantic_active&&semantic_count) {
+        size_t size=semantic_queue[semantic_head].length;memcpy(data,semantic_queue[semantic_head].bytes,size);
+        semantic_head=(semantic_head+1)%SEMANTIC_QUEUE_CAP;--semantic_count;result=(int)size;
+    }
+    pthread_mutex_unlock(&semantic_tx);return result;
+}
+HOOK_EXPORT int wireless_iap2_nmea(const char *sentence,size_t length) {
+    if(!sentence||length<10||length>160||sentence[0]!='$'||!cp_dio_owner_is_wireless())return -1;
+    while(length&&(sentence[length-1]=='\r'||sentence[length-1]=='\n'))--length;
+    if(length<10||sentence[length-3]!='*')return -1;
+    unsigned checksum=0,expected=0;
+    for(size_t i=1;i<length-3;++i){if((unsigned char)sentence[i]<32||(unsigned char)sentence[i]>126)return -1;checksum^=(unsigned char)sentence[i];}
+    for(size_t i=length-2;i<length;++i) {
+        unsigned c=(unsigned char)sentence[i],v=c>='0'&&c<='9'?c-'0':c>='A'&&c<='F'?c-'A'+10:16;
+        if (v > 15) return -1;
+        expected = expected * 16 + v;
+    }
+    if(checksum!=expected)return -1;
+    unsigned type=!memcmp(sentence+3,"GGA,",4)?1:!memcmp(sentence+3,"RMC,",4)?2:0;
+    pthread_mutex_lock(&semantic_rx);
+    if(g_fw.shutting_down){pthread_mutex_unlock(&semantic_rx);return 0;}
+    int result=0;
+    if(semantic_active&&(semantic_location&type)) {
+        uint8_t payload[168];char text[161];memcpy(text,sentence,length);text[length]=0;
+        size_t size=iap2_build_tlv_str(payload,sizeof(payload),0,text);
+        result=size&&hook_inject_message(0xfffb,payload,size)==HOOK_OK?1:0;
+    }
+    pthread_mutex_unlock(&semantic_rx);return result;
+}
 __attribute__((destructor))
 static void hook_lib_fini(void) {
     hook_framework_shutdown();

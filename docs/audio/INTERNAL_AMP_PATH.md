@@ -1,14 +1,14 @@
 # Internal Amp Path
 
-*What happens to CarPlay media on an Audi coded for the internal (non-B&O) amplifier: the RCC MIBRoot route decision, the AudioProcess sink maps, the Jacinto C674x DSP, and the four-site RCC patch plan that would give it discrete 5.1. All static RE from 2026-09-19; nothing here has run on an internal-amp car.*
+*What happens to CarPlay media on an Audi coded for the internal amplifier: the RCC MIBRoot route decision, the AudioProcess sink maps, the Jacinto C674x DSP, and the four-site RCC patch plan that would give it discrete 5.1. All static RE from 2026-09-19; nothing here has run on an internal-amp car.*
 
 ---
 
 ## 📋 The answer first
 
-On an internal-amp car there is **no stock six-channel CarPlay route**. MIBRoot picks the stereo pair `eSRC_ENT_AMP_DIO_MEDIA (0x46e) → eSNK_SPEAKERS`, which allocates a 4-byte (2 × 16-bit) MOST source. The MMX still packs six TDM slots and the hook still writes PCM6, so C/LFE/Ls/Rs are simply not transported: expect front L/R only — worse than stock, because the upmix moves energy out of the fronts `[decompile]`.
+On an internal-amp car there is **no stock six-channel CarPlay route**. MIBRoot picks the stereo pair `eSRC_ENT_AMP_DIO_MEDIA (0x46e) → eSNK_SPEAKERS`, which allocates a 4-byte (2 × 16-bit) MOST source. If the six-channel hook path is forced on this route, C/LFE/Ls/Rs are not transported: only front L/R remain `[decompile]`. The installer prevents this by keeping internal-amplifier cars on the stock stereo path.
 
-The policy is therefore `AUDIO_SPATIAL=0` unless the RCC coding byte says external (`02`). The installer implements it: `custom.sh` (`read_amp`, `gate_audio`) reads `modifyE2P r FC 1` and rewrites the installed `carplay_startup.sh` to `AUDIO_SPATIAL=0` unless the byte is `02`; an unreadable byte also gives stereo. The Java UpMix row is left out on `DEVICETYPE_BASIC_2CH/BASIC_4CH/STANDARD_6CH` from the stock `AmplifierListener` `[code]`; the live `modifyE2P` output for one byte has not been seen on a car `[open]`. `AUDIO_STEREO_UPMIX=off` alone is not enough — it still writes PCM6 `L R 0 0 0 0`.
+The policy is therefore `AUDIO_SPATIAL=0` unless the RCC coding byte says external (`02`). The installer implements it: `custom.sh` (`read_amp`, `gate_audio`) reads `modifyE2P r FC 1` and rewrites the installed `carplay_startup.sh` to `AUDIO_SPATIAL=0` unless the byte is `02`; an unreadable byte also gives stereo. The Java UpMix row is left out on `DEVICETYPE_BASIC_2CH/BASIC_4CH/STANDARD_6CH` from the stock `AmplifierListener` `[code]`; the live `modifyE2P` output for one byte has not been seen on a car `[open]`. the MMI UpMix Off setting alone is not enough — it still writes PCM6 `L R 0 0 0 0`.
 
 A real internal 5.1 path is **feasible with no hard wall**, but needs RCC-only edits in two binaries (MIBRoot and the DSP image) and a car with the internal amp to test on.
 
@@ -85,7 +85,7 @@ Sources: [INTERNAL_AMP_MIBROOT_ROUTING](../sources/INTERNAL_AMP_MIBROOT_ROUTING.
 | `0x3E4` | +0 | SignalFlowId (dataset) | diagnostics |
 | `0x3E5` | +0 | **ChannelNo**: 2 → `INT_AMP_2CH`, 4 → `INT_AMP_4CH`, anything else → `INT_AMP_6CH` | loudspeaker diagnosis only |
 
-`sub_1DEFE4` builds `speakerCoding` (u16 at `AudioDiagPresCtrl+706`) only for `startLoudspeakerDiagnosis` (`sub_1DB4B0`) and the test-sound channel bound (`sub_1D0B0C`); it is not a property, not sent to deva, and not read by the mapper. The AudioDiag `CodedAmplifier` value (`0x20a2f4`, "please check Byte 11 ;-)") is the same byte-11 value. The `DEVICETYPE_*` enum (parser `0x1f81cc`: "120" BASIC_2CH, "121" BASIC_4CH, **"122" STANDARD_6CH = the internal 6-channel amp**, "140" ALPINE_BO_AUDI, "160"/"161" Bose, "181" ADVANCED_BO_AUDI = this car, …) comes from the DMM `AmplifierInfo` string and only drives HMI sound-setting capabilities. For the external branch nothing remaps by device type, so a **Bose** car (`Sound_System=2`) takes the same `DTCP51` route — its sink profile is unaudited `[open]`.
+`sub_1DEFE4` builds `speakerCoding` (u16 at `AudioDiagPresCtrl+706`) only for `startLoudspeakerDiagnosis` (`sub_1DB4B0`) and the test-sound channel bound (`sub_1D0B0C`); it is not a property, not sent to deva, and not read by the mapper. The AudioDiag `CodedAmplifier` value (`0x20a2f4`, "please check Byte 11 ;-)") is the same byte-11 value. The `DEVICETYPE_*` enum (parser `0x1f81cc`: "120" BASIC_2CH, "121" BASIC_4CH, **"122" STANDARD_6CH = the internal 6-channel amp**, "140" ALPINE_BO_AUDI, "160"/"161" Bose, "181" ADVANCED_BO_AUDI = this car, …) comes from the DMM `AmplifierInfo` string and only drives HMI sound-setting capabilities. For the external branch nothing remaps by device type, so a **Bose** car (`Sound_System=2`) takes the same `DTCP51` route — its six-channel sink profile and DSP matrix are now confirmed by the [cross-amplifier analysis](ODIS_AMP_MAPPING.md#external-amplifier-support) `[decompile]`.
 
 This car's dump `MU1316-EEProm.bin @0xF1`: `01 94 53 02 00 00 00 00 13 22 00 [02] 04 1a 00 10 2f 00 12 e5 01 70 09 04 be` — byte 11 = `02`, external `[car]` (matches `MU1316-LOG.txt` `Coding: 0194530200…`). Engineering scripts write it with `on -f rcc /ffs/extbin/apps/bin/VIPCmd ee bc Sound_System 1|2`.
 
@@ -98,7 +98,13 @@ Ranked ways to read it from an MMX shell at CarPlay start:
 | 3 | Java: `DSISound.ATTR_ACTIVEAMPLIFIERCAPABILITIES=35` → full amp id → `/tmp/carplay_amp_type` | the only way to tell Bose apart; boot ordering vs `carplay_startup.sh` unproven |
 | 4 | `on -f rcc sloginfo`, grep for `Amptype from EEPROM` and `speakerCoding =` | trace-scope dependent |
 
-The gate uses rank 1, once, at install time: `install_MoreIncredibleBash/mod/custom.sh` `read_amp` runs `on -f rcc /usr/apps/modifyE2P r FC 1` (`02` external, `01` internal, anything else unknown) and `gate_audio` rewrites the installed `carplay_startup.sh` to `AUDIO_SPATIAL=0` / `AUDIO_SPATIAL_ATMOS=0` for internal and unknown `[code]`. Recoding the amplifier later needs a reinstall.
+The installer now implements this policy in `read_amp` and `gate_audio`. The following is the earlier illustrative sketch, not the installer implementation:
+
+```sh
+# ponytail: one E2P byte decides the whole policy; fall back to stereo on any doubt
+SS=$(on -f rcc /usr/apps/modifyE2P r fc 1 2>/dev/null | awk '/^0x/{print $2}')
+case "$SS" in 02) export AUDIO_SPATIAL=1 ;; *) export AUDIO_SPATIAL=0 ;; esac
+```
 
 Sources: `INTERNAL_AMP_PATH_KNOWLEDGE`, [INTERNAL_AMP_MIBROOT_ROUTING](../sources/INTERNAL_AMP_MIBROOT_ROUTING.md), `MC_SELECTION_AUDIT`
 
@@ -215,9 +221,8 @@ Sources: `INTERNAL_AMP_6CH_PATCH_PLAN`, `INTERNAL_AMP_AUDIOPROCESS_SINKS`, `INTE
 
 1. Live behaviour of PCM6 + `ASAD=0xfc` on the internal BW-4 route: clean L/R, SPC rejection, or a level change.
 2. Whether the `AU_6CH` C6000 application accepts SPC input 9 with six channels on zone 0, and the 26-byte layout inside it.
-3. Bose external amps (`0x160`/`0x161`): sink profile, width acceptance and matrix unaudited — PCM6 unvalidated there.
-4. Which E2P bytes carry the detailed `CodedAmplifier` id.
-5. Exact `modifyE2P` stdout for a 1-byte read (confirm once on a unit).
+3. Which E2P bytes carry the detailed `CodedAmplifier` id.
+4. Exact `modifyE2P` stdout for a 1-byte read (confirm once on a unit).
 
 Sources: `INTERNAL_AMP_PATH_KNOWLEDGE` §2
 

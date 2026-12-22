@@ -24,7 +24,7 @@ typedef void (*hook_state_callback_t)(hook_context_t* ctx, int event, void* even
 typedef void (*hook_transport_callback_t)(hook_context_t* ctx, uint16_t msgid);
 
 /* ---- AirPlay seams -------------------------------------------------------
- * Three stock libairplay entry points are needed by more than one module, and
+ * Four stock libairplay entry points are needed by more than one module, and
  * an ELF symbol can only have one definition in this shared object.  The
  * framework owns them (framework/airplay_seams.c) and modules subscribe here
  * instead of one module interposing on another's behalf.
@@ -41,9 +41,27 @@ typedef struct {
     int result;
 } hook_setup_ctx_t;
 
+typedef struct {
+    void* session;
+    uint32_t flags;
+    const void* command;
+    const void* qualifier;
+    const void* params;
+    void** response_out;
+    int result;
+    int handled;
+    char command_text[96];
+    uint64_t feedback_epoch;
+    uint32_t trace_sequence;
+    int feedback_query;
+    int feedback_nonmedia;
+    int tracing;
+} hook_control_ctx_t;
+
 typedef void (*hook_setup_callback_t)(hook_setup_ctx_t* setup);
 typedef void (*hook_server_info_callback_t)(void* session, void* info);
 typedef void (*hook_teardown_callback_t)(void* session, void* request, int reason);
+typedef void (*hook_control_callback_t)(hook_control_ctx_t* control);
 
 typedef struct {
     /* AirPlayReceiverSessionSetup: before stock, after stock, and after every
@@ -60,6 +78,11 @@ typedef struct {
     hook_teardown_callback_t on_teardown;
     /* After stock has stopped/joined its stream workers. */
     hook_teardown_callback_t on_teardown_final;
+    /* AirPlayReceiverSessionControl: before stock (allowing a module to claim
+     * commands stock 210 does not implement, such as suggestUI) and after stock
+     * (for response mutation/caching and diagnostics). */
+    hook_control_callback_t on_control;
+    hook_control_callback_t on_control_response;
 } hook_airplay_seams_t;
 
 /* The 210 HTTP adapter owns the binary ABI. Modules own protocol state.
@@ -82,6 +105,7 @@ typedef struct {
 #define HOOK_EVENT_IDENTIFY_OK      6
 #define HOOK_EVENT_IDENTIFY_END     7
 #define HOOK_EVENT_AUTH_DONE        8
+#define HOOK_EVENT_RESYNC           9
 
 /* Hook Module Definition.
  *
@@ -109,6 +133,8 @@ typedef struct {
      * a new Identify so partial reassembly cannot cross sessions. */
     hook_transport_recv_sink_t on_transport_recv;
     hook_transport_recv_reset_t on_transport_recv_reset;
+    /* Negotiated, ordered file payload; link validation belongs to daemon. */
+    void (*on_file_transfer)(const uint8_t *,size_t);
 
     hook_airplay_seams_t airplay;
 
@@ -150,6 +176,26 @@ static inline void inject_note_link(injection_ctx_t* inj, uint8_t session) {
 static inline void inject_unlink(injection_ctx_t* inj) {
     inj->linked = false;
     inj->valid = false;
+}
+
+/* Cinemo ICinemoIAP::SendIAP2 returns rc=13 during the 15-80 ms window after
+ * 0xAA05 (AuthComplete) before Cinemo finishes its post-auth state transition
+ * (causing wired 0xAD00 StartAppLinks and initial 0xA101 VehicleStatusUpdate
+ * to fail on the first attempt). Retry only rc=13 before any send has succeeded
+ * or hit a terminal link error on this generation. */
+#define INJECT_CINEMO_RC_NOT_READY    13
+#define INJECT_NOT_READY_MAX_RETRIES  4u
+
+static inline long inject_not_ready_retry_delay_ms(int rc, unsigned int attempt,
+                                                   uint32_t item_gen,
+                                                   uint32_t last_send_ok_gen,
+                                                   uint32_t last_link_err_gen) {
+    static const long delays_ms[INJECT_NOT_READY_MAX_RETRIES] = { 50L, 100L, 150L, 250L };
+    if (rc != INJECT_CINEMO_RC_NOT_READY) return 0L;
+    if (attempt >= INJECT_NOT_READY_MAX_RETRIES) return 0L;
+    if (last_send_ok_gen != 0u && last_send_ok_gen == item_gen) return 0L;
+    if (last_link_err_gen != 0u && last_link_err_gen == item_gen) return 0L;
+    return delays_ms[attempt];
 }
 
 /* Hook Context */
@@ -213,5 +259,6 @@ uint8_t* hook_identify_grow(hook_context_t* ctx, size_t len, size_t new_len, siz
 bool hook_is_ready(void);
 bool hook_is_active(void);
 uint16_t hook_get_component_id(void);
+void hook_note_ncm_carrier(const char* stage);
 
 #endif /* CARPLAY_HOOK_FRAMEWORK_H */

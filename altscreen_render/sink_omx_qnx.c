@@ -33,6 +33,7 @@
 #include "OMX_Video.h"
 
 #include "screen_egl_present.h"
+#include "h264_sps.h"
 #include "pipeline_timing.h"
 #include "../common/alt_timing_stats.h"
 #include "loader/loader_layout.h"
@@ -44,6 +45,13 @@
 #include <time.h>
 #include <errno.h>
 #include <stddef.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <sys/types.h>
+#include <fcntl.h>
+#if defined(__QNX__) && !defined(__APPLE__) && !defined(__linux__)
+#include <sys/neutrino.h>   /* setprio() */
+#endif
 
 #define kOMXDecoderName   "OMX.qcom.video.decoder.avc"
 #define kInPortIndex      0
@@ -67,10 +75,12 @@ typedef struct {
     OMX_BUFFERHEADERTYPE   **outBufs;  OMX_U32 nOutBufs;
     OMX_U32                 *freeIn;   OMX_U32 freeInHead, freeInTail;
 
-    int32_t                  width, height;
+    int32_t                  outWidth, outHeight; /* panel RGBA8888 output (1440x542) */
+    int32_t                  width, height;       /* OMX decoded stream geometry (from SPS) */
     screen_egl_present_t     *present;   /* tiled Screen windows + GPU RGBA output */
     OMX_U32                  presentOutCount;
-    int32_t                  presentWidth, presentHeight;
+    int32_t                  presentWidth, presentHeight;       /* RGBA output size */
+    int32_t                  presentSrcWidth, presentSrcHeight; /* attached 32m source size */
     volatile int             winReady;   /* read lock-free on the OMX callback thread */
 
     pthread_mutex_t          lock;
@@ -78,6 +88,10 @@ typedef struct {
     volatile OMX_STATETYPE   state;
     volatile int             stateReached;
     volatile int             omxError;
+    /* Vendor Timeout(0x80001011)/Hardware(0x80001009)/Invalid(0x8000100A)
+     * while starting or decoding: the core itself reported, teardown is
+     * pointless and every further OMX call risks the wedged-CS hang. */
+    volatile int             coreFatal;
     volatile int             running;
     int                      callbacksClosing;
     unsigned int             callbacksActive;
@@ -116,11 +130,17 @@ typedef struct {
     unsigned long            outputPostFailed;
     uint64_t                 newestInputMs; /* protected by lock; QNX is 32-bit */
     int                      presentationHealthy;
+    int                      loaderReady; /* posted for this session; guarded by lock */
     int                      presentConsecutiveFails;
     int                      presentRecoveryPending;
     int                      presentRecoveryAttempts;
     int                      presentNeedsFullRebuild;
     unsigned long long       presentRecoveryAfterMs;
+    unsigned long            bitstreamErrors;
+    int                      bitstreamStallArmed;
+    unsigned long            bitstreamStallInputBase;
+    unsigned long            bitstreamStallInFlight;
+    unsigned long long       bitstreamStallSinceMs;
     uint8_t                  config[4096];
     uint32_t                 configLen;
     volatile int             viewAreaMode; /* control thread -> loader: 0=fullscreen, 1=smallscreen */
@@ -130,6 +150,7 @@ typedef struct {
 static ScreenSink g_ss;
 static unsigned long long _NowMs(void);
 static void _AbsTimeoutMs(struct timespec *ts, long ms);
+static void _FatalNotePresented(void); /* first presented frame resets deaths */
 
 /* Data callbacks dereference OMX/Screen arrays which teardown frees.  Close the
  * callback gate first, then join the presenter before changing OMX state or
@@ -165,8 +186,40 @@ static OMX_ERRORTYPE _OnEvent(OMX_HANDLETYPE c, OMX_PTR app, OMX_EVENTTYPE ev,
          * creates a FillDone/FreeBuffer race on this component. */
         fprintf(stderr, "altscreen_render[qnx]: PortSettingsChanged(out) ignored (stock-210 parity)\n");
     } else if (ev == OMX_EventError) {
-        me->omxError = 1;
-        fprintf(stderr, "altscreen_render[qnx]: OMX_EventError 0x%x\n", (unsigned)d1);
+        if (me->running && me->started &&
+            ((OMX_ERRORTYPE)d1 == OMX_ErrorStreamCorrupt ||
+             (OMX_ERRORTYPE)d1 == OMX_ErrorMbErrorsInFrame)) {
+            ++me->bitstreamErrors;
+            me->presentationHealthy = 0;
+            if (!me->bitstreamStallArmed) {
+                me->bitstreamStallArmed = 1;
+                me->bitstreamStallInputBase = me->inputSubmitted;
+                me->bitstreamStallInFlight = me->inputSubmitted >= me->inputReturned
+                    ? me->inputSubmitted - me->inputReturned : 0;
+                me->bitstreamStallSinceMs = 0;
+            }
+            fprintf(stderr,
+                    "altscreen_render[qnx]: OMX_EventError 0x%x (bitstream error #%lu) -> keep decoding\n",
+                    (unsigned)d1, me->bitstreamErrors);
+        } else {
+            me->omxError = 1;
+            /* Vendor codes only while starting/decoding.  During OUR teardown the
+             * component legitimately reports InvalidState etc. as it is forced
+             * down — that is renderer-local, never "core is dead".  The teardown
+             * helper deadline is the wedge detector on that path. */
+            if (!me->callbacksClosing &&
+                (d1 == 0x80001011u /* vendor Timeout */ ||
+                 d1 == 0x80001009u /* Hardware */ ||
+                 d1 == 0x8000100Au /* Invalid */)) {
+                me->coreFatal = 1;
+                fprintf(stderr,
+                        "altscreen_render[qnx]: OMX_EventError 0x%x -> CORE FATAL\n",
+                        (unsigned)d1);
+            } else {
+                fprintf(stderr, "altscreen_render[qnx]: OMX_EventError 0x%x\n",
+                        (unsigned)d1);
+            }
+        }
     }
     pthread_cond_broadcast(&me->cond);
     pthread_mutex_unlock(&me->lock);
@@ -212,6 +265,7 @@ static int _PresentGpu(ScreenSink *me, OMX_BUFFERHEADERTYPE *b) {
         result = screen_egl_present_frame(me->present, (unsigned int)i,
                                           b->nFilledLen);
         pthread_mutex_lock(&me->lock);
+        me->loaderReady = 0; /* the first video attempt stops the waiting renderer */
         if (result == 0) {
             me->outputPosted++;
             if (me->timing_enabled) {
@@ -246,6 +300,7 @@ static int _PresentGpu(ScreenSink *me, OMX_BUFFERHEADERTYPE *b) {
             me->presentRecoveryAttempts = 0;
             me->presentRecoveryAfterMs = 0;
             pthread_mutex_unlock(&me->lock);
+            _FatalNotePresented(); /* presented frame: the core is alive again */
             return 0;
         }
         me->outputPostFailed++;
@@ -278,16 +333,28 @@ static int _PresentGpu(ScreenSink *me, OMX_BUFFERHEADERTYPE *b) {
  * on Qualcomm's component thread. No timer, age cutoff or compressed-frame drop. */
 static void *_PresentThread(void *arg) {
     ScreenSink *me = (ScreenSink *)arg;
+    OMX_U32 held = (OMX_U32)-1; /* only during the bounded Apple flight */
     pthread_mutex_lock(&me->lock);
     for (;;) {
         OMX_U32 slot;
         OMX_BUFFERHEADERTYPE *b;
         int recycle, timing;
+        long holdMs;
         OMX_ERRORTYPE err;
-        while (!me->presentStop && me->presentCount == 0)
+        while (!me->presentStop && me->presentCount == 0) {
+            if (held != (OMX_U32)-1) {
+                struct timespec tick;
+                _AbsTimeoutMs(&tick,33);
+                /* Even a phone sending a single static picture completes the
+                 * flight. The held OMX slot cannot be refilled underneath GPU. */
+                pthread_cond_timedwait(&me->cond,&me->lock,&tick);
+                break;
+            }
             pthread_cond_wait(&me->cond, &me->lock);
+        }
         if (me->presentStop) break;
-        if (me->mailbox && me->presentCount > 1) {
+        holdMs = me->present ? screen_egl_present_loader_hold_remaining_ms(me->present) : 0;
+        if ((me->mailbox || holdMs > 0 || held != (OMX_U32)-1) && me->presentCount > 1) {
             OMX_U32 i, keep = me->presentCount - 1, discard;
             int picture = 0;
             /* Snapshot only: a synchronous refill cannot postpone the selected
@@ -323,9 +390,50 @@ static void *_PresentThread(void *arg) {
             if (me->presentStop)
                 break;
         }
-        slot = me->presentQueue[me->presentHead];
-        me->presentHead = (me->presentHead + 1) % me->nOutBufs;
-        --me->presentCount;
+        if (me->present) {
+            holdMs = screen_egl_present_loader_hold_remaining_ms(me->present);
+            if (holdMs > 0) {
+                struct timespec holdTs;
+                if (holdMs > 50L) holdMs = 50L;
+                _AbsTimeoutMs(&holdTs, holdMs);
+                pthread_cond_timedwait(&me->cond, &me->lock, &holdTs);
+                continue;
+            }
+        }
+        if (me->presentCount) {
+            /* Empty output cannot evict the only usable flight picture. */
+            OMX_U32 head=me->presentQueue[me->presentHead];
+            if (held != (OMX_U32)-1 && !me->outBufs[head]->nFilledLen) {
+                OMX_BUFFERHEADERTYPE *empty=me->outBufs[head];
+                me->presentHead=(me->presentHead+1)%me->nOutBufs;
+                --me->presentCount;
+                me->presentOwned[head]=0;
+                pthread_mutex_unlock(&me->lock);
+                err=OMX_FillThisBuffer(me->decoder,empty);
+                pthread_mutex_lock(&me->lock);
+                if (err != OMX_ErrorNone) { me->omxError=1; me->presentStop=1; break; }
+                if (me->presentStop) break;
+                slot=held; held=(OMX_U32)-1;
+                goto selected_output;
+            }
+            if (held != (OMX_U32)-1) {
+                OMX_BUFFERHEADERTYPE *previous=me->outBufs[held];
+                me->presentOwned[held]=0;
+                held=(OMX_U32)-1;
+                pthread_mutex_unlock(&me->lock);
+                err=OMX_FillThisBuffer(me->decoder,previous);
+                pthread_mutex_lock(&me->lock);
+                if (err != OMX_ErrorNone) { me->omxError=1; me->presentStop=1; break; }
+                if (me->presentStop) break;
+            }
+            slot = me->presentQueue[me->presentHead];
+            me->presentHead = (me->presentHead + 1) % me->nOutBufs;
+            --me->presentCount;
+        } else {
+            slot=held;
+            held=(OMX_U32)-1;
+        }
+selected_output:
         b = me->outBufs[slot];
         if (me->timing_enabled)
             alt_timing_elapsed(&me->present_queue_timing, me->presentQueuedUs[slot],
@@ -337,7 +445,12 @@ static void *_PresentThread(void *arg) {
         timing = me->timing_enabled;
         /* Clear before FillThisBuffer: a component may callback synchronously.
          * Teardown joins this thread before any OMX state/free operation. */
-        me->presentOwned[slot] = 0;
+        if (recycle && b->nFilledLen && screen_egl_present_transition_active(me->present)) {
+            held=slot;
+            recycle=0;
+        } else {
+            me->presentOwned[slot] = 0;
+        }
         pthread_mutex_unlock(&me->lock);
         if (recycle) {
             uint64_t started = timing ? alt_timing_now_us() : 0;
@@ -359,6 +472,7 @@ static void *_PresentThread(void *arg) {
     }
     /* Pending buffers never reached GPU. Keep them on the client side for the
      * normal Idle->Loaded FreeBuffer sequence; never feed old-session frames. */
+    if (held != (OMX_U32)-1) me->presentOwned[held]=0;
     me->presentCount = 0;
     me->presentExited = 1;
     pthread_cond_broadcast(&me->cond);
@@ -400,6 +514,16 @@ static OMX_ERRORTYPE _OnFillDone(OMX_HANDLETYPE c, OMX_PTR app, OMX_BUFFERHEADER
             /* Never overwrite a queued/live GPU buffer on a broken callback. */
             me->omxError = 1;
             fprintf(stderr, "altscreen_render[qnx]: invalid/duplicate output ownership; decoder restart required\n");
+        } else if (b->nFlags & OMX_BUFFERFLAG_DATACORRUPT) {
+            /* A component may report a damaged/concealed picture through
+             * FillDone without OMX_EventError. Never publish it as healthy
+             * video. Keep returned buffers client-owned for normal teardown;
+             * the existing health/transport path obtains a fresh config+IDR. */
+            me->omxError = 1;
+            me->presentationHealthy = 0;
+            me->presentStop = 1;
+            fprintf(stderr, "altscreen_render[qnx]: corrupt decoded picture flags=0x%x; fresh decoder/IDR required\n",
+                    (unsigned)b->nFlags);
         } else {
             uint64_t pictureMs = b->nTimeStamp > 0 ? (uint64_t)b->nTimeStamp / 1000ULL : 0;
             uint64_t nowMs = _NowMs();
@@ -414,6 +538,15 @@ static OMX_ERRORTYPE _OnFillDone(OMX_HANDLETYPE c, OMX_PTR app, OMX_BUFFERHEADER
             me->presentQueue[(me->presentHead + me->presentCount) % me->nOutBufs] = slot;
             ++me->presentCount;
             ++me->outputFilled;
+            if (me->bitstreamStallArmed && b->nFilledLen > 0) {
+                if (me->bitstreamStallInFlight > 0) {
+                    --me->bitstreamStallInFlight;
+                } else if (me->inputSubmitted > me->bitstreamStallInputBase) {
+                    me->bitstreamStallArmed = 0;
+                    me->bitstreamStallSinceMs = 0;
+                    fprintf(stderr, "altscreen_render[qnx]: decoder output continued after bitstream error\n");
+                }
+            }
             if (me->outputFilled <= 3 || ((me->outputFilled % 600) == 0 && log_verbose_marker()))
                 fprintf(stderr, "altscreen_render[qnx]: FillBufferDone #%lu filled=%u queue=%u posted=%lu age=%llu ms\n",
                         me->outputFilled, (unsigned)b->nFilledLen, (unsigned)me->presentCount,
@@ -477,21 +610,227 @@ static unsigned long long _NowMs(void) {
         + (unsigned long long)ts.tv_nsec / 1000000ULL;
 }
 
+/* ---- wedged-video-core fatal path ----------------------------------------
+ * Field reports + QEMU run of this exact stack: once the core stops answering
+ * (Timeout 0x80001011 / Hardware 0x80001009 / Invalid 0x8000100A, or a hung
+ * lazy VCD_Init inside the first GetHandle), client-side OMX calls block
+ * forever and each abandoned client burns one of ~4 system decoder slots.
+ * Process exit is the only clean abandon, so every abnormal death goes
+ * through one guarded path: marker -> slog evidence -> _exit.  The marker
+ * lives in /tmp (RAM): it survives renderer restarts and is wiped by the
+ * reboot that is the only real cure.  Evidence is RAM-only too: the slog ring
+ * dies at reboot, while vidc*.dat are the firmware's own job (tpm video_fatal
+ * archives them to /var/log/ana_dumps/ramdumps before cleaning). */
+#define ALT_FATAL_DEATHS_MAX   2u
+#define ALT_FATAL_BACKOFF_MS   60000ULL
+#define ALT_FATAL_SLOG_CAP     (256u * 1024u)
+#define ALT_FATAL_SLOG_WAIT_MS 3000L
+#define ALT_REASON_MAX         96
+
+static const char *g_omx_stage; /* teardown helper stage; NULL when idle */
+
+static pthread_mutex_t _FatalGuardLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  _FatalGuardCond = PTHREAD_COND_INITIALIZER;
+static int             _FatalGuardTaken;
+
+static const char *_FatalStatePath(void) {
+    const char *p = getenv("ALT_FATAL_STATE");
+    return (p && *p) ? p : "/tmp/carplay_altscreen_fatal.txt";
+}
+
+static const char *_FatalSlogPath(void) {
+    const char *p = getenv("ALT_FATAL_SLOG");
+    return (p && *p) ? p : "/tmp/carplay_altscreen_slog.txt";
+}
+
+/* Parse "v1 <last_death_ms> <deaths> <reason>"; tolerant of garbage. */
+static int _FatalRead(unsigned *deaths, unsigned long long *last_ms,
+                      char *reason, size_t rsz) {
+    FILE *f = fopen(_FatalStatePath(), "r");
+    unsigned long long last = 0;
+    unsigned d = 0;
+    char tag[8] = {0}, why[ALT_REASON_MAX] = {0};
+    int ok;
+    if (!f) return -1;
+    ok = fscanf(f, "%7s %llu %u %95s", tag, &last, &d, why) == 4
+        && strcmp(tag, "v1") == 0;
+    fclose(f);
+    if (!ok) return -1;
+    *deaths = d;
+    *last_ms = last;
+    if (reason && rsz) snprintf(reason, rsz, "%s", why);
+    return 0;
+}
+
+static void _FatalWrite(unsigned deaths, unsigned long long last_ms,
+                        const char *reason) {
+    FILE *f;
+    const char *path = _FatalStatePath();
+    if (!reason) reason = "unspecified";
+    f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "altscreen_render[qnx]: fatal marker write FAILED %s\n",
+                path);
+        return;
+    }
+    fprintf(f, "v1 %llu %u %s\n", last_ms, deaths, reason);
+    fclose(f);
+}
+
+const char *av_sink_omx_stage(void) {
+    return g_omx_stage;
+}
+
+/* Copy the tail of src into dst, capped.  RAM-only files, best effort. */
+static void _FatalCopyTail(const char *src, const char *dst, size_t cap) {
+    char buf[4096];
+    ssize_t n;
+    off_t sz, off;
+    int in = open(src, O_RDONLY);
+    int out;
+    size_t total = 0;
+    if (in < 0) return;
+    sz = lseek(in, 0, SEEK_END);
+    off = (sz > 0 && (size_t)sz > cap) ? (off_t)(sz - (off_t)cap) : 0;
+    if (lseek(in, off, SEEK_SET) < 0) { close(in); return; }
+    out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) { close(in); return; }
+    while (total < cap && (n = read(in, buf, sizeof(buf))) > 0) {
+        size_t take = (size_t)n;
+        if (total + take > cap) take = cap - total;
+        if (write(out, buf, take) != (ssize_t)take) break;
+        total += take;
+    }
+    close(in);
+    close(out);
+}
+
+/* One sloginfo snapshot, hard-bounded: fork+exec, wait with deadline, SIGKILL,
+ * then tail-copy into the RAM file the collector picks up.  Never blocks the
+ * exit: on any overrun we proceed with partial/absent evidence. */
+static void _FatalSlogSnapshot(void) {
+    char tmp[256];
+    pid_t pid;
+    int waited_ms = 0, st;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", _FatalSlogPath());
+    fflush(NULL);
+    pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
+#if defined(__QNX__) && !defined(__APPLE__) && !defined(__linux__)
+        /* Not at the renderer's 15: a full slog dump froze playback on a busy
+         * unit (docs/LANDMINES.md, "Never pull a full sloginfo"). */
+        setprio(0, 10);
+#endif
+        execl("/proc/boot/sloginfo", "sloginfo", (char *)0);
+        execlp("sloginfo", "sloginfo", (char *)0);
+        _exit(127);
+    }
+    while (waitpid(pid, &st, WNOHANG) == 0 && waited_ms < ALT_FATAL_SLOG_WAIT_MS) {
+        struct timespec pause = { 0, 20L * 1000000L };
+        nanosleep(&pause, NULL);
+        waited_ms += 20;
+    }
+    if (waited_ms >= ALT_FATAL_SLOG_WAIT_MS) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &st, 0);
+        fprintf(stderr, "altscreen_render[qnx]: slog snapshot timed out; "
+                        "keeping partial evidence\n");
+    }
+    _FatalCopyTail(tmp, _FatalSlogPath(), ALT_FATAL_SLOG_CAP);
+    unlink(tmp);
+}
+
+void av_sink_fatal_exit(int exit_code, const char *reason) {
+    pthread_mutex_lock(&_FatalGuardLock);
+    if (_FatalGuardTaken) {
+        /* Another thread already owns marker/evidence/_exit.  Park forever —
+         * the first entrant is guaranteed to reach _exit (evidence is
+         * deadline-bounded), and the process dies with this thread. */
+        for (;;)
+            pthread_cond_wait(&_FatalGuardCond, &_FatalGuardLock);
+    }
+    _FatalGuardTaken = 1;
+    pthread_mutex_unlock(&_FatalGuardLock);
+
+    if (!reason || !*reason) reason = "unspecified";
+    fprintf(stderr, "altscreen_render[qnx]: FATAL %s -> marker/evidence/_exit(%d)\n",
+            reason, exit_code);
+
+    {
+        unsigned deaths = 0;
+        unsigned long long last = 0;
+        _FatalRead(&deaths, &last, NULL, 0);
+        _FatalWrite(deaths + 1, _NowMs(), reason);
+    }
+    _FatalSlogSnapshot();
+    _exit(exit_code);
+}
+
+/* Gate verdicts for new decoder starts.  Returns 0 = go, 1 = backoff (swallow
+ * frames, transport stays up), 2 = degraded until reboot.  A marker whose
+ * last-death timestamp lies in the future means CLOCK_MONOTONIC restarted —
+ * the unit rebooted, the cure happened, the budget is fresh again. */
+static unsigned g_fatal_degraded; /* deaths at degrade; the host test re-arms it */
+static int _FatalGate(unsigned long long now, unsigned *deaths_out,
+                      unsigned long long *retry_in_ms) {
+    unsigned deaths = 0;
+    unsigned long long last = 0;
+    *deaths_out = g_fatal_degraded;
+    *retry_in_ms = 0;
+    if (g_fatal_degraded) return 2;
+    if (_FatalRead(&deaths, &last, NULL, 0) != 0) return 0;
+    if (now && last && now < last) {
+        _FatalWrite(0, 0, "reset_reboot");
+        return 0;
+    }
+    if (deaths >= ALT_FATAL_DEATHS_MAX) {
+        *deaths_out = g_fatal_degraded = deaths;
+        return 2;
+    }
+    if (deaths > 0 && now && last && now - last < ALT_FATAL_BACKOFF_MS) {
+        *deaths_out = deaths;
+        *retry_in_ms = ALT_FATAL_BACKOFF_MS - (now - last);
+        return 1;
+    }
+    return 0;
+}
+
+/* A presented frame proves the core recovered: give the boot its full death
+ * budget back.  Once per process is enough — after the reset nothing re-fills
+ * the counter except a fresh fatal.  (File-scope flag: the host test suite
+ * re-arms it.) */
+static unsigned char g_fatal_present_reset_done;
+static void _FatalNotePresented(void) {
+    unsigned deaths = 0;
+    unsigned long long last = 0;
+    if (g_fatal_present_reset_done) return;
+    g_fatal_present_reset_done = 1;
+    if (_FatalRead(&deaths, &last, NULL, 0) == 0 && deaths != 0) {
+        _FatalWrite(0, last, "reset_presented");
+        fprintf(stderr, "altscreen_render[qnx]: presented after %u prior "
+                        "death(s); decoder budget reset\n", deaths);
+    }
+}
+
 /* ignoreError: a teardown must still wait for the state edge after an error
  * was latched, otherwise StateLoaded and FreeBuffer land on a component that
  * is still leaving Executing (OMX_ErrorIncorrectStateTransition 0x80001017,
  * OMX_ErrorPortUnpopulated 0x8000101C in the 2026-10-09 car log). */
+/* Returns 0, -1 on a latched error event, -2 when the edge never came. */
 static int _WaitStateEx(ScreenSink *me, OMX_STATETYPE want, long timeoutMs, int ignoreError) {
-    struct timespec ts; int err = 0;
+    struct timespec ts; int err = 0, timedOut = 0;
     _AbsTimeoutMs(&ts, timeoutMs);
     pthread_mutex_lock(&me->lock);
     while (!(me->stateReached && me->state == want) && (ignoreError || !me->omxError)) {
         if (pthread_cond_timedwait(&me->cond, &me->lock, &ts) == ETIMEDOUT) {
             fprintf(stderr, "altscreen_render[qnx]: _WaitState TIMEOUT (want=%d)\n", (int)want);
-            me->omxError = 1; break;
+            me->omxError = 1; timedOut = 1; break;
         }
     }
-    if (me->omxError) err = -1;
+    if (me->omxError) err = timedOut ? -2 : -1;
     me->stateReached = 0;
     pthread_mutex_unlock(&me->lock);
     return err;
@@ -501,6 +840,9 @@ static int _WaitState(ScreenSink *me, OMX_STATETYPE want, long timeoutMs) {
 }
 
 static void _DestroyPresent(ScreenSink *me) {
+    pthread_mutex_lock(&me->lock);
+    me->loaderReady = 0;
+    pthread_mutex_unlock(&me->lock);
     me->winReady = 0;
     if (me->present) {
         screen_egl_present_destroy(me->present);
@@ -508,20 +850,32 @@ static void _DestroyPresent(ScreenSink *me) {
     }
     me->presentOutCount = 0;
     me->presentWidth = me->presentHeight = 0;
+    me->presentSrcWidth = me->presentSrcHeight = 0;
+}
+
+/* Only the serialized decode worker starts/stops the loader. Publish readiness
+ * after the synchronous PRISM swap, never merely because the surface exists. */
+static int _StartLoader(ScreenSink *me) {
+    int rc = screen_egl_present_start_loader(me->present);
+    pthread_mutex_lock(&me->lock);
+    me->loaderReady = rc == 0;
+    pthread_mutex_unlock(&me->lock);
+    return rc;
 }
 
 static int _CreateEarlyPresent(ScreenSink *me) {
-    me->present = screen_egl_present_create_output(me->width, me->height,
+    me->present = screen_egl_present_create_output(me->outWidth, me->outHeight,
                                                    &me->viewAreaMode, &me->layoutStyle);
     if (!me->present) {
         fprintf(stderr,
                 "altscreen_render[qnx]: early RGBA plane-99 setup FAILED\n");
         return -1;
     }
-    me->presentWidth = me->width;
-    me->presentHeight = me->height;
+    me->presentWidth = me->outWidth;
+    me->presentHeight = me->outHeight;
     me->presentOutCount = 0;
-    if (screen_egl_present_start_loader(me->present) != 0) {
+    me->presentSrcWidth = me->presentSrcHeight = 0;
+    if (_StartLoader(me) != 0) {
         _DestroyPresent(me);
         return -1;
     }
@@ -529,41 +883,53 @@ static int _CreateEarlyPresent(ScreenSink *me) {
 }
 
 static int _MakePresent(ScreenSink *me, OMX_U32 count) {
-    if (!me->present || me->presentWidth != me->width ||
-        me->presentHeight != me->height) {
+    if (!me->present || me->presentWidth != me->outWidth ||
+        me->presentHeight != me->outHeight) {
         if (me->present) _DestroyPresent(me);
         if (_CreateEarlyPresent(me) != 0) return -1;
     }
-    if (me->presentOutCount == count) {
+    if (me->presentOutCount == count &&
+        me->presentSrcWidth == me->width &&
+        me->presentSrcHeight == me->height) {
         me->winReady = 1;
         fprintf(stderr,
-                "altscreen_render[qnx]: reusing persistent EGL/Screen presenter across reconnect (%u buffers)\n",
-                (unsigned)count);
+                "altscreen_render[qnx]: reusing persistent EGL/Screen presenter across reconnect (%u buffers, %dx%d -> %dx%d)\n",
+                (unsigned)count, (int)me->width, (int)me->height,
+                (int)me->outWidth, (int)me->outHeight);
         return 0;
     }
     if (me->presentOutCount != 0) {
-        /* A live source-count change cannot be detached safely from a presenter
-         * whose pointers may have been handed to OMX. Recreate only on this ABI
-         * mismatch; the normal path keeps the early RGBA window. */
+        /* Source count or decoded resolution changed across reconnect: destroy
+         * the presenter with the proven WFD 50 ms grace before re-allocating
+         * 32m Screen buffers. Normal reconnects with unchanged geometry reuse. */
         fprintf(stderr,
-                "altscreen_render[qnx]: source-count changed %u -> %u; rebuilding presenter\n",
-                (unsigned)me->presentOutCount, (unsigned)count);
+                "altscreen_render[qnx]: source ABI changed %ux(%dx%d) -> %ux(%dx%d); rebuilding presenter\n",
+                (unsigned)me->presentOutCount,
+                (int)me->presentSrcWidth, (int)me->presentSrcHeight,
+                (unsigned)count, (int)me->width, (int)me->height);
         _DestroyPresent(me);
         if (_CreateEarlyPresent(me) != 0) return -1;
     }
     if (screen_egl_present_attach_sources(me->present,
-                                          (unsigned int)count) != 0) {
+                                          (unsigned int)count,
+                                          (int)me->width,
+                                          (int)me->height) != 0) {
         fprintf(stderr,
-                "altscreen_render[qnx]: EGLImage GPU source attach FAILED\n");
+                "altscreen_render[qnx]: EGLImage GPU source attach FAILED (%dx%d)\n",
+                (int)me->width, (int)me->height);
         me->winReady = 0;
         return -1;
     }
     me->presentOutCount = count;
-    me->presentWidth = me->width;
-    me->presentHeight = me->height;
+    me->presentWidth = me->outWidth;
+    me->presentHeight = me->outHeight;
+    me->presentSrcWidth = me->width;
+    me->presentSrcHeight = me->height;
     me->winReady = 1;
     fprintf(stderr,
-            "altscreen_render[qnx]: output path attached to existing plane99: OMX=0x7f000004 -> EGLImage -> RGBA8888\n");
+            "altscreen_render[qnx]: output path attached to existing plane99: OMX=0x7f000004 (%dx%d) -> EGLImage -> RGBA8888 (%dx%d)\n",
+            (int)me->width, (int)me->height,
+            (int)me->outWidth, (int)me->outHeight);
     return 0;
 }
 
@@ -729,8 +1095,9 @@ static int _UseScreenBuffers(ScreenSink *me, OMX_U32 count) {
                 || ((unsigned int)pd.nBufferSize > capacity
                     && (unsigned int)pd.nBufferSize - capacity > 64u)) {
             fprintf(stderr,
-                    "altscreen_render[qnx]: source buffer %u too small ptr=%p capacity=%u OMX=%u\n",
-                    (unsigned)i, vaddr, capacity, (unsigned)pd.nBufferSize);
+                    "altscreen_render[qnx]: source buffer %u too small ptr=%p capacity=%u OMX=%u stride=%d slice=%u\n",
+                    (unsigned)i, vaddr, capacity, (unsigned)pd.nBufferSize,
+                    (int)pd.format.video.nStride, (unsigned)pd.format.video.nSliceHeight);
             goto fail;
         }
         if (i == 0 && capacity < (unsigned int)pd.nBufferSize)
@@ -769,7 +1136,7 @@ static void _DrainCallbacksAndPresenter(ScreenSink *me) {
              * either block forever or free buffers under the worker/callback. Exit the
              * isolated renderer; the persistent supervisor restarts it after
              * backoff, while dio_manager and the HMI remain alive. */
-            _exit(86);
+            av_sink_fatal_exit(86, "drain_timeout");
         }
     }
     pthread_mutex_unlock(&me->lock);
@@ -783,29 +1150,140 @@ static void _DrainCallbacksAndPresenter(ScreenSink *me) {
     me->presentQueuedUs = NULL;
 }
 
-static void _Teardown(ScreenSink *me, int destroyPresent) {
+/* The whole OMX teardown section, executed on a helper thread so a wedged
+ * core cannot take the caller with it.  Every step publishes its stage for the
+ * watchdog reason strings; the global is cleared when the section completes.
+ * Per QNX/Qualcomm stack (verified in IDA and live in QEMU): Idle->Idle edge
+ * issues a sync MMI_CMD_STOP ioctl, Loaded edge a sync MMI_CMD_RELEASE_RESOURCES,
+ * FreeHandle ends in QVD_Close + thread-join — all plain MsgSends with no
+ * client-side timeout. */
+static void _TeardownOmxSection(ScreenSink *me) {
     OMX_U32 i;
-    if (!me->decoder && (!destroyPresent || !me->present) && !me->omxInitialized) return;
-    _DrainCallbacksAndPresenter(me);
     if (me->decoder) {
+        g_omx_stage = "idle_stop";
         OMX_SendCommand(me->decoder, OMX_CommandStateSet, OMX_StateIdle, NULL);
         _WaitStateEx(me, OMX_StateIdle, kOmxStopWaitMs, 1);
+        g_omx_stage = "loaded_release";
         OMX_SendCommand(me->decoder, OMX_CommandStateSet, OMX_StateLoaded, NULL);
+        g_omx_stage = "free_buffers";
         for (i = 0; i < me->nInBufs;  ++i) OMX_FreeBuffer(me->decoder, kInPortIndex,  me->inBufs[i]);
         for (i = 0; i < me->nOutBufs; ++i) OMX_FreeBuffer(me->decoder, kOutPortIndex, me->outBufs[i]);
         _WaitStateEx(me, OMX_StateLoaded, kOmxStopWaitMs, 1);
+        g_omx_stage = "free_handle";
         OMX_FreeHandle(me->decoder); me->decoder = NULL;
     }
     if (me->omxInitialized) {
+        g_omx_stage = "deinit";
         OMX_Deinit();
         me->omxInitialized = 0;
+    }
+    g_omx_stage = NULL;
+}
+
+typedef struct {
+    ScreenSink *me;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int done;
+} _TeardownJob;
+
+static void *_TeardownHelper(void *arg) {
+    _TeardownJob *job = (_TeardownJob *)arg;
+    _TeardownOmxSection(job->me);
+    pthread_mutex_lock(&job->lock);
+    job->done = 1;
+    pthread_cond_broadcast(&job->cond);
+    pthread_mutex_unlock(&job->lock);
+    return NULL;
+}
+
+static long _TeardownDeadlineMs(void) {
+    const char *e = getenv("ALT_TEARDOWN_DEADLINE_MS");
+    long v;
+    if (e && (v = atol(e)) > 0) return v;
+    return 4000L; /* server-side waits are 3 s bounded; 4 s covers one + slack */
+}
+
+/* Runs the OMX section on a helper under a hard deadline.  Returns 1 when the
+ * section completed, 0 when it wedged (the helper thread is abandoned — it
+ * dies with the process when the caller exits through the fatal path). */
+static int _TeardownOmxJoined(ScreenSink *me) {
+    /* Heap, not stack: an abandoned helper still signals the job when its OMX
+     * call returns late, while the caller is already in the fatal path. */
+    _TeardownJob *job = (_TeardownJob *)calloc(1, sizeof(*job));
+    pthread_t th;
+    struct timespec ts;
+    int rc = 0, done;
+    if (!job) {
+        _TeardownOmxSection(me);
+        return 1;
+    }
+    job->me = me;
+    pthread_mutex_init(&job->lock, NULL);
+    _CondInit(&job->cond);
+    if (pthread_create(&th, NULL, _TeardownHelper, job) != 0) {
+        /* No helper available: inline is the historical behavior. */
+        _TeardownOmxSection(me);
+    } else {
+        _AbsTimeoutMs(&ts, _TeardownDeadlineMs());
+        pthread_mutex_lock(&job->lock);
+        while (!job->done && rc != ETIMEDOUT)
+            rc = pthread_cond_timedwait(&job->cond, &job->lock, &ts);
+        done = job->done;
+        pthread_mutex_unlock(&job->lock);
+        if (!done)
+            return 0; /* ponytail: job leaks on purpose, the caller exits */
+        pthread_join(th, NULL);
+    }
+    pthread_cond_destroy(&job->cond);
+    pthread_mutex_destroy(&job->lock);
+    free(job);
+    return 1;
+}
+
+static void _Teardown(ScreenSink *me, int destroyPresent) {
+    pthread_mutex_lock(&me->lock);
+    me->loaderReady = 0;
+    pthread_mutex_unlock(&me->lock);
+    /* Also stop an early loader if no OMX component was ever created. Keep the
+     * posted RGBA frame: Java may still be switching away from plane 99. */
+    if (!me->decoder && (!destroyPresent || !me->present) && !me->omxInitialized) {
+        if (me->present) screen_egl_present_stop_loader(me->present);
+        return;
+    }
+    if (me->coreFatal) {
+        /* The core reported Timeout/Hardware/Invalid while starting or
+         * decoding: every further OMX call risks the wedged hang and the core
+         * stays dead until reboot.  Start failure, session end, frame error
+         * and close all reach here; mark, leave evidence, exit. */
+        fprintf(stderr,
+                "altscreen_render[qnx]: core-fatal latched -> no OMX teardown, marker/evidence/exit\n");
+        av_sink_fatal_exit(86, "core_fatal");
+    }
+    _DrainCallbacksAndPresenter(me);
+    if (me->present) screen_egl_present_stop_loader(me->present);
+    /* Do not redraw PRISM at session end. The last RGBA swap stays intact
+     * until Java restores stock; the next decoder start posts a fresh loader. */
+    if (me->decoder || me->omxInitialized) {
+        if (!_TeardownOmxJoined(me)) {
+            char reason[ALT_REASON_MAX];
+            const char *stage = g_omx_stage ? g_omx_stage : "unknown";
+            /* Never touch that component again: Idle->Loaded, FreeBuffer and
+             * FreeHandle are MsgSends into the wedged core and block forever.
+             * Snapshot the stage while it is still valid, then exit. */
+            snprintf(reason, sizeof(reason), "teardown_deadline:%s", stage);
+            fprintf(stderr,
+                    "altscreen_render[qnx]: teardown OMX stage '%s' exceeded deadline; abandoning component\n",
+                    stage);
+            av_sink_fatal_exit(86, reason);
+        }
     }
     if (destroyPresent) _DestroyPresent(me);
     free(me->inBufs);        me->inBufs = NULL;        me->nInBufs = 0;
     free(me->outBufs);       me->outBufs = NULL;       me->nOutBufs = 0;
     free(me->freeIn);        me->freeIn = NULL;
     me->winReady = 0; me->started = 0; me->fedConfig = 0; me->needsIDR = 1;
-    me->stateReached = 0; me->omxError = 0;
+    me->stateReached = 0; me->omxError = 0; me->coreFatal = 0;
     me->inputSubmitted = me->inputReturned = 0;
     me->outputFilled = me->outputPosted = me->outputPostFailed = 0;
     me->outputSuperseded = 0;
@@ -815,6 +1293,11 @@ static void _Teardown(ScreenSink *me, int destroyPresent) {
     me->presentRecoveryAttempts = 0;
     me->presentNeedsFullRebuild = 0;
     me->presentRecoveryAfterMs = 0;
+    me->bitstreamErrors = 0;
+    me->bitstreamStallArmed = 0;
+    me->bitstreamStallInputBase = 0;
+    me->bitstreamStallInFlight = 0;
+    me->bitstreamStallSinceMs = 0;
     me->newestInputMs = 0;
     memset(me->trace, 0, sizeof(me->trace));
     me->trace_next = 0;
@@ -829,20 +1312,64 @@ static void _Teardown(ScreenSink *me, int destroyPresent) {
     if (!destroyPresent && me->present) {
         screen_egl_present_reset_timing(me->present);
         screen_egl_present_set_stream_pending(me->present, 0);
-        screen_egl_present_start_loader(me->present);
+        /* The next session must post PRISM before reporting loader readiness. */
     }
 }
 
 /* Bring up native 32m OMX output + post-decode EGL external-image conversion. */
 static int _StartDecoder(ScreenSink *me) {
     OMX_U32 i, outCount;
+    int waitRc;
+    int wasLoaderReady = 0;
     uint64_t begin = _NowMs(), sourcesReady;
-    fprintf(stderr, "altscreen_render[qnx]: decoder start begin at %llu ms\n",
-            (unsigned long long)begin);
-    screen_egl_present_set_stream_pending(me->present, 1);
+    fprintf(stderr, "altscreen_render[qnx]: decoder start begin at %llu ms (present=%d)\n",
+            (unsigned long long)begin, me->present != NULL);
+    /* Previous teardown drained OMX callbacks (or exited on timeout) and set
+     * callbacksClosing=1. Clear it before posting PRISM and waiting settleMs so
+     * av_sink_loader_ready() lets Java switch VC to ctx 81 and stop Venc1 during
+     * the settle window. av_sink_ready() stays 0 until me->started is set. */
     pthread_mutex_lock(&me->lock);
     me->callbacksClosing = 0;
     pthread_mutex_unlock(&me->lock);
+    /* Rebuild persistent presenter on source geometry change BEFORE starting
+     * PRISM and waiting settleMs, so DisplayManager adopts the new plane 99
+     * once without pulsing LOADER_READY -> VIDEO_OFF -> LOADER_READY mid-settle. */
+    if (me->present && me->presentOutCount != 0 &&
+        (me->presentSrcWidth != me->width || me->presentSrcHeight != me->height)) {
+        fprintf(stderr,
+                "altscreen_render[qnx]: source geometry changed %dx%d -> %dx%d; rebuilding presenter before settle\n",
+                (int)me->presentSrcWidth, (int)me->presentSrcHeight,
+                (int)me->width, (int)me->height);
+        _DestroyPresent(me);
+        if (_CreateEarlyPresent(me) != 0) goto fail;
+    } else if (me->present) {
+        pthread_mutex_lock(&me->lock);
+        wasLoaderReady = me->loaderReady;
+        pthread_mutex_unlock(&me->lock);
+        if (_StartLoader(me) != 0) goto fail;
+    }
+    {
+        long settleMs = 0;
+        const char *es = getenv("ALTSCREEN_OMX_SETTLE_MS");
+        if (es && *es) settleMs = atol(es);
+#if defined(__QNX__) && !defined(__APPLE__) && !defined(__linux__)
+        else settleMs = wasLoaderReady ? 400L : 2000L;
+#endif
+        if (settleMs > 0 && settleMs <= 5000L) {
+            /* Wait for Java AltScreenModule to finish LOADER_READY -> bounce -> ctx 81
+             * so stock devp-iso-mmx[isoTX2] (Venc1) fully closes before Vdec2 opens videoCore.
+             * Apply unconditionally (including cold start / full EGL rebuild when present == NULL):
+             * under rear-camera VFE / maneuver_render load, isoTX2 took ~1.1 s to stop;
+             * entering OMX_Init/OMX_GetHandle early collided with Venc1 teardown and triggered
+             * VCD_HWTimeoutHandler which deadlocked both Vdec1 (main screen) and Vdec2. */
+            struct timespec settleTs = { settleMs / 1000L, (settleMs % 1000L) * 1000000L };
+            fprintf(stderr,
+                    "altscreen_render[qnx]: waiting %ld ms for VC ctx81/isoTX2 settle before OMX start (loaderWasReady=%d present=%d)\n",
+                    settleMs, wasLoaderReady, me->present != NULL);
+            nanosleep(&settleTs, NULL);
+        }
+    }
+    screen_egl_present_set_stream_pending(me->present, 1);
     if (OMX_Init()) goto fail;
     me->omxInitialized = 1;
     if (OMX_GetHandle(&me->decoder, (OMX_STRING)kOMXDecoderName, me, &kCallbacks)) goto fail;
@@ -860,7 +1387,13 @@ static int _StartDecoder(ScreenSink *me) {
     if (OMX_SendCommand(me->decoder, OMX_CommandStateSet, OMX_StateIdle, NULL)) goto fail;
     if (_AllocInput(me)) goto fail;
     if (_UseScreenBuffers(me, outCount)) goto fail;
-    if (_WaitState(me, OMX_StateIdle, kOmxStartIdleWaitMs)) goto fail;
+    /* A start-phase state edge that never completes is core-class: the core
+     * accepted the session but cannot run it (field: "never reaches
+     * Executing").  An ordinary error event is not; _Teardown exits on it. */
+    if ((waitRc = _WaitState(me, OMX_StateIdle, kOmxStartIdleWaitMs)) != 0) {
+        if (waitRc == -2) me->coreFatal = 1;
+        goto fail;
+    }
 
     me->freeIn = (OMX_U32 *)calloc(me->nInBufs, sizeof(OMX_U32));
     if (!me->freeIn) goto fail;
@@ -868,7 +1401,10 @@ static int _StartDecoder(ScreenSink *me) {
     me->freeInHead = 0; me->freeInTail = me->nInBufs;
 
     if (OMX_SendCommand(me->decoder, OMX_CommandStateSet, OMX_StateExecuting, NULL)) goto fail;
-    if (_WaitState(me, OMX_StateExecuting, kOmxStartExecWaitMs)) goto fail;
+    if ((waitRc = _WaitState(me, OMX_StateExecuting, kOmxStartExecWaitMs)) != 0) {
+        if (waitRc == -2) me->coreFatal = 1;
+        goto fail;
+    }
     me->running = 1;
     if (_StartPresentThread(me)) goto fail;
     for (i = 0; i < me->nOutBufs; ++i) {
@@ -964,8 +1500,19 @@ static int _FeedInput(ScreenSink *me, const uint8_t *data, uint32_t len, OMX_U32
     if (err == OMX_ErrorNone) {
         pthread_mutex_lock(&me->lock);
         if (received_ms > me->newestInputMs) me->newestInputMs = received_ms;
-        pthread_mutex_unlock(&me->lock);
         me->inputSubmitted++;
+        if (me->bitstreamStallArmed && !(flags & OMX_BUFFERFLAG_CODECCONFIG)) {
+            unsigned long long nowMs = _NowMs();
+            if (me->bitstreamStallSinceMs == 0) {
+                me->bitstreamStallSinceMs = nowMs;
+            } else if (nowMs >= me->bitstreamStallSinceMs + 2000ULL) {
+                me->omxError = 1;
+                fprintf(stderr,
+                        "altscreen_render[qnx]: bitstream error stall >2000 ms after input #%lu; decoder restart required\n",
+                        me->inputSubmitted);
+            }
+        }
+        pthread_mutex_unlock(&me->lock);
         if (me->inputSubmitted <= 3 || ((me->inputSubmitted % 600) == 0 && log_verbose_marker()))
             fprintf(stderr,
                     "altscreen_render[qnx]: EmptyThisBuffer OK #%lu requested=%u submitted=%u flags=0x%x in=%u\n",
@@ -999,10 +1546,12 @@ int av_sink_open(void) {
     }
     pthread_mutex_init(&g_ss.lock, NULL);
     _CondInit(&g_ss.cond);
-    g_ss.width  = ew ? atoi(ew) : 1440;           /* = advertised cluster size = Audi Kombi panel */
-    g_ss.height = eh ? atoi(eh) : 542;            /* qcdisplaycfg_MMX2.xml: "Audi 1440x542 Kombi panel" */
-    fprintf(stderr, "altscreen_render[qnx]: sink open (%dx%d, OMX 32m Screen buffer -> EGL GPU RGBA)\n",
-            g_ss.width, g_ss.height);
+    g_ss.outWidth  = ew ? atoi(ew) : 1440;        /* Audi Kombi panel RGBA output */
+    g_ss.outHeight = eh ? atoi(eh) : 542;         /* qcdisplaycfg_MMX2.xml: "Audi 1440x542 Kombi panel" */
+    g_ss.width     = g_ss.outWidth;               /* updated from incoming H.264 SPS before OMX start */
+    g_ss.height    = g_ss.outHeight;
+    fprintf(stderr, "altscreen_render[qnx]: sink open (output %dx%d, OMX 32m Screen buffer -> EGL GPU RGBA)\n",
+            (int)g_ss.outWidth, (int)g_ss.outHeight);
     result = _CreateEarlyPresent(&g_ss);
     fprintf(stderr, "altscreen_render[qnx]: Screen/EGL open took %llu ms result=%d\n",
             (unsigned long long)(_NowMs() - begin), result);
@@ -1012,22 +1561,24 @@ int av_sink_open(void) {
 enum { NAL_PARAMETER_SET = 1, NAL_PICTURE = 2, NAL_IDR = 4 };
 
 /* A picture may contain in-band SPS/PPS as well as AUD/SEI. Recognise the
- * entire access unit; any parameter set alone does not make it config-only. */
+ * entire access unit; any parameter set alone does not make it config-only.
+ * Both 3-byte (00 00 01) and 4-byte (00 00 00 01) start codes end in 00 00 01
+ * immediately before the NAL header byte. */
 static unsigned _AnnexBFlags(const uint8_t *p, uint32_t len) {
     uint32_t i;
     unsigned flags = 0;
     if (!p) return 0;
     for (i = 0; i + 3 < len; ++i) {
-        uint32_t start = 0;
-        if (i + 3 < len && p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1)
-            start = i + 3;
-        else if (i + 4 < len && p[i] == 0 && p[i + 1] == 0
-                 && p[i + 2] == 0 && p[i + 3] == 1) start = i + 4;
-        if (start) {
-            unsigned type = p[start] & 0x1f;
+        if (p[i + 1] != 0) {
+            ++i;
+            continue;
+        }
+        if (p[i] == 0 && p[i + 2] == 1) {
+            unsigned type = p[i + 3] & 0x1f;
             if (type == 7 || type == 8) flags |= NAL_PARAMETER_SET;
             if (type >= 1 && type <= 5) flags |= NAL_PICTURE;
             if (type == 5) flags |= NAL_IDR;
+            i += 2;
         }
     }
     return flags;
@@ -1109,10 +1660,33 @@ int av_sink_frame(const uint8_t *annexb, uint32_t len, uint64_t received_ms) {
                     "altscreen_render[qnx]: codec config changed midstream; require fresh decoder/IDR\n");
             return -1;
         } else {
+            int spsW = 0, spsH = 0;
             memcpy(g_ss.config, annexb, len);
             g_ss.configLen = len;
             g_ss.fedConfig = 0;
             g_ss.needsIDR = 1;
+            if (h264_sps_parse_annexb(annexb, len, &spsW, &spsH) == 0) {
+                if (g_ss.width != spsW || g_ss.height != spsH) {
+                    fprintf(stderr,
+                            "altscreen_render[qnx]: SPS geometry %dx%d (panel output %dx%d)\n",
+                            spsW, spsH, (int)g_ss.outWidth, (int)g_ss.outHeight);
+                }
+                g_ss.width = spsW;
+                g_ss.height = spsH;
+            } else {
+                fprintf(stderr,
+                        "altscreen_render[qnx]: WARN SPS parse failed on config (%u bytes); keeping %dx%d\n",
+                        (unsigned)len, (int)g_ss.width, (int)g_ss.height);
+            }
+        }
+    } else if (g_ss.started && (nalFlags & NAL_PARAMETER_SET)) {
+        int spsW = 0, spsH = 0;
+        if (h264_sps_parse_annexb(annexb, len, &spsW, &spsH) == 0 &&
+            (spsW != g_ss.width || spsH != g_ss.height)) {
+            fprintf(stderr,
+                    "altscreen_render[qnx]: in-band SPS geometry changed %dx%d -> %dx%d; require fresh decoder/IDR\n",
+                    (int)g_ss.width, (int)g_ss.height, spsW, spsH);
+            return -1;
         }
     }
     _RecoverPresentationIfNeeded(&g_ss);
@@ -1130,6 +1704,10 @@ int av_sink_frame(const uint8_t *annexb, uint32_t len, uint64_t received_ms) {
         return -1;
     }
     if (!g_ss.started) {
+        unsigned gate_deaths = 0;
+        unsigned long long gate_retry = 0;
+        int gate;
+        if (g_ss.configLen == 0) return -1;
         /* FAIL-SAFE: a repeatedly-failing decoder start must NOT loop — each failed OMX GetHandle can
          * hold a hardware decoder slot, and starving the pool made dio's own decoder fail
          * (kBadReferenceErr) → CarPlay crash-loop.  Cap at 3 attempts, then go idle (black, but the
@@ -1140,6 +1718,25 @@ int av_sink_frame(const uint8_t *annexb, uint32_t len, uint64_t received_ms) {
             fprintf(stderr,
                     "altscreen_render[qnx]: decoder retry cooldown expired; allowing a new bounded attempt set\n");
             g_ss.startFails = 0;
+        }
+        /* Wedged-core memory (marker survives renderer restarts, /tmp = RAM:
+         * reboot clears it).  Swallow frames with 0 — the transport, hook IDR
+         * requests and STATUS 0 stay alive; only the decoder start waits. */
+        gate = _FatalGate(nowMs, &gate_deaths, &gate_retry);
+        if (gate != 0) {
+            static unsigned long long last_gate_log;
+            if (nowMs - last_gate_log >= 10000ULL || last_gate_log == 0) {
+                last_gate_log = nowMs;
+                if (gate == 2)
+                    fprintf(stderr,
+                            "altscreen_render[qnx]: video core fatal x%u this boot; degraded to stock map until reboot\n",
+                            gate_deaths);
+                else
+                    fprintf(stderr,
+                            "altscreen_render[qnx]: video core fatal backoff; decoder retry in %llu ms\n",
+                            gate_retry);
+            }
+            return 0;
         }
         if (_StartDecoder(&g_ss) != 0) {
             if (++g_ss.startFails == 3) {
@@ -1183,6 +1780,14 @@ int av_sink_video_ready(void) {
     return ready;
 }
 
+int av_sink_loader_ready(void) {
+    int ready;
+    pthread_mutex_lock(&g_ss.lock);
+    ready = !g_ss.callbacksClosing && !g_ss.omxError && g_ss.loaderReady;
+    pthread_mutex_unlock(&g_ss.lock);
+    return ready;
+}
+
 void av_sink_set_layout(int mode, int style, int rawSkin) {
     const char *layoutName;
     mode = mode == 1 ? 1 : 0;
@@ -1217,6 +1822,8 @@ void av_sink_session_end(void) {
     fprintf(stderr, "altscreen_render[qnx]: session end → teardown decoder; keep EGL/Screen presenter for reconnect\n");
     _Teardown(&g_ss, 0);
     g_ss.configLen = 0;
+    g_ss.width = g_ss.outWidth;
+    g_ss.height = g_ss.outHeight;
     g_ss.sessionEverStarted = 0;
     if (hadWorkingDecoder) {
         /* A decoder which reached Executing and produced this session is not an

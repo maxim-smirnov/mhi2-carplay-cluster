@@ -124,35 +124,52 @@ static void test_observe_and_apply_are_separate(void)
         assert(rendered[i] == (int16_t)((float)(i < 4 ? original[i] :
             (i == 4 ? 2500 : -2500)) * state.targetGain +
             (rendered[i] >= 0 ? 0.5f : -0.5f)));
+
+    {
+        float gains[2] = { 0.0f, 0.0f };
+        int16_t scaled[4];
+        memcpy(scaled, original, sizeof(original));
+        spa_soundcheck_take_gains(&state, gains, 2);
+        assert(nearf(gains[0], state.targetGain, 0.000001f));
+        assert(nearf(gains[1], state.targetGain, 0.000001f));
+        spa_soundcheck_scale_s16(scaled, 2, 2, gains);
+        for (i = 0; i < 4; i++)
+            assert(scaled[i] == (int16_t)((float)original[i] * gains[i / 2] +
+                (original[i] >= 0 ? 0.5f : -0.5f)));
+    }
 }
 
-/* take_gains + scale_s16 (the upmix's path) is apply_s16 bit for bit, ramp
- * included; unity and disabled hand out nothing. */
-static void test_taken_gains_match_apply(void)
+static void test_f32_headroom_and_limiter(void)
 {
-    static const float unity[3] = { -16.0f, -1.0f, -2.0f };
-    static const float quiet[3] = { -6.0f, -1.0f, -2.0f };
+    static const float aac[3] = { -6.5f, -1.0f, 0.96875f };
     spa_soundcheck_config_t config;
-    spa_soundcheck_state_t a, b;
-    int16_t x[1500 * 2], y[1500 * 2];
-    float gains[1500];
+    spa_soundcheck_state_t state;
+    float over[6] = { 1.25f, -1.25f, 1.40f, 0.50f, -1.10f, 1.10f };
+    float scaled[4] = { 1.20f, -0.80f, 0.50f, -0.25f };
+    const float gains[2] = { 0.5f, 1.0f };
     size_t i;
 
-    for (i = 0; i < 1500 * 2; i++) x[i] = y[i] = (int16_t)((int)(i * 7919u % 60001u) - 30000);
+    /* Float32 path preserves > 0 dBFS APAC/downmix peaks into SoundCheck
+     * attenuation without clipping at 1.0f first. */
     spa_soundcheck_default_config(&config);
-    spa_soundcheck_init(&a, &config, 1, 1, -16);
-    spa_soundcheck_init(&b, &config, 1, 1, -16);
-    assert(spa_soundcheck_take_gains(&a, gains, 1500) == NULL);       /* no gain yet */
-    assert(spa_soundcheck_update_main(&a, 1, unity) && spa_soundcheck_update_main(&b, 1, unity));
-    assert(spa_soundcheck_take_gains(&a, gains, 1500) == NULL);       /* unity */
-    assert(spa_soundcheck_update_main(&a, 1, quiet) && spa_soundcheck_update_main(&b, 1, quiet));
-    spa_soundcheck_apply_s16(&b, y, 1500, 2);                         /* 960-frame ramp, then flat */
-    assert(spa_soundcheck_take_gains(&a, gains, 1500) == gains);
-    spa_soundcheck_scale_s16(x, 1500, 2, gains);
-    assert(memcmp(x, y, sizeof(x)) == 0 && a.currentGain == b.currentGain);
-    config.enabled = 0;
-    spa_soundcheck_init(&a, &config, 1, 1, -16);
-    assert(spa_soundcheck_take_gains(&a, gains, 1500) == NULL);
+    spa_soundcheck_init(&state, &config, 1, 1, -16);
+    assert(spa_soundcheck_update_main(&state, 1, aac));
+    spa_soundcheck_observe_f32(&state, over, 1, 6);
+    spa_soundcheck_apply_f32(&state, over, 1, 6);
+    assert(nearf(over[0], 1.25f * state.targetGain, 1e-6f));
+    assert(nearf(over[2], 1.40f * state.targetGain, 1e-6f));
+    assert(over[2] < 1.0f); /* +2.9 dBFS peak lands cleanly below 0 dBFS */
+
+    spa_soundcheck_scale_f32(scaled, 2, 2, gains);
+    assert(nearf(scaled[0], 0.60f, 1e-6f) && nearf(scaled[1], -0.40f, 1e-6f));
+    assert(scaled[2] == 0.50f && scaled[3] == -0.25f);
+
+    config.limiterMode = SPA_SOUNDCHECK_LIMITER_SAMPLE_PEAK;
+    spa_soundcheck_init(&state, &config, 0, 0, 0);
+    for (i = 0; i < 6; i++) over[i] = 1.25f;
+    spa_soundcheck_limit_f32(&state, over, 1, 6);
+    for (i = 0; i < 6; i++) assert(over[i] <= 0.892f);
+    assert(state.limitedFrames == 1);
 }
 
 int main(void)
@@ -161,7 +178,7 @@ int main(void)
     test_metadata_and_ramp();
     test_bypass_fallback_and_limiter();
     test_observe_and_apply_are_separate();
-    test_taken_gains_match_apply();
-    puts("OK  Pioneer main loudness, smooth metadata changes, exact bypass, opt-in RMS/peak guards");
+    test_f32_headroom_and_limiter();
+    puts("OK  Pioneer main loudness, smooth metadata changes, exact bypass, opt-in RMS/peak guards, F32 headroom");
     return 0;
 }

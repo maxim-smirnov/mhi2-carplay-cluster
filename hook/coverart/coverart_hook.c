@@ -87,6 +87,7 @@ DEFINE_LOG_MODULE(COVERART);
 #define OUTPUT_WIDTH  256
 #define COVERART_CALLBACK_DRAIN_MS 500
 #define COVERART_WORKER_DRAIN_MS 1000
+#define COVERART_EARLY_FILE_MS 2000u
 #define OUTPUT_HEIGHT 256
 
 /* Function pointer types — only write() is still resolved (for the PNG output
@@ -99,19 +100,32 @@ typedef ssize_t (*WriteFunc)(int fd, const void* buf, size_t count);
 static WriteFunc real_write = NULL;
 
 /* The raw Recv tap is serialized independently of the image worker. */
-static coverart_stream_t g_recv_stream;
+static uint64_t begin_artwork_transfer(uint8_t file);
+static void discard_artwork_transfer(uint8_t file, uint64_t serial);
+static coverart_stream_t g_recv_stream = {
+    .begin_transfer = begin_artwork_transfer,
+    .discard_transfer = discard_artwork_transfer
+};
 static pthread_mutex_t recv_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t recv_generation = 1;
+
+void coverart_set_typed_file_cb(coverart_typed_file_cb_t cb, void *ctx) {
+    pthread_mutex_lock(&recv_mutex);
+    g_recv_stream.on_typed_file = cb;
+    g_recv_stream.on_typed_ctx = ctx;
+    pthread_mutex_unlock(&recv_mutex);
+}
 
 /* Module state */
 static struct {
     uint32_t last_crc;
+    bool provisional;   /* last_crc is a single-channel image, see save_artwork */
     int images_found;
-    int slot;           /* ping-pong: 0 or 1 */
+    char image_path[256];
 } g_coverart = {
     .last_crc = 0,
     .images_found = 0,
-    .slot = 0
+    .image_path = ""
 };
 
 static pthread_t worker_thread;
@@ -125,6 +139,37 @@ static int worker_exited = 0;            /* guarded by worker_mutex */
 
 static uint32_t worker_generation = 1;
 static uint32_t pending_generation;
+
+static uint64_t item_epoch = 1, next_transfer, pending_owner;
+static struct {
+    uint64_t serial, epoch;
+    bool bound;
+} arrivals[256];
+/* At most one complete, unannounced image in addition to the worker queue. */
+static uint8_t *early_data;
+static size_t early_len;
+static uint64_t early_transfer;
+static int early_file;
+static void queue_image_locked(uint8_t *data, size_t len, uint64_t owner);
+static uint64_t coverart_monotonic_ms(void) {
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 1u;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u + 1u;
+}
+static uint64_t (*coverart_clock_ms_fn)(void) = coverart_monotonic_ms;
+
+/* Both the metadata tap and image worker access this under worker_mutex.
+ * File-transfer identifiers are reusable, including on consecutive songs. */
+static struct {
+    char title[512], artist[512], album[512];
+    uint64_t item, transfer, decoded_transfer;
+    uint64_t text_ts_ms, file_only_ts_ms;
+    uint32_t duration;
+    int expected_file;
+    bool has_duration;
+    bool claimed;
+    bool carried_cover;
+} track = { .expected_file = -1 };
 
 /* CRC32 for deduplication */
 static uint32_t crc32_bytes(const uint8_t* data, size_t size) {
@@ -151,36 +196,97 @@ static int is_jpeg(const uint8_t* data, size_t size) {
     return data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
 }
 
+static const uint8_t* sample_oriented_rgb(const uint8_t* src, int sw, int sh,
+                                          int ox, int oy, int orientation) {
+    int sx = ox, sy = oy;
+    switch (orientation) {
+        case 3:  sx = sw - 1 - ox; sy = sh - 1 - oy; break; /* 180 deg */
+        case 4:  sx = ox;          sy = sh - 1 - oy; break; /* flip vertical */
+        case 6:  sx = oy;          sy = sh - 1 - ox; break; /* 90 deg CW */
+        case 8:  sx = sw - 1 - oy; sy = ox;          break; /* 90 deg CCW */
+        default: sx = ox;          sy = oy;          break;
+    }
+    return src + (sy * sw + sx) * 3;
+}
+
 static void resize_rgb(const uint8_t* src, int sw, int sh,
-                       uint8_t* dst, int dw, int dh, int flip) {
-    for (int y = 0; y < dh; y++) {
-        int sy = y * sh / dh;
-        int src_y = flip ? (sh - 1 - sy) : sy;
-        const uint8_t* src_row = src + src_y * sw * 3;
-        uint8_t* dst_row = dst + y * dw * 3;
-        for (int x = 0; x < dw; x++) {
-            int sx = x * sw / dw;
-            const uint8_t* p = src_row + sx * 3;
-            dst_row[x * 3 + 0] = p[0];
-            dst_row[x * 3 + 1] = p[1];
-            dst_row[x * 3 + 2] = p[2];
+                       uint8_t* dst, int dw, int dh, int orientation) {
+    int ow = (orientation == 6 || orientation == 8) ? sh : sw;
+    int oh = (orientation == 6 || orientation == 8) ? sw : sh;
+
+    if (ow >= dw && oh >= dh) {
+        /* Box-average downscaling */
+        for (int y = 0; y < dh; y++) {
+            int y0 = (y * oh) / dh;
+            int y1 = ((y + 1) * oh) / dh;
+            if (y1 <= y0) y1 = y0 + 1;
+            if (y1 > oh) y1 = oh;
+            uint8_t* dst_row = dst + y * dw * 3;
+            for (int x = 0; x < dw; x++) {
+                int x0 = (x * ow) / dw;
+                int x1 = ((x + 1) * ow) / dw;
+                if (x1 <= x0) x1 = x0 + 1;
+                if (x1 > ow) x1 = ow;
+                uint32_t r = 0, g = 0, b = 0, count = 0;
+                for (int oy = y0; oy < y1; oy++) {
+                    for (int ox = x0; ox < x1; ox++) {
+                        const uint8_t* p = sample_oriented_rgb(src, sw, sh, ox, oy, orientation);
+                        r += p[0]; g += p[1]; b += p[2];
+                        count++;
+                    }
+                }
+                dst_row[x * 3 + 0] = (uint8_t)((r + count / 2) / count);
+                dst_row[x * 3 + 1] = (uint8_t)((g + count / 2) / count);
+                dst_row[x * 3 + 2] = (uint8_t)((b + count / 2) / count);
+            }
+        }
+    } else {
+        /* Bilinear upscaling */
+        for (int y = 0; y < dh; y++) {
+            double fy = ((y + 0.5) * oh / (double)dh) - 0.5;
+            if (fy < 0.0) fy = 0.0;
+            if (fy > (double)(oh - 1)) fy = (double)(oh - 1);
+            int y0 = (int)fy;
+            int y1 = (y0 + 1 < oh) ? y0 + 1 : y0;
+            double wy = fy - y0;
+            uint8_t* dst_row = dst + y * dw * 3;
+            for (int x = 0; x < dw; x++) {
+                double fx = ((x + 0.5) * ow / (double)dw) - 0.5;
+                if (fx < 0.0) fx = 0.0;
+                if (fx > (double)(ow - 1)) fx = (double)(ow - 1);
+                int x0 = (int)fx;
+                int x1 = (x0 + 1 < ow) ? x0 + 1 : x0;
+                double wx = fx - x0;
+                const uint8_t* p00 = sample_oriented_rgb(src, sw, sh, x0, y0, orientation);
+                const uint8_t* p10 = sample_oriented_rgb(src, sw, sh, x1, y0, orientation);
+                const uint8_t* p01 = sample_oriented_rgb(src, sw, sh, x0, y1, orientation);
+                const uint8_t* p11 = sample_oriented_rgb(src, sw, sh, x1, y1, orientation);
+                for (int c = 0; c < 3; c++) {
+                    double v = (1.0 - wy) * ((1.0 - wx) * p00[c] + wx * p10[c])
+                             + wy         * ((1.0 - wx) * p01[c] + wx * p11[c]);
+                    dst_row[x * 3 + c] = (uint8_t)(v + 0.5);
+                }
+            }
         }
     }
 }
 
 /* Contain resize into dst canvas with black background */
 static void resize_rgb_contain(const uint8_t* src, int sw, int sh,
-                               uint8_t* dst, int dw, int dh, int flip) {
+                               uint8_t* dst, int dw, int dh, int orientation) {
     if (!src || !dst || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
 
     memset(dst, 0, (size_t)dw * dh * 3);
 
-    double sx = (double)dw / (double)sw;
-    double sy = (double)dh / (double)sh;
+    int ow = (orientation == 6 || orientation == 8) ? sh : sw;
+    int oh = (orientation == 6 || orientation == 8) ? sw : sh;
+
+    double sx = (double)dw / (double)ow;
+    double sy = (double)dh / (double)oh;
     double scale = (sx < sy) ? sx : sy;
 
-    int nw = (int)(sw * scale + 0.5);
-    int nh = (int)(sh * scale + 0.5);
+    int nw = (int)(ow * scale + 0.5);
+    int nh = (int)(oh * scale + 0.5);
     if (nw < 1) nw = 1;
     if (nh < 1) nh = 1;
     if (nw > dw) nw = dw;
@@ -189,7 +295,7 @@ static void resize_rgb_contain(const uint8_t* src, int sw, int sh,
     uint8_t* tmp = (uint8_t*)malloc((size_t)nw * nh * 3);
     if (!tmp) return;
 
-    resize_rgb(src, sw, sh, tmp, nw, nh, flip);
+    resize_rgb(src, sw, sh, tmp, nw, nh, orientation);
 
     int x0 = (dw - nw) / 2;
     int y0 = (dh - nh) / 2;
@@ -323,37 +429,34 @@ static int ensure_dir(const char* dir) {
     return 0;
 }
 
-/*
- * Write PNG via atomic symlink swap.
- *
- * Ping-pongs between coverart_0.png and coverart_1.png.
- * COVERART_FILE ("coverart.png") is a symlink that always points
- * to a fully-written file - readers never see a partial write.
- *
- *   1. Write data to coverart_<new_slot>.png
- *   2. Create temp symlink coverart.png.tmp -> coverart_<new_slot>.png
- *   3. rename() temp symlink over coverart.png  (atomic on POSIX)
- *   4. Unlink old coverart_<old_slot>.png
- */
-static int write_png_file(const uint8_t* data, size_t len) {
+/* Publish a content-specific resource URL. Keep the canonical symlink for
+ * older consumers. A delayed VC fetch can miss a retired image, but cannot
+ * read the new song's bytes under the previous resource URL. */
+static int write_png_file(const uint8_t* data, size_t len, uint32_t crc) {
     if (!real_write) {
         real_write = (WriteFunc)dlsym(RTLD_NEXT, "write");
     }
 
     ensure_dir(COVERART_DIR);
-
-    int new_slot = 1 - g_coverart.slot;
-    int old_slot = g_coverart.slot;
-
-    char new_path[256], old_path[256], tmp_link[256], new_name[64];
-
-    snprintf(new_path, sizeof(new_path), COVERART_DIR "/coverart_%d.png", new_slot);
-    snprintf(old_path, sizeof(old_path), COVERART_DIR "/coverart_%d.png", old_slot);
+    /* dio_manager can restart while /var/app stays mounted. Recover only
+     * a basename previously produced by this writer for bounded cleanup. */
+    if (!g_coverart.image_path[0]) {
+        char target[32];
+        ssize_t n = readlink(COVERART_FILE, target, sizeof(target) - 1);
+        if (n == 21) {
+            target[n] = 0;
+            if (!strncmp(target, "coverart_", 9) && strspn(target+9, "0123456789abcdef") == 8 &&
+                !strcmp(target+17, ".png"))
+                snprintf(g_coverart.image_path, sizeof(g_coverart.image_path), COVERART_DIR "/%s", target);
+        }
+    }
+    char new_path[256], tmp_link[256], new_name[32];
+    snprintf(new_name, sizeof(new_name), "coverart_%08x.png", (unsigned)crc);
+    snprintf(new_path, sizeof(new_path), COVERART_DIR "/%s", new_name);
     snprintf(tmp_link, sizeof(tmp_link), COVERART_FILE ".tmp");
-    snprintf(new_name, sizeof(new_name), "coverart_%d.png", new_slot);
 
-    /* 1. Write PNG to new slot */
-    int fd = open(new_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    char staging_path[] = COVERART_DIR "/coverart.part";
+    int fd = open(staging_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         LOG_ERROR(LOG_MODULE, "Failed to open %s: %d", new_path, errno);
         return -1;
@@ -370,9 +473,9 @@ static int write_png_file(const uint8_t* data, size_t len) {
     }
     close_result = close(fd);
 
-    if (written != len || close_result != 0) {
+    if (written != len || close_result != 0 || rename(staging_path, new_path) != 0) {
         LOG_ERROR(LOG_MODULE, "Write failed: %zu/%zu close=%d", written, len, close_result);
-        unlink(new_path);
+        unlink(staging_path);
         return -1;
     }
 
@@ -391,24 +494,307 @@ static int write_png_file(const uint8_t* data, size_t len) {
         return -1;
     }
 
-    /* 4. Remove old slot file (ignore errors - may not exist on first run) */
-    unlink(old_path);
-
-    g_coverart.slot = new_slot;
+    if (g_coverart.image_path[0] && strcmp(g_coverart.image_path, new_path))
+        unlink(g_coverart.image_path);
+    strcpy(g_coverart.image_path, new_path);
     return 0;
 }
 
-/* Publish cover-art-ready event on the TCP bus.
- * Sticky so a late-connecting Java client still learns the current CRC.
- * The on-disk PNG path (COVERART_FILE) is implicit and never changes. */
+/* The sticky snapshot binds an immutable image URL to the announced track. */
 static void write_coverart_notify(uint32_t crc) {
     bus_text_builder_t b;
-    uint8_t scratch[128];
+    uint8_t scratch[1400];
     bus_text_begin_with(&b, "coverart", scratch, sizeof(scratch));
-    bus_text_uint(&b, "crc",  (uint64_t)crc);
-    bus_text_str (&b, "path", COVERART_FILE);
+    bus_text_uint(&b, "crc", crc);
+    if (crc) {
+        bus_text_str(&b, "path", g_coverart.image_path);
+        bus_text_str(&b, "title", track.title);
+        bus_text_str(&b, "artist", track.artist);
+        if (g_coverart.provisional) bus_text_uint(&b, "provisional", 1);
+    } else {
+        bus_text_uint(&b, "clear", 1);
+        bus_text_str(&b, "path", "");
+    }
     bus_send_text(EVT_COVERART, BUS_FLAG_STICKY, &b);
-    LOG_DEBUG(LOG_MODULE, "bus EVT_COVERART crc=%08x", crc);
+}
+
+static bool cover_matches(void) {
+    return track.title[0] && track.transfer && track.transfer == track.decoded_transfer &&
+           g_coverart.last_crc;
+}
+
+/* Publish only a change of the sticky state: a new claim, a claim whose image
+ * or labels changed (refresh), or the loss of a claim. */
+static void set_claim(bool claimed, bool refresh) {
+    bool was_claimed = track.claimed;
+    track.claimed = claimed;
+    if (!claimed) track.carried_cover = false;
+    if (claimed ? !was_claimed || refresh : was_claimed)
+        write_coverart_notify(claimed ? g_coverart.last_crc : 0);
+}
+
+static void publish_decoded(uint64_t owner) {
+    track.decoded_transfer = owner;
+    track.carried_cover = false;
+    set_claim(cover_matches(), true);
+}
+
+/* A file ID can be reused. Bind each individual transfer to at most one item,
+ * whether its metadata arrives before Setup, between chunks, or after the file. */
+static void bind_announced_file(void) {
+    int file = track.expected_file;
+    if (file < 0 || track.transfer || !arrivals[file].serial || arrivals[file].bound) return;
+    if (item_epoch - arrivals[file].epoch > 1) {
+        LOG_WARN(LOG_MODULE,
+                 "cover bind skipped: file=%d stale epoch diff=%llu (item=%llu arrival=%llu)",
+                 file, (unsigned long long)(item_epoch - arrivals[file].epoch),
+                 (unsigned long long)item_epoch, (unsigned long long)arrivals[file].epoch);
+        return;
+    }
+    track.transfer = arrivals[file].serial;
+    arrivals[file].bound = true;
+    if (early_data && early_transfer == track.transfer) {
+        queue_image_locked(early_data, early_len, track.transfer);
+        early_data = NULL;
+    }
+}
+
+static void drop_early_image(void) {
+    if (!early_data) return;
+    if (arrivals[early_file].serial == early_transfer) arrivals[early_file].serial = 0;
+    free(early_data);
+    early_data = NULL;
+}
+
+/* A cancelled or rejected file must allow a retry of the same announcement. */
+static void discard_artwork_transfer(uint8_t file, uint64_t serial) {
+    pthread_mutex_lock(&worker_mutex);
+    if (arrivals[file].serial == serial) arrivals[file].serial = 0;
+    if (track.transfer == serial) track.transfer = 0;
+    pthread_mutex_unlock(&worker_mutex);
+}
+
+static uint64_t begin_artwork_transfer(uint8_t file) {
+    pthread_mutex_lock(&worker_mutex);
+    uint64_t serial = ++next_transfer;
+    if (early_data && early_file == file) drop_early_image();
+    arrivals[file].serial = serial;
+    arrivals[file].epoch = item_epoch;
+    arrivals[file].bound = false;
+    if (file == track.expected_file) {
+        /* Allow a newer transfer reusing the same file_id (e.g., real artwork
+         * replacing a generic placeholder or radio stream cover update) to bind. */
+        if (track.transfer && track.transfer != serial) track.transfer = 0;
+        bind_announced_file();
+    }
+    pthread_mutex_unlock(&worker_mutex);
+    return serial;
+}
+
+/* Ignore unrepresentable strings rather than binding two truncated titles. */
+/* Match now_playing.h (np_text_lenient): cap at 255 UTF-8 bytes on a codepoint
+ * boundary and replace control bytes with space so CoverArt.matches() agrees
+ * with the DSI track strings even on long CJK titles. */
+static void read_label(const iap2_tlv_t *field, char *dest, size_t cap) {
+    size_t n = field->value_len, max_out = (cap > 256 ? 256 : cap) - 1, w = 0;
+    const uint8_t *p = field->value;
+    while (n && p[n - 1] == 0) --n;
+    if (!cap) return;
+    for (size_t i = 0; i < n;) {
+        uint8_t b = p[i];
+        if (b < 0x80) {
+            if (w + 1 > max_out) break;
+            dest[w++] = (b < 32 || b == 127) ? ' ' : (char)b;
+            ++i;
+            continue;
+        }
+        unsigned k = 0; uint32_t c = b, min = 0;
+        if (b >= 0xc2 && b <= 0xdf) { k = 1; min = 0x80; c &= 31; }
+        else if (b >= 0xe0 && b <= 0xef) { k = 2; min = 0x800; c &= 15; }
+        else if (b >= 0xf0 && b <= 0xf4) { k = 3; min = 0x10000; c &= 7; }
+        else { ++i; continue; }
+        if (1 + k > n - i) break;
+        int ok = 1;
+        for (unsigned j = 1; j <= k; ++j) {
+            if ((p[i + j] & 0xc0) != 0x80) { ok = 0; break; }
+            c = (c << 6) | (p[i + j] & 63);
+        }
+        if (!ok || c < min || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) { ++i; continue; }
+        if (w + 1 + k > max_out) break;
+        memcpy(dest + w, p + i, 1 + k);
+        w += 1 + k;
+        i += 1 + k;
+    }
+    dest[w] = 0;
+}
+
+static bool ascii_ieq(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+        if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+        if (ca != cb) return false;
+    }
+    return *a == 0 && *b == 0;
+}
+
+/* Soda Music / QQ Music / iOS use placeholder album names for untagged tracks
+ * (#145); never carry album artwork across consecutive tracks on those. */
+static bool is_real_album(const char *album) {
+    if (!album || !album[0]) return false;
+    return !ascii_ieq(album, "UnknownAlbum") && !ascii_ieq(album, "Unknown Album");
+}
+
+static bool coverart_now_playing(hook_context_t *ctx, const iap2_frame_t *frame) {
+    iap2_tlv_t group, field;
+    char title[sizeof(track.title)], artist[sizeof(track.artist)], album[sizeof(track.album)];
+    if (ctx->direction != MSG_DIR_INCOMING || frame->msgid != IAP2_MSG_NOW_PLAYING_UPDATE ||
+        !iap2_find_tlv(frame->payload, frame->payload_len, 0, &group)) return false;
+    bool has_title = iap2_find_tlv(group.value, group.value_len, 1, &field);
+    if (has_title) read_label(&field, title, sizeof(title));
+    bool has_duration = iap2_find_tlv(group.value, group.value_len, 4, &field) && field.value_len == 4;
+    uint32_t duration = has_duration ? read_be32(field.value) : 0;
+    bool has_album = iap2_find_tlv(group.value, group.value_len, 6, &field);
+    if (has_album) read_label(&field, album, sizeof(album));
+    bool has_artist = iap2_find_tlv(group.value, group.value_len, 12, &field);
+    if (has_artist) read_label(&field, artist, sizeof(artist));
+    bool has_item = iap2_find_tlv(group.value, group.value_len, 0, &field) && field.value_len == 8;
+    uint64_t item = has_item ? read_be64(field.value) : 0;
+    bool has_file = iap2_find_tlv(group.value, group.value_len, 26, &field);
+    int file = has_file && field.value_len == 1 ? field.value[0] : -1;
+    bool explicit_no_art = has_file && file < 0;
+    uint64_t now_ms = coverart_clock_ms_fn();
+    pthread_mutex_lock(&worker_mutex);
+    bool same_id = has_item && item && item == track.item;
+    bool item_changed = !same_id && has_item && track.item && item != track.item;
+    bool title_changed = has_title && track.title[0] && strcmp(title, track.title) != 0;
+    bool artist_differs = has_artist && strcmp(artist, track.artist) != 0;
+    bool album_differs = has_album && strcmp(album, track.album) != 0;
+    bool has_known_duration = track.has_duration && track.duration != 0;
+    bool duration_differs = has_duration && has_known_duration && duration != track.duration;
+    bool has_track_anchor = track.artist[0] != 0 || track.album[0] != 0 || has_known_duration;
+    /* Synchronized lyrics apps (e.g. Soda Music, QQ Music, NetEase) push live
+     * lyric lines by mutating MediaItemTitle mid-song without TLV 26 and with
+     * unchanged artist/album/duration. Treat those as a same-track relabel so
+     * valid artwork and artist survive every lyric tick. */
+    bool is_lyric_update = !same_id && !item_changed && title_changed && title[0] != 0 &&
+                           !has_file && has_track_anchor &&
+                           !artist_differs && !album_differs && !duration_differs;
+    bool empty_title = has_title && title[0] == 0;
+    /* Title and artist are what the consumer matches artwork against.
+     * Ignore artist-only partial deltas without item ID or title (iOS sends
+     * these ~2.5s after connect without announcing a new track/artwork). */
+    bool text_new = empty_title || (!same_id && !is_lyric_update && (title_changed ||
+        (has_artist && (has_title || has_item) && track.artist[0] && strcmp(artist, track.artist))));
+    bool new_item = text_new || item_changed;
+    bool relabel = (has_title && strcmp(title, track.title)) || (has_artist && strcmp(artist, track.artist));
+    bool was_claimed = track.claimed;
+    bool adopt_recent_file = new_item && !has_file && (!has_title || title[0] != 0) &&
+                             track.expected_file >= 0 && track.file_only_ts_ms != 0 &&
+                             now_ms >= track.file_only_ts_ms &&
+                             (now_ms - track.file_only_ts_ms) <= COVERART_EARLY_FILE_MS;
+    bool same_album = text_new && !empty_title && !has_file && !explicit_no_art &&
+                      !adopt_recent_file && !artist_differs && !album_differs &&
+                      track.artist[0] != 0 && is_real_album(track.album) &&
+                      !(has_known_duration && has_duration && duration == 0);
+    bool keep_same_album = same_album && was_claimed && !g_coverart.provisional &&
+                           g_coverart.last_crc != 0;
+    bool keep_in_flight = same_album && track.expected_file >= 0 &&
+                          !(was_claimed && track.transfer && track.transfer == track.decoded_transfer);
+    if (new_item) {
+        ++item_epoch;
+        if (early_data && item_epoch - arrivals[early_file].epoch > 1) drop_early_image();
+        track.item = 0;
+        if (!adopt_recent_file && !keep_in_flight) {
+            track.expected_file = -1;
+            track.transfer = 0;
+        }
+        track.file_only_ts_ms = 0;
+    }
+    if (empty_title) {
+        /* Explicit empty title clears retained track metadata when omitted. */
+        if (!has_artist) track.artist[0] = 0;
+        if (!has_album) track.album[0] = 0;
+        if (!has_duration) { track.duration = 0; track.has_duration = false; }
+    } else if (text_new) {
+        /* iAP2 NowPlayingUpdate is a delta and stock dio_manager
+         * (onEvent_updateNowPlayingTrackInfo) retains omitted fields (validity
+         * byte 0). Keep track.artist intact when omitted so CoverArt.matches()
+         * agrees with DSI on same-artist track changes (e.g. Apple Music).
+         * Clear album only when the artist changed (album is not matched by
+         * CoverArt.java) to avoid carrying a stale album across artists. */
+        if (artist_differs && !has_album) track.album[0] = 0;
+        if ((artist_differs || album_differs) && !has_duration) {
+            track.duration = 0;
+            track.has_duration = false;
+        }
+    }
+    if (has_item) track.item = item;
+    if (has_title) {
+        if (title[0] == 0) track.text_ts_ms = 0;
+        else if (!track.title[0] || new_item) track.text_ts_ms = now_ms;
+        strcpy(track.title, title);
+    }
+    if (has_artist) strcpy(track.artist, artist);
+    if (has_album) strcpy(track.album, album);
+    if (has_duration) { track.duration = duration; track.has_duration = true; }
+    bool refile = has_file && (track.expected_file != file ||
+        (file >= 0 && arrivals[file].serial && !arrivals[file].bound &&
+         arrivals[file].serial != track.transfer));
+    bool standalone_file = has_file && !has_title && !has_artist && !has_item &&
+                           !has_album && !has_duration && file >= 0;
+    bool had_real_cover = was_claimed && !g_coverart.provisional && !track.carried_cover;
+    bool after_initial_window = track.text_ts_ms != 0 && now_ms >= track.text_ts_ms &&
+                                (now_ms - track.text_ts_ms) >= COVERART_EARLY_FILE_MS;
+    if (refile) {
+        if (standalone_file && (had_real_cover || after_initial_window))
+            track.file_only_ts_ms = now_ms;
+        else
+            track.file_only_ts_ms = 0;
+        track.expected_file = file;
+        track.transfer = 0;
+    } else if (standalone_file && file == track.expected_file &&
+               (had_real_cover || after_initial_window)) {
+        /* Standalone announcement reusing the already-decoded file ID before
+         * the next track's metadata: arm the adoption window and clear
+         * track.transfer (like refile) so the previous track's image is not
+         * adopted if metadata arrives before a replacement transfer. */
+        track.file_only_ts_ms = now_ms;
+        track.transfer = 0;
+    } else if (explicit_no_art) {
+        track.file_only_ts_ms = 0;
+    }
+    bool carried_meta_changed = track.carried_cover && (album_differs || artist_differs) && !new_item;
+    bind_announced_file();
+    if (new_item || relabel || refile || explicit_no_art || carried_meta_changed) {
+        /* The published image stays valid while the track identity is unchanged,
+         * or across a same-artist/same-album delta when iOS omits TLV 26 (no
+         * new transfer because album artwork is unchanged; a delayed TLV 26
+         * still replaces it via refile). Explicit empty TLV 26, empty title,
+         * or a different artist/album/live-stream retires it. */
+        bool keep = was_claimed && !explicit_no_art && !carried_meta_changed &&
+                    track.title[0] && g_coverart.last_crc &&
+                    (!text_new || keep_same_album);
+        bool matched = !carried_meta_changed && cover_matches();
+        if (keep_same_album && !matched) track.carried_cover = true;
+        set_claim(keep || matched, relabel);
+    }
+    bool claimed = track.claimed;
+    unsigned long long transfer = track.transfer;
+    pthread_mutex_unlock(&worker_mutex);
+    /* Flags only, never the text. Explains every claim transition on the unit. */
+    if (new_item || refile || explicit_no_art || claimed != was_claimed)
+        LOG_INFO(LOG_MODULE,
+                 "NowPlaying id=%d/%d title=%d artist=%d alb=%d dur=%d file=%d lyric=%d adopt=%d same_alb=%d text_new=%d new_item=%d transfer=%llu claimed=%d->%d",
+                 has_item, same_id, has_title, has_artist, has_album, has_duration,
+                 has_file ? file : -2, is_lyric_update, adopt_recent_file, same_album,
+                 text_new, new_item, transfer, was_claimed, claimed);
+    else if (is_lyric_update)
+        LOG_DEBUG(LOG_MODULE,
+                  "NowPlaying lyric relabel title=1 artist=%d claimed=%d",
+                  has_artist, claimed);
+    return false;
 }
 
 /* Dump raw JPEG for debugging */
@@ -447,16 +833,21 @@ static void dump_raw_jpeg(const uint8_t* data, size_t len, int index) {
 }
 
 /* Process and save artwork */
-static int save_artwork(const uint8_t* data, size_t len, uint32_t generation) {
+static int save_artwork(const uint8_t* data, size_t len, uint32_t generation, uint64_t owner) {
     if (!data || len < COVERART_MIN_BYTES || len > COVERART_MAX_BYTES) {
         return 0;
     }
 
     /* CRC check for deduplication */
     uint32_t crc = crc32_bytes(data, len);
-    if (crc == g_coverart.last_crc) {
-        return 1;  /* Same image, already saved */
+    pthread_mutex_lock(&worker_mutex);
+    bool current = generation == worker_generation && owner && owner == track.transfer;
+    if (!current || crc == g_coverart.last_crc) {
+        if (current) publish_decoded(owner);
+        pthread_mutex_unlock(&worker_mutex);
+        return current;
     }
+    pthread_mutex_unlock(&worker_mutex);
 
     /* Dump raw JPEG if enabled */
     dump_raw_jpeg(data, len, g_coverart.images_found + 1);
@@ -484,7 +875,7 @@ static int save_artwork(const uint8_t* data, size_t len, uint32_t generation) {
     uint8_t* rgb = stbi_load_from_memory(data, (int)len, &src_w, &src_h, &channels, 3);
 
     if (!rgb || src_w <= 0 || src_h <= 0) {
-        LOG_DEBUG(LOG_MODULE, "Image decode failed (len=%zu)", len);
+        LOG_WARN(LOG_MODULE, "Image decode failed (len=%zu)", len);
         if (rgb) stbi_image_free(rgb);
         return 0;
     }
@@ -501,15 +892,11 @@ static int save_artwork(const uint8_t* data, size_t len, uint32_t generation) {
      * flipped by default, which produced upside-down cover art once stb_image's
      * own flip state was made deterministic.
      *
-     * We keep a very narrow EXIF handling here:
-     * - Most incoming CarPlay cover art has orientation=1 (or no EXIF).
-     * - If we ever see EXIF "flip vertical" (4), we correct it via a flip.
-     * - Other orientations (rotations, transpose) are currently not handled.
+     * Support EXIF orientations 3 (180 deg), 4 (flip vertical), 6 (90 deg CW),
+     * and 8 (90 deg CCW); default (1/0) is unrotated top-to-bottom.
      */
-    int flip = (orientation == 4) ? 1 : 0;
-
-    LOG_INFO(LOG_MODULE, "Decoded: %dx%d, %d ch, %zu bytes, orient=%d flip=%d",
-             src_w, src_h, channels, len, orientation, flip);
+    LOG_INFO(LOG_MODULE, "Decoded: %dx%d, %d ch, %zu bytes, orient=%d",
+             src_w, src_h, channels, len, orientation);
 
     /* Resize to output size */
     uint8_t* resized = (uint8_t*)malloc(OUTPUT_WIDTH * OUTPUT_HEIGHT * 3);
@@ -518,7 +905,7 @@ static int save_artwork(const uint8_t* data, size_t len, uint32_t generation) {
         return 0;
     }
 
-    resize_rgb_contain(rgb, src_w, src_h, resized, OUTPUT_WIDTH, OUTPUT_HEIGHT, flip);
+    resize_rgb_contain(rgb, src_w, src_h, resized, OUTPUT_WIDTH, OUTPUT_HEIGHT, orientation);
     stbi_image_free(rgb);
 
     /* Encode as PNG */
@@ -535,19 +922,23 @@ static int save_artwork(const uint8_t* data, size_t len, uint32_t generation) {
     /* A slow decode from a retired Identify generation must never overwrite
      * or notify the new session. Reset and publication share this lock. */
     pthread_mutex_lock(&worker_mutex);
-    if (generation != worker_generation) {
+    if (generation != worker_generation || !owner || owner != track.transfer) {
         pthread_mutex_unlock(&worker_mutex);
         free(png);
         return 0;
     }
-    if (write_png_file(png, png_len) == 0) {
+    if (write_png_file(png, png_len, crc) == 0) {
         g_coverart.last_crc = crc;
+        /* iOS sends a generic single-channel placeholder ahead of the real
+         * artwork of a new track. Mark it so the consumer can wait for the
+         * real image before replacing what it shows. */
+        g_coverart.provisional = channels == 1;
         g_coverart.images_found++;
         LOG_INFO(LOG_MODULE, "Saved PNG #%d: %s (%zu bytes)",
                  g_coverart.images_found, COVERART_FILE, png_len);
 
         /* Write bus notification for Java watcher */
-        write_coverart_notify(crc);
+        publish_decoded(owner);
     } else {
         LOG_ERROR(LOG_MODULE, "Failed to write artwork");
     }
@@ -558,14 +949,14 @@ static int save_artwork(const uint8_t* data, size_t len, uint32_t generation) {
 }
 
 /* Check buffer for complete image */
-static int maybe_handle_image(const uint8_t* data, size_t size, uint32_t generation) {
+static int maybe_handle_image(const uint8_t* data, size_t size, uint32_t generation, uint64_t owner) {
     if (!data || size < COVERART_MIN_BYTES || size > COVERART_MAX_BYTES) {
         return 0;
     }
 
     if (is_jpeg(data, size) || is_png(data, size)) {
         LOG_DEBUG(LOG_MODULE, "Found image: %zu bytes", size);
-        return save_artwork(data, size, generation);
+        return save_artwork(data, size, generation, owner);
     }
     return 0;
 }
@@ -627,12 +1018,34 @@ static void* coverart_worker_main(void* arg) {
         data = pending_data;
         len = pending_len;
         generation = pending_generation;
+        uint64_t owner = pending_owner;
         pending_data = NULL;
         pending_len = 0;
         pthread_mutex_unlock(&worker_mutex);
 
         if (data) {
-            (void)maybe_handle_image(data, len, generation);
+            if (len) {
+                if (!maybe_handle_image(data, len, generation, owner)) {
+                    pthread_mutex_lock(&worker_mutex);
+                    if (generation == worker_generation && owner == track.transfer) {
+                        track.transfer = 0;
+                        bind_announced_file();
+                    }
+                    pthread_mutex_unlock(&worker_mutex);
+                }
+            } else {
+                pthread_mutex_lock(&worker_mutex);
+                if(generation==worker_generation) {
+                    g_coverart.last_crc=0;
+                    g_coverart.provisional = false;
+                    unlink(COVERART_FILE);
+                    if (g_coverart.image_path[0]) unlink(g_coverart.image_path);
+                    g_coverart.image_path[0] = 0;
+                    track.decoded_transfer = 0;
+                    track.claimed = false;
+                }
+                pthread_mutex_unlock(&worker_mutex);
+            }
             free(data);
         }
     }
@@ -647,32 +1060,19 @@ static void* coverart_worker_main(void* arg) {
  * worker frees it.  The worker is created lazily for the first complete
  * image.  Never fall back to inline decode: this function is called from the
  * stock NmeIAP2Link receive thread and blocking it can wedge the session. */
-static void enqueue_image_async(uint8_t* data, size_t len, uint32_t generation) {
-    int create_rc = 0;
-    int started_now = 0;
-
-    if (!data) return;
-
-    pthread_mutex_lock(&worker_mutex);
-    if (worker_shutdown || generation != worker_generation) {
-        pthread_mutex_unlock(&worker_mutex);
-        free(data);
-        return;
-    }
-
+static void queue_image_locked(uint8_t *data, size_t len, uint64_t owner) {
     if (!worker_started) {
         worker_exited = 0;
-        create_rc = pthread_create(&worker_thread, NULL, coverart_worker_main, NULL);
+        int create_rc = pthread_create(&worker_thread, NULL, coverart_worker_main, NULL);
         if (create_rc != 0) {
-            pthread_mutex_unlock(&worker_mutex);
             LOG_ERROR(LOG_MODULE,
                       "Failed to start lazy cover-art worker rc=%d; dropping image to protect iAP2 receive thread",
                       create_rc);
+            if (owner == track.transfer) track.transfer = 0;
             free(data);
             return;
         }
         worker_started = 1;
-        started_now = 1;
     }
 
     if (pending_data) {
@@ -681,12 +1081,30 @@ static void enqueue_image_async(uint8_t* data, size_t len, uint32_t generation) 
     }
     pending_data = data;
     pending_len = len;
-    pending_generation = generation;
+    pending_generation = worker_generation;
+    pending_owner = owner;
     pthread_cond_signal(&worker_cond);
-    pthread_mutex_unlock(&worker_mutex);
+}
 
-    if (started_now)
-        LOG_INFO(LOG_MODULE, "Lazy joinable cover-art worker started");
+/* Called with recv_mutex held. The token came from the beginning of the file,
+ * so neither a delayed final chunk nor a slow decode can relabel the image. */
+static void enqueue_complete_image(uint8_t *data, size_t len) {
+    int file = g_recv_stream.last_image_file;
+    uint64_t transfer = g_recv_stream.last_image_transfer;
+    pthread_mutex_lock(&worker_mutex);
+    if (!worker_shutdown && transfer && transfer == track.transfer) {
+        queue_image_locked(data, len, transfer);
+    } else if (!worker_shutdown && transfer && arrivals[file].serial == transfer &&
+               !arrivals[file].bound && item_epoch - arrivals[file].epoch <= 1) {
+        drop_early_image();
+        early_data = data;
+        early_file = file;
+        early_len = len;
+        early_transfer = transfer;
+    } else {
+        free(data);
+    }
+    pthread_mutex_unlock(&worker_mutex);
 }
 
 /* NmeTransport::Recv seam — the sole cover-art input.  Fed by the framework's
@@ -707,9 +1125,21 @@ static void handle_recv_stream(const uint8_t* buf, size_t len) {
      * logger. No image/control payload capture or receive-thread file I/O. */
     static uint32_t stats_generation;
     static unsigned stats_reports;
+    static unsigned anom_reports;
     const coverart_stream_stats_t *stats = &g_recv_stream.stats;
     if (stats_generation != generation) {
-        stats_generation = generation; stats_reports = 0;
+        stats_generation = generation; stats_reports = 0; anom_reports = 0;
+    }
+    if (anom_reports < 16 &&
+        (stats->rejected_setups != previous.rejected_setups ||
+         stats->gaps != previous.gaps ||
+         stats->bad_checksum != previous.bad_checksum)) {
+        ++anom_reports;
+        LOG_WARN(LOG_MODULE,
+                 "RX anomaly file=%u op=%02x setup_type=%u rejected=%u gaps=%u checksum=%u pending=%u",
+                 stats->file, stats->op, stats->setup_type,
+                 (unsigned)stats->rejected_setups, (unsigned)stats->gaps,
+                 (unsigned)stats->bad_checksum, (unsigned)g_recv_stream.pending_bytes);
     }
     if (stats_reports < 64 &&
         (stats->setups != previous.setups || stats->starts != previous.starts ||
@@ -737,7 +1167,7 @@ static void handle_recv_stream(const uint8_t* buf, size_t len) {
     }
 
     if (process_buf) {
-        enqueue_image_async(process_buf, process_len, generation);
+        enqueue_complete_image(process_buf, process_len);
     }
     /* Preserve completion order through enqueue: a delayed older callback
      * cannot replace the newer pending image from a concurrent Recv. */
@@ -762,6 +1192,55 @@ static void coverart_callback_leave(void) {
     pthread_mutex_unlock(&runtime_mutex);
 }
 
+void coverart_wireless_file(const uint8_t *data,size_t length) {
+    if(!data||!length||length>65535||!coverart_callback_enter())return;
+    pthread_mutex_lock(&recv_mutex);
+    if(length>=12&&data[1]==4&&!read_be64(data+2)&&read_be16(data+10)==2) {
+        uint8_t file = data[0];
+        /* Clear only this file_id so a concurrent transfer for the next track
+         * survives an explicit 0-byte artwork Setup for an older/other file_id. */
+        coverart_stream_clear_file(&g_recv_stream, file);
+        pthread_mutex_lock(&worker_mutex);
+        memset(&arrivals[file], 0, sizeof(arrivals[file]));
+        if (early_data && early_file == file) drop_early_image();
+        if (track.expected_file == (int)file ||
+            (track.expected_file < 0 && !track.carried_cover)) {
+            uint8_t *clear = malloc(1);
+            if (clear) {
+                ++recv_generation;
+                worker_generation = recv_generation;
+                track.transfer = 0;
+                track.decoded_transfer = 0;
+                track.file_only_ts_ms = 0;
+                /* A following file can coalesce the queued disk cleanup. Clear the
+                 * sticky state now so the previous image cannot survive that race. */
+                track.claimed = false;
+                track.carried_cover = false;
+                write_coverart_notify(0);
+                queue_image_locked(clear, 0, 0);
+            }
+        }
+        pthread_mutex_unlock(&worker_mutex);
+        pthread_mutex_unlock(&recv_mutex);coverart_callback_leave();return;
+    }
+    uint8_t *image=NULL;size_t size=0;
+    uint32_t prev_rejected = g_recv_stream.stats.rejected_setups;
+    coverart_stream_file(&g_recv_stream,data,length,&image,&size);
+    if (g_recv_stream.stats.rejected_setups != prev_rejected) {
+        static unsigned wl_reject_logs = 0;
+        if (wl_reject_logs < 16) {
+            ++wl_reject_logs;
+            LOG_WARN(LOG_MODULE,
+                     "wireless FileTransfer rejected file=%u op=%02x setup_len=%u setup_type=%u total_rejected=%u",
+                     g_recv_stream.stats.file, g_recv_stream.stats.op,
+                     g_recv_stream.stats.setup_len, g_recv_stream.stats.setup_type,
+                     (unsigned)g_recv_stream.stats.rejected_setups);
+        }
+    }
+    if (image) enqueue_complete_image(image, size);
+    pthread_mutex_unlock(&recv_mutex);coverart_callback_leave();
+}
+
 /* Sink declared by the module def (on_transport_recv).  Called for every
  * NmeTransport::Recv delivery.  (The framework logs the first
  * delivery's ret + leading bytes for on-unit seam validation.) */
@@ -784,6 +1263,15 @@ static void coverart_reset_recv_stream(void) {
     ++recv_generation;
     pthread_mutex_lock(&worker_mutex);
     worker_generation = recv_generation;
+    if (track.claimed) write_coverart_notify(0);
+    ++item_epoch;
+    memset(&track, 0, sizeof(track));
+    track.expected_file = -1;
+    memset(arrivals, 0, sizeof(arrivals));
+    free(early_data);
+    early_data = NULL;
+    g_coverart.last_crc = 0;
+    g_coverart.provisional = false;
     free(pending_data); pending_data = NULL; pending_len = 0;
     pthread_mutex_unlock(&worker_mutex);
     pthread_mutex_unlock(&recv_mutex);
@@ -818,15 +1306,19 @@ static void coverart_runtime_init(void) {
     pthread_once(&coverart_init_once, coverart_runtime_init_once);
 }
 
-/* Cover art is a pure receive-side tap: it wants the raw NmeTransport::Recv
- * bytes and the Identify session boundary, and touches no AirPlay seam. */
+/* The Now Playing control message identifies the artwork file on the separate transfer session. */
+static const uint16_t coverart_messages[] = { IAP2_MSG_NOW_PLAYING_UPDATE };
 const hook_module_def_t coverart_module_def = {
     .name = "coverart",
     .priority = HOOK_PRIORITY_LOW,
+    .msg_filter = coverart_messages,
+    .msg_filter_count = 1,
+    .on_message = coverart_now_playing,
     .on_init = coverart_runtime_init,
     .on_shutdown = coverart_runtime_shutdown,
     .on_transport_recv = coverart_on_transport_recv,
-    .on_transport_recv_reset = coverart_reset_recv_stream
+    .on_transport_recv_reset = coverart_reset_recv_stream,
+    .on_file_transfer = coverart_wireless_file
 };
 
 static void coverart_runtime_shutdown(void) {
@@ -869,6 +1361,8 @@ static void coverart_runtime_shutdown(void) {
      * boundary before this shared object's text can be unloaded. */
     pthread_mutex_lock(&worker_mutex);
     worker_shutdown = 1;
+    free(early_data);
+    early_data = NULL;
     if (pending_data) {
         free(pending_data);
         pending_data = NULL;

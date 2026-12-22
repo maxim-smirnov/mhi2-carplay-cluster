@@ -27,7 +27,7 @@ while [[ $# -gt 0 ]]; do
         --no-push) NOPUSH_ARG="--no-push"; shift ;;
         --bench) BENCH="${2:?missing bench}"; shift 2 ;;
         --weights) WEIGHTS="${2:?missing weights}"; shift 2 ;;
-        *) echo "usage: $0 [--variant latest|4.9|8.5] [--shift N] [--seconds 1..65] [--mask [--handoff]] [--no-push] [--bench engine|mask --weights SMSKNET1.bin]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--variant latest|15|4.9|8.5] [--shift N] [--seconds 1..65] [--mask [--handoff]] [--no-push] [--bench engine|mask --weights SMSKNET1.bin]" >&2; exit 2 ;;
     esac
 done
 case "$BENCH" in
@@ -35,6 +35,9 @@ case "$BENCH" in
     mask)
         [[ -f "$WEIGHTS" ]] || { echo "error: --bench mask needs --weights SMSKNET1.bin" >&2; exit 2; }
         BIN=scene_mask_bench; OUTDIR=scene-mask-bench; RUN="scene_mask_bench --qemu-icount --seconds $SECONDS_ARG --weights /proc/boot/masknet.bin" ;;
+    voc)                                                       # the vocal net (scene_voc.h): --weights SCNSPLT1.bin
+        [[ -f "$WEIGHTS" ]] || { echo "error: --bench voc needs --weights SCNSPLT1.bin" >&2; exit 2; }
+        BIN=scene_mask_bench; OUTDIR=scene-mask-bench; RUN="scene_mask_bench --qemu-icount --seconds $SECONDS_ARG --voc --weights /proc/boot/masknet.bin" ;;
     *) echo "error: unknown bench $BENCH (engine|mask)" >&2; exit 2 ;;
 esac
 

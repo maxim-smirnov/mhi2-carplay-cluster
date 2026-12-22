@@ -6,9 +6,9 @@
 
 ## 📋 Why this matters
 
-During CarPlay all route text goes through **FctID 19 CurrentPositionInfo**; FctID 20 TurnToInfo is cleared and FctID 22 stays the absolute ETA (field matrix in [RGI and BAP Bridge](RGI_AND_BAP_BRIDGE.md)). The VC renders that string with its own fonts and its own layout. We control neither a pixel offset nor a system font fallback, so every symbol and every length decision has to be checked against the shipped fonts and the widget's grid. Nothing on the VC was modified; all of this is static RE plus host renders. `[decompile]`
+During CarPlay, phase-0 next-street/exit text goes through **FctID 20 TurnToInfo** (`turnToInfo` + `signPost`, which activates the VC's native cyan `●` dot) while **FctID 19 CurrentPositionInfo** holds the current-road fallback and the phase-1 `◌` ETA/duration summary (when FctID 20 is cleared via staged BAP handoff); FctID 22 stays the absolute ETA (field matrix in [RGI and BAP Bridge](RGI_AND_BAP_BRIDGE.md)). The VC renders these strings with its own fonts and its own layout. We control neither a pixel offset nor a system font fallback, so every symbol and every length decision has to be checked against the shipped fonts and the widget's grid. Nothing on the VC was modified; all of this is static RE plus host renders. `[decompile]`
 
-NavSD FctIDs in play: 18 distance/bargraph, 19 main text, 20 next text (we clear it), 21 distance to destination, 22 absolute ETA, 23 maneuver descriptors, 24 lanes, 46 destination, 49 ExitView (EU/NAR number 0, kept for the stock 23/18/49 FSG sync). The OK button toggles text/time; FctID 22 stays ETA. `[code]`
+NavSD FctIDs in play: 18 distance/bargraph, 19 current-road fallback / phase-1 ETA text, 20 next-street / SignPost text (cleared in phase 1), 21 distance to destination, 22 absolute ETA, 23 maneuver descriptors, 24 lanes, 46 destination, 49 ExitView (EU/NAR number 0, kept for the stock 23/18/49 FSG sync). The OK button toggles text/time; FctID 22 stays ETA. `[code]`
 
 ## 📦 The extracted font set
 
@@ -72,18 +72,20 @@ Why both View modes are equal: the Street grid (view + `0x19f0`, column descript
 
 No competing label: the distance label's visibility behaviour tests `Nav_Map_TurnToInfo_available` (`0x0400005a`, chain `sub_6107EC → sub_611A84 → sub_654830`, behaviour object at `0xd5d488` = view + `0x1fa0`, attached at `0x4a3fb4–0x4a3fd8`); with our empty TurnToInfo it is hidden. The separator/SignPost behaviour (`sub_610718`/`sub_611900`, attached at `0x4a42a0–0x4a42cc`) needs both TurnToInfo and SignPost, so it is hidden too, even if an old SignPost string stays in the data pool. `[decompile]`
 
-Host widths with Pillow at size 27 (font SHA-256 `4e0f6fb1d522df648c7430b3a345f24c7f85af1e3b7ba82a07b55c316f036b5e`), estimates only: `[model]`
+Host widths measured with Pillow at size 27 (font SHA-256 `4e0f6fb1d522df648c7430b3a345f24c7f85af1e3b7ba82a07b55c316f036b5e`), estimates only: `[model]`
 
-| Text | Chars | Advance px |
+| Sample | Characters | Advance (px) |
 |---|---:|---:|
-| `W` / `i` / `Ш` | 1 | 27.922 / 7.391 / 29.641 |
+| `W` / `i` / Cyrillic capital Sha (U+0428) | 1 | 27.922 / 7.391 / 29.641 |
 | `Main Street` | 11 | 146.83 |
 | `North Pennsylvania Avenue` | 25 | 343.81 |
 | `‹North Pennsylvania Avenue›` | 27 | 364.56 |
-| `Ленинградский проспект` | 22 | 326.92 |
-| `улица Большая Дмитровка` | 23 | 347.86 |
-| `‹улица Большая Дмитровка›` | 25 | 368.61 |
-| `улица Большая Дмитровка, 1` | 26 | 380.30 |
+| Leningradsky Avenue (Russian) | 22 | 326.92 |
+| Bolshaya Dmitrovka Street (Russian) | 23 | 347.86 |
+| Same street enclosed in `‹ ›` | 25 | 368.61 |
+| Same street followed by `, 1` | 26 | 380.30 |
+
+For the Russian street names, character counts and advances refer to the original Cyrillic text. The table gives their names in English. [Street-name samples](../../tests/test_vc_text_metrics.py) · [CurrentPosition test](../../tests/CurrentPositionStockChainTest.java)
 
 359 px ≈ 12 × `W` or 48 × `i`; ordinary names fit around 20–26 characters; `‹›` alone costs ≈ 20.75 px. Measure the whole formatted string and keep the independent 96-byte guard. The earlier "High Normal" measurements used the wrong face and are superseded.
 
@@ -135,9 +137,9 @@ The View button stays a logical fullscreen/compact choice; the skin picks the co
 
 | Index | Name | Safe area in code |
 |---:|---|---|
-| 0 | fullscreen | `(270,90) 900×290` |
-| 1 | sportscreen | `(90,90) 360×300` |
-| 2 | classicscreen | `(540,90) 360×300` |
+| 0 | fullscreen | `(330,88) 780×294` |
+| 1 | sportscreen | `(108,88) 348×294` |
+| 2 | classicscreen | `(538,88) 360×294` |
 
 The source note listed `900×362`, `(90,135) 360×317` and `(540,135) 360×317`. Those were cut back after the 2026-09-19 calibration-grid photos showed Maps anchoring bottom text under the VC's own translucent map bar (≈ y 390 down) and clock bar. The code values are current. See [Cluster Contexts](CLUSTER_CONTEXTS.md) and [AltScreen Cluster Video](../altscreen-and-video/ALTSCREEN_CLUSTER_VIDEO.md) for how the areas are used.
 

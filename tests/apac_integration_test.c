@@ -113,8 +113,8 @@ int main(void)
                                   sizeof(codecApi)) == SPA_APAC_OK);
     assert(codecApi.structSize == sizeof(codecApi));
     assert(codecApi.abiVersion == SPA_APAC_CODEC_ABI_VERSION);
-    assert(codecApi.create && codecApi.decodeS16 && codecApi.reset &&
-           codecApi.destroy && codecApi.getInfo);
+    assert(codecApi.create && codecApi.decodeS16 && codecApi.decodeF32 &&
+           codecApi.reset && codecApi.destroy && codecApi.getInfo);
 
     key = slurp(dir, "shk.bin", &keyLength);
     stream = slurp(dir, "spatial_apap_5.bin", &streamLength);
@@ -182,7 +182,7 @@ int main(void)
         audioPackets++;
 
         /* The APAC packet the hook extracts must be byte-identical to the one
-         * the reference decoder was driven with when this decoder was accepted.
+         * Apple's own decoder was driven with when this port was accepted.
          * tools/pioneer_apap_decrypt.py produced those independently of any code
          * under test here.
          *

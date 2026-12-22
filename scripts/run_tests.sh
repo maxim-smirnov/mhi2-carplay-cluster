@@ -1,5 +1,5 @@
 #!/bin/sh
-# Host-side tests for the shipping hook.  The APAC decoder has its own
+# Host-side tests for the shipping hook.  The APAC decoder port has its own
 # suite (`make -C apac_decoder check`); this runs what lives under hook/.
 #
 # The integration test needs a live session capture, which is never committed.
@@ -12,16 +12,22 @@ trap 'rm -rf "$OUT"' EXIT
 
 printf '%-32s ' spatial_downmix_test
 cc -std=c99 -O2 -Wall -Wextra -Werror -Ihook \
-    tests/spatial_downmix_test.c hook/audio/spatial_downmix.c -o "$OUT/downmix"
+    tests/spatial_downmix_test.c hook/audio/spatial_downmix.c -lm -o "$OUT/downmix"
 "$OUT/downmix" && echo OK
 
 printf '%-32s ' stereo_upmix_test
 cc -std=gnu99 -O2 -Wall -Wextra -Werror -pedantic -Ihook \
     -DSPA_STEREO_UPMIX_TESTING \
     tests/stereo_upmix_test.c hook/audio/stereo_upmix.c \
-    hook/audio/scene_engine_math.c hook/audio/scene_clusters.c hook/audio/scene_engine.c hook/audio/scene_mask.c \
+    hook/audio/scene_engine_math.c hook/audio/scene_clusters.c hook/audio/scene_engine.c hook/audio/scene_mask.c hook/audio/scene_voc.c \
     hook/audio/scene_mask_worker.c -lm -lpthread -o "$OUT/upmix"
 "$OUT/upmix"
+
+printf '%-32s ' scene_centre_test
+cc -std=gnu99 -O2 -ffp-contract=off -Wall -Wextra -Werror -pedantic -Ihook \
+    tests/scene_centre_test.c hook/audio/scene_engine_math.c hook/audio/scene_clusters.c hook/audio/scene_engine.c \
+    -lm -o "$OUT/centre"
+"$OUT/centre"
 
 printf '%-32s ' rt_upmix_guard_test
 cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -Ihook \
@@ -32,7 +38,7 @@ printf '%-32s ' buffered_pcm_switch_test
 cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -Ihook \
     tests/buffered_pcm_switch_test.c hook/audio/spatial_downmix.c \
     hook/audio/stereo_upmix.c \
-    hook/audio/scene_engine_math.c hook/audio/scene_clusters.c hook/audio/scene_engine.c hook/audio/scene_mask.c \
+    hook/audio/scene_engine_math.c hook/audio/scene_clusters.c hook/audio/scene_engine.c hook/audio/scene_mask.c hook/audio/scene_voc.c \
     -lm -o "$OUT/switch"
 "$OUT/switch"
 
@@ -56,8 +62,36 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -Ihook \
     tests/receiver_wait_test.c -lpthread -o "$OUT/receiver_wait"
 "$OUT/receiver_wait"
 
+printf '%-32s ' wireless_peer_health_test
+cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic \
+    tests/wireless_peer_health_test.c -o "$OUT/wireless_health"
+"$OUT/wireless_health"
+
+printf '%-32s ' wireless_now_playing_test
+cc -std=c99 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    wireless/receiver_bridge/test_now_playing.c -o "$OUT/now_playing"
+"$OUT/now_playing"
+
+printf '%-32s ' airplay_listener_test
+cc -std=c99 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    wireless/receiver_bridge/test_airplay_listener.c -o "$OUT/airplay_listener"
+"$OUT/airplay_listener"
+
 printf '%-32s ' audio_interposer_test
 sh scripts/test_audio_interposers.sh
+
+printf '%-32s ' http210_composition_test
+cc -std=gnu99 -O1 -Wall -Wextra -Werror -Ihook \
+    tests/http210_composition_test.c -o "$OUT/http210_composition"
+"$OUT/http210_composition"
+cc -std=gnu99 -O1 -Wall -Wextra -Werror -DMHI2Q_HTTP210_LAB -Ihook \
+    tests/http210_composition_test.c -o "$OUT/http210_lab_composition"
+"$OUT/http210_lab_composition"
+
+printf '%-32s ' stock210_profile_test
+cc -std=gnu99 -O1 -Wall -Wextra -Werror -Ihook \
+    tests/stock210_profile_test.c -o "$OUT/stock210_profile"
+"$OUT/stock210_profile" tests/fixtures/airplay210_cn_k1004.profile
 
 printf '%-32s ' aac_fifo_test
 cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -Ihook \
@@ -82,8 +116,108 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -Ihook \
     -o "$OUT/coverart_safety"
 "$OUT/coverart_safety"
 
+printf '%-32s ' wireless_semantic_test
+cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    wireless/receiver_bridge/test_semantic_delivery.c -o "$OUT/semantic_delivery"
+"$OUT/semantic_delivery"
+cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    wireless/receiver_bridge/test_si_state_publisher.c -lpthread -o "$OUT/si_state_publisher"
+"$OUT/si_state_publisher"
+if [ "$(uname)" = Darwin ]; then SEM_STRIP=-Wl,-dead_strip; else SEM_STRIP=-Wl,--gc-sections; fi
+cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -ffunction-sections -fdata-sections \
+    tests/wireless_iap2_semantic_test.c hook/coverart/coverart_stream.c \
+    hook/framework/iap2_protocol.c -lpthread $SEM_STRIP -o "$OUT/wireless_semantic"
+"$OUT/wireless_semantic"
+printf '%-32s ' si_guard_layout_test
+python3 wireless/si/test_si_guard_layout.py
+
+printf '%-32s ' file_mfi_shim_test
+OPENSSL_HINT="$(brew --prefix openssl 2>/dev/null || true)"
+if [ -n "$OPENSSL_HINT" ] && [ -d "$OPENSSL_HINT/include/openssl" ]; then
+    OPENSSL_CPPFLAGS="-I$OPENSSL_HINT/include"
+    OPENSSL_LDFLAGS="-L$OPENSSL_HINT/lib"
+elif [ -d /usr/include/openssl ]; then
+    OPENSSL_CPPFLAGS=""
+    OPENSSL_LDFLAGS=""
+else
+    echo "missing OpenSSL headers for file_mfi_shim_test" >&2
+    exit 1
+fi
+export OPENSSL_CONF=/dev/null
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:1024 \
+    -out "$OUT/fm_rsa.pem" 2>/dev/null
+openssl req -new -x509 -key "$OUT/fm_rsa.pem" -subj "/CN=MHI2Q file MFi test" \
+    -days 1 -sha256 -outform DER -out "$OUT/fm_rsa_cert.der" 2>/dev/null
+openssl pkey -in "$OUT/fm_rsa.pem" -outform DER -out "$OUT/fm_rsa_key.der" 2>/dev/null
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+    -outform DER -out "$OUT/fm_ec2.der" 2>/dev/null
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+    -outform DER -out "$OUT/fm_rsa2048.der" 2>/dev/null
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 \
+    -out "$OUT/fm_ec384.pem" 2>/dev/null
+openssl req -new -x509 -key "$OUT/fm_ec384.pem" -subj "/CN=MHI2Q P-384 test" \
+    -days 1 -sha256 -outform DER -out "$OUT/fm_ec384_cert.der" 2>/dev/null
+cc -std=c11 -O1 -g -Wall -Wextra -Werror \
+    -fsanitize=address,undefined -Iwireless/daemon/src \
+    -c wireless/daemon/src/file_mfi.c -o "$OUT/file_mfi.o"
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+    -fsanitize=address,undefined $OPENSSL_CPPFLAGS -Iwireless/daemon/src \
+    tests/file_mfi_shim_test.c "$OUT/file_mfi.o" \
+    $OPENSSL_LDFLAGS -lcrypto -lpthread -ldl -o "$OUT/file_mfi_shim"
+if [ -n "$OPENSSL_HINT" ]; then
+    if [ -f "$OPENSSL_HINT/lib/libcrypto.dylib" ]; then
+        export FILE_MFI_LIBCRYPTO="$OPENSSL_HINT/lib/libcrypto.dylib"
+    else
+        export FILE_MFI_LIBCRYPTO="$OPENSSL_HINT/lib/libcrypto.so"
+    fi
+fi
+"$OUT/file_mfi_shim" tests/carplay_lab/fixtures/diplay_mfi \
+    "$OUT/fm_rsa_key.der" "$OUT/fm_rsa_cert.der" "$OUT/fm_ec2.der" "$OUT/fm_rsa2048.der" \
+    "$OUT/fm_ec384_cert.der"
+unset FILE_MFI_LIBCRYPTO
+
+printf '%-32s ' file_mfi_hook_test
+cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fPIC \
+    -DENABLE_LOGGING=0 -Ihook -Iwireless/daemon/src \
+    -c hook/wireless/mfi_file.c -o "$OUT/mfi_file.o"
+for symbol in APSMFiPlatform_CreateSignature APSMFiPlatform_CopyCertificate \
+    SHA1_Init_compat SHA1_Update_compat SHA1_Final_compat; do
+    nm -g "$OUT/mfi_file.o" | grep -q "$symbol\$" || {
+        echo "missing hook interposer $symbol" >&2; exit 1; }
+done
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations -fPIC -shared \
+    $OPENSSL_CPPFLAGS tests/file_mfi_hook_stock.c \
+    $OPENSSL_LDFLAGS -lcrypto -o "$OUT/libstock_mfi.so"
+cc -std=c11 -O1 -g -Wall -Wextra -Werror \
+    -fsanitize=address,undefined -DENABLE_LOGGING=0 -DMFI_FILE_TEST_STOCK_LIB \
+    -Ihook -Iwireless/daemon/src -c hook/wireless/mfi_file.c -o "$OUT/mfi_file_asan.o"
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+    -fsanitize=address,undefined $OPENSSL_CPPFLAGS \
+    -Ihook -Iwireless/daemon/src tests/file_mfi_hook_test.c \
+    "$OUT/mfi_file_asan.o" "$OUT/file_mfi.o" \
+    $OPENSSL_LDFLAGS -L"$OUT" -lstock_mfi -Wl,-rpath,"$OUT" -lcrypto -lpthread -ldl \
+    -o "$OUT/file_mfi_hook_test"
+if [ -n "$OPENSSL_HINT" ]; then
+    if [ -f "$OPENSSL_HINT/lib/libcrypto.dylib" ]; then
+        export FILE_MFI_LIBCRYPTO="$OPENSSL_HINT/lib/libcrypto.dylib"
+    else
+        export FILE_MFI_LIBCRYPTO="$OPENSSL_HINT/lib/libcrypto.so"
+    fi
+fi
+export MFI_FILE_STOCK_LIB="$OUT/libstock_mfi.so"
+env "CP_MFI_CERT_FILE=$PWD/tests/carplay_lab/fixtures/diplay_mfi/certificate.p7b" \
+    "CP_MFI_KEY_FILE=$PWD/tests/carplay_lab/fixtures/diplay_mfi/identity.pk8" \
+    "$OUT/file_mfi_hook_test" ec-active
+env "CP_MFI_CERT_FILE=$OUT/fm_rsa_cert.der" "CP_MFI_KEY_FILE=$OUT/fm_rsa_key.der" \
+    "$OUT/file_mfi_hook_test" rsa-active
+env -u CP_MFI_CERT_FILE -u CP_MFI_KEY_FILE "$OUT/file_mfi_hook_test" inactive
+env -u CP_MFI_KEY_FILE "CP_MFI_CERT_FILE=$PWD/tests/carplay_lab/fixtures/diplay_mfi/certificate.p7b" \
+    "$OUT/file_mfi_hook_test" partial
+unset MFI_FILE_STOCK_LIB FILE_MFI_LIBCRYPTO
+
 printf '%-32s ' coverart_stream_test
-cc -std=c99 -O2 -Wall -Wextra -Werror -Ihook \
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Ihook \
     tests/coverart_stream_test.c hook/coverart/coverart_stream.c \
     hook/framework/iap2_protocol.c -o "$OUT/coverart_stream"
 "$OUT/coverart_stream"
@@ -95,6 +229,11 @@ cc -std=gnu99 -O1 -Wall -Wextra -Werror \
     hook/coverart/jpeg_safety.c hook/coverart/coverart_stream.c \
     hook/framework/iap2_protocol.c -lpthread -lz -lm -o "$OUT/coverart_pipeline"
 "$OUT/coverart_pipeline"
+
+printf '%-32s ' altscreen_maps_profile_test
+cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    tests/altscreen_maps_profile_test.c -o "$OUT/alt_maps_profile"
+"$OUT/alt_maps_profile"
 
 printf '%-32s ' altscreen_av_test
 cc -std=gnu99 -O2 -Wall -Wextra -Werror \
@@ -135,6 +274,15 @@ cc -std=gnu99 -O1 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variabl
 printf '%-32s ' altscreen_pace_trace_test
 cc -std=c99 -O2 -Wall -Wextra -Werror tests/altscreen_pace_trace_test.c -o "$OUT/alt_pace"
 "$OUT/alt_pace"
+
+printf '%-32s ' alt_receiver_io_test
+cc -std=gnu99 -O2 -Wall -Wextra -Werror tests/alt_receiver_io_test.c -lpthread -o "$OUT/alt_receiver_io"
+"$OUT/alt_receiver_io"
+
+printf '%-32s ' h264_sps_test
+cc -std=gnu99 -O1 -Wall -Wextra -Werror -Ialtscreen_render \
+    tests/h264_sps_test.c -o "$OUT/h264_sps"
+"$OUT/h264_sps"
 
 printf '%-32s ' altscreen_sink_test
 cc -std=gnu99 -O1 -Wall -Wextra -Werror \
@@ -211,31 +359,65 @@ cc -std=c99 -O1 -Wall -Wextra -Werror -Wno-unused-variable -Wno-unused-function 
 "$OUT/rgd_tlv"
 
 printf '%-32s ' tel_hook_test
-cc -std=c99 -O1 -Wall -Wextra -Werror -Wno-unused-function \
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O1 -Wall -Wextra -Werror -Wno-unused-function \
     -DENABLE_LOGGING=0 -Ihook tests/tel_hook_test.c hook/telephony/tel_hook.c \
     hook/framework/iap2_protocol.c -o "$OUT/tel_hook"
 "$OUT/tel_hook"
 
+printf '%-32s ' applinks_hook_test
+cc -std=gnu99 -O2 -Wall -Wextra -Werror -Ihook \
+    tests/applinks_hook_test.c hook/applinks/applinks_hook.c \
+    hook/coverart/coverart_stream.c hook/framework/iap2_protocol.c -lpthread -o "$OUT/applinks"
+"$OUT/applinks"
+
 printf '%-32s ' vehicle_hook_test
-cc -std=c99 -O1 -Wall -Wextra -Werror -Wno-unused-function \
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O1 -Wall -Wextra -Werror -Wno-unused-function \
     -DENABLE_LOGGING=0 -DVEHICLE_HOOK_TESTING -Ihook tests/vehicle_hook_test.c hook/vehicle/vehicle_hook.c \
     hook/framework/iap2_protocol.c -o "$OUT/vehicle_hook"
 "$OUT/vehicle_hook"
 
-printf '%-32s ' inject_generation_test
+printf '%-32s ' dest_hook_test
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O1 -g -Wall -Wextra -Werror -Wno-unused-function \
+    -fsanitize=address,undefined -DENABLE_LOGGING=0 -DDEST_HOOK_TESTING \
+    -Ihook tests/dest_hook_test.c hook/destination/dest_hook.c \
+    hook/framework/iap2_protocol.c -lpthread -lm -o "$OUT/dest_hook"
+"$OUT/dest_hook"
+
+printf '%-32s ' media_nav_hook_test
 cc -std=c99 -O1 -Wall -Wextra -Werror -Wno-unused-function \
+    -DENABLE_LOGGING=0 -DMEDIA_NAV_HOOK_TESTING -Ihook tests/media_nav_hook_test.c hook/media/media_nav_hook.c \
+    hook/framework/iap2_protocol.c -lpthread -o "$OUT/media_nav_hook"
+"$OUT/media_nav_hook"
+
+printf '%-32s ' decoder_optimize_hook_test
+cc -std=gnu99 -O1 -Wall -Wextra -Werror -Wno-unused-function \
+    -DENABLE_LOGGING=0 -DDECODER_OPTIMIZE_HOOK_TESTING -Ihook tests/decoder_optimize_hook_test.c hook/decoder_optimize/decoder_optimize_hook.c \
+    -o "$OUT/decoder_optimize_hook"
+"$OUT/decoder_optimize_hook"
+
+# The same suite with the real logging.c, as in the shipping .so: the refusal
+# branches' log arguments are evaluated for real here, so an unprobed
+# dereference in a log line cannot hide behind ENABLE_LOGGING=0.
+printf '%-32s ' decoder_optimize_hook_logging_test
+cc -std=gnu99 -O1 -Wall -Wextra -Werror -Wno-unused-function \
+    -DENABLE_LOGGING=1 -DDECODER_OPTIMIZE_HOOK_TESTING -Ihook tests/decoder_optimize_hook_test.c hook/decoder_optimize/decoder_optimize_hook.c \
+    hook/framework/logging.c -lpthread -o "$OUT/decoder_optimize_hook_logging"
+"$OUT/decoder_optimize_hook_logging"
+
+printf '%-32s ' inject_generation_test
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O1 -Wall -Wextra -Werror -Wno-unused-function \
     -DENABLE_LOGGING=0 -Ihook -Ihook/framework tests/inject_generation_test.c -o "$OUT/inject_generation"
 "$OUT/inject_generation"
 
 printf '%-32s ' state_trace_test
-cc -std=c99 -O2 -Wall -Wextra -Werror -Ihook \
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Ihook \
     -DENABLE_LOGGING=0 -DENABLE_STATE_TRACE=1 \
     tests/state_trace_test.c hook/framework/state_trace.c \
     hook/framework/iap2_protocol.c -o "$OUT/state_trace"
 "$OUT/state_trace" && echo OK
 
 printf '%-32s ' signal_guard_test
-cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -Ihook \
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -pedantic -Ihook \
     tests/signal_guard_test.c hook/framework/signal_guard.c \
     -o "$OUT/signal_guard"
 "$OUT/signal_guard"
@@ -248,14 +430,14 @@ cc -std=gnu99 -O2 -Wall -Wextra -Werror \
 "$OUT/bus_transport"
 
 printf '%-32s ' state_trace_logger_test
-cc -std=c99 -O2 -Wall -Wextra -Werror -Ihook \
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Ihook \
     -DENABLE_LOGGING=0 -DENABLE_STATE_TRACE=1 \
     tests/state_trace_logger_test.c hook/framework/logging.c \
     -lpthread -ldl -o "$OUT/state_trace_logger"
 "$OUT/state_trace_logger" && echo OK
 
 printf '%-32s ' alt_pace_logger_test
-cc -std=c99 -O2 -Wall -Wextra -Werror -Ihook \
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Ihook \
     -DENABLE_LOGGING=0 -DENABLE_ALTSCREEN_PACE_TRACE=1 \
     tests/state_trace_logger_test.c hook/framework/logging.c \
     -lpthread -ldl -o "$OUT/alt_pace_logger"
@@ -386,12 +568,21 @@ printf '%-32s ' install_java_gate_test
 sh scripts/test_install_java_gate.sh
 
 printf '%-32s ' java_variants_link_test
-bash scripts/build_java.sh > /dev/null && bash scripts/audit_java_variants.sh
+bash scripts/build_java.sh > /dev/null
+bash scripts/audit_java_variants.sh
 
 printf '%-32s ' binpatch_test
 bash scripts/test_binpatch.sh
+printf '%-32s ' airplay_profile_test
+python3 -m unittest discover -s tests -p test_airplay_profile.py
+printf '%-32s ' airplay_layout_test
+bash scripts/test_airplay_layout.sh
+printf '%-32s ' network_patcher_test
+python3 -m unittest discover -s tests -p test_network_patcher.py
 printf '%-32s ' install_e2e_test
 bash scripts/test_install_e2e.sh
+printf '%-32s ' install_network_policy_test
+bash scripts/test_install_network_policy.sh
 
 printf '%-32s ' logging_mib_test
 sh scripts/test_logging_mib.sh

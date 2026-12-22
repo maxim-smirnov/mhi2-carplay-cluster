@@ -83,9 +83,37 @@ valid queued state. See [Input commands](../altscreen-and-video/ALTSCREEN_INPUT_
 
 **Telephony rides it too.** `EVT_TEL_LISTS 0x0040` is a sticky text frame with CarPlay recents (`r.n`, `r.<i>.a|b|type|ts|occ`) and favorites (`f.n`, `f.<i>.a|b`) from iAP2 ListUpdate; `EVT_TEL_COMM 0x0041` is a sticky text frame with `signal`, `registration`, `airplane` and `carrier` read from the stock CommunicationsUpdate, plus `battery` (0–100) and `charging` (0/1/2) from PowerUpdate 0xAE01 (−1 = not reported); `CMD_TEL 0x0117` is `[u8 action][u8 on]`: `1` = mic mute (iAP2 0x4160), `2` = hold (0x415F), `3` = accept (AcceptCall 0x415B), `4` = end (EndCall 0x415C), `5` = swap (SwapCalls 0x415D) (`hook/telephony/tel_hook.c`, `GatedPhoneService`). See [CarPlay Telephony](../cluster-and-rgi/CARPLAY_TELEPHONY.md). **[code]**
 
-**Vehicle data goes the other way.** `CMD_VEHICLE 0x0118` (Java → hook, binary, little-endian, 14 bytes) is `[u8 version 1][u8 valid bits: speed, gear, range, temperature, warning][u16 speed cm/s][u8 gear 0 unknown / 1 D / 2 R / 3 N / 4 P][u16 range km][i16 outside temperature 0.1 °C][u8 range warning][u32 Java ms]`, sent every 200 ms by `VehicleDataModule`; `hook/vehicle` turns it into `$PASCD` and VehicleStatusUpdate. See [Vehicle Data To Phone](../connect-and-usb/VEHICLE_DATA_TO_PHONE.md). **[code]**
+**Vehicle data goes the other way.** `CMD_VEHICLE 0x0118` (Java → hook, binary, little-endian, 14 bytes) is `[u8 version 1][u8 valid bits: speed, gear, range, temperature, warning][u16 speed cm/s][u8 gear 0 unknown / 1 D / 2 R / 3 N / 4 P][u16 range km][i16 outside temperature 0.1 °C][u8 range warning][u32 Java ms]`, sent every 200 ms by `VehicleDataModule`; `hook/vehicle` turns it into `$PASCD` and VehicleStatusUpdate. Conversely, `EVT_VEHICLE_STATUS_SUB 0x0046` (hook → Java, sticky binary `[u8 want_mask]`) reports when the phone's `StartVehicleStatusUpdates` (`0xA100`) subscribes to `RangeWarning` (`VEH_WANT_WARNING = 0x04`) so `CarPlayFuelSearch` can suppress the native low-fuel popup while CarPlay guides. See [Vehicle Data To Phone](../connect-and-usb/VEHICLE_DATA_TO_PHONE.md). **[code]**
 
-**The upmix level goes one way.** `CMD_UPMIX 0x0119` (Java → hook, binary) is `[u8 level]`, 0 off / 1 moderate / 2 normal / 3 full / 4 aggressive, sent by the Sound effects "CarPlay UpMix" row. Java stores the level; the hook gets the boot value from `/tmp/carplay_upmix_level`, which Java writes at HMI start, before `dio_manager`. See [Stereo To 5.1 Upmix](../audio/STEREO_TO_5_1_UPMIX.md#mmi-level). **[code]**
+**AppLinks and live audio format ride the same bus.** `EVT_APPLINKS_CATALOG 0x0047` (sticky text) delivers the connected iPhone's CarPlay app list (`state`, `count`, `p.<name>`, `a.<i>=cat|hash|bundle|path|name`) discovered via iAP2 `0xAD00..0xAD02`; `EVT_APPLINKS_ICON 0x0048` delivers cached app icon paths (`bundle`, `hash`, `path`) fetched via `0xAD03..0xAD04` + FileTransfer `setup_type=8`; Java requests a catalog refresh or on-demand icon download via `CMD_APPLINKS_REFRESH 0x011F` (`[u8 mode=1]` or ASCII bundle ID). `EVT_AUDIO_FORMAT 0x0049` (sticky binary `[u8 fmt]`: `0=none`, `1=2.0`, `2=5.1`, `3=5.1.2`) reports the live decoded audio stream format so `SoundProcessingProfiles` switches the active profile and the Now Playing drawer updates its monochrome format badge (`2.0` / `5.1` / Dolby Double-D icon).
+
+`CMD_AUDIO_CFG 0x011E` carries 11 sticky bytes from Java to the hook. The layout is `[u8 h20 h51 hbm512][s8 c20 r20 c51 r51 c512 r512][u8 cm51 cm512]`. Height synthesis, height bass management and the two Centre management switches use 0 for Off and 1 for On. Centre and rear trims use signed dB. Java sends both centre switches as 0 outside the upgraded amp profile. The hook accepts legacy two-byte height updates and nine-byte configurations. The latter default both centre switches to On for the clean eight-channel route. **[code]**
+
+**Destination sharing rides it too.** `EVT_DESTINATION 0x004A` (hook → Java, non-sticky text: `uid`, `name`, `lat`, `lon`) forwards Apple Maps destinations received via iAP2 `DestinationInformation` (`0x10DB`) to `DestinationSharingModule`, which presents the native MMI confirmation popup (`3300001`) before invoking `NaviADBService.setDestination()`. See [Destination Sharing](../cluster-and-rgi/DESTINATION_SHARING.md). **[code]**
+
+**CarPlay settings and Sound processing profiles are persisted by Java.** `CarPlaySettingsUi` and `SoundProcessingProfiles` share `IStorageAccess`, namespace `1009` (registered in `FlushValuesDict`). `CarPlaySettingsUi` also writes `/tmp/carplay_settings` at HMI start and after changes, and pushes live snapshots to the wireless daemon on `127.0.0.1:19811` (`CarPlaySettingsServer`).
+
+| Key | Persisted field | Values / delivery |
+| --- | --- | --- |
+| 1000 | `upmix` | 0 Off, 1 Normal, 2 Intense; `CMD_UPMIX 0x0119`, one byte |
+| 1001 | `spatial` | 0 Off, 1 On (5.1 or 5.1.2 on `external_512`); `CMD_SPATIAL 0x011A`, one byte |
+| 1002 | `altscreen` | 0 Off, 1 On; first byte of `CMD_ALT_CFG` |
+| 1003 | `alt_url` | 0 Hide cards when guiding, 1 Always show; second byte |
+| 1004 | `alt_layout` | 0 Left, 1 Center, 2 Right; third byte |
+| 1005 | `rgi` | 0 Off, 1 On; Java route-guidance policy |
+| 1006 | `rgi_far` | 0 Always next turn, 1 Straight arrow when far, 2 Hidden until the turn is near; Java route-guidance policy |
+| 1008 | `sound_processing` | 0 Off, 1 On; General profile **Sound processing** toggle (`SoundProcessingProfiles`) |
+| 1010–1011, 1015 | `wireless_carplay`, `usb_carplay`, `wifi_internet` | 0 Off, 1 On; connection settings |
+| 1014, 1016 | `touchpad_mode`, `cursor_speed` | Touchpad Cursor/D-pad mode and speed preset (`0..3`) |
+| 1019–1025 | `key_action[0..5]`, `key_hold` | Console button assignments (`MENU`, `NAV`, `MEDIA`, `TEL`, `RADIO`) and **Hold Key for Car Function** |
+| 1026 | `rgi_far_timing` | 0 Early (1500/3000 m), 1 Medium (750/2000 m), 2 Late (350/1600 m); Java route-guidance policy |
+| 1028–1034, 1036–1042 | `SoundProcessingProfiles` | Per-source Sound processing profiles (`1028` General surround, `1029` General 3D, `1030` CP 2.0 surround, `1031` CP 2.0 height/3D, `1032` CP 5.1 surround, `1033` CP 5.1 height/3D, `1034` retired CP 5.1.2 height, `1036` CP 5.1.2 height bass management, `1037`–`1042` Centre/Rear trims for 2.0/5.1/5.1.2; `1027` reserved) |
+| 1035 | `dest_sharing` | 0 Switch to Audi Nav, 1 Stay in CarPlay; Java `DestinationSharingModule` post-confirm screen behavior |
+| 1043 | `alt_map_view` | 0 Complementary (`showsInstruments`), 1 Synchronized; fourth byte of `CMD_ALT_CFG` |
+| 1044 | `alt_scale` | 0 Standard (`1440×542`), 1 Medium (`1792×672`), 2 Compact (`1920×720`); fifth byte of `CMD_ALT_CFG` |
+| 1045–1046 | `SoundProcessingProfiles` | Centre management for CarPlay 5.1 and 5.1.2 respectively. Stored 1 Off, 2 On, absent defaults to On. |
+
+`CMD_ALT_CFG 0x011B` is **five bytes**: `[enable, url_mode, layout, map_view, scale]`; the native handler rejects payloads shorter than five bytes. RGI policy also invokes Java module callbacks; do not invent a separate native command for it. `spa_settings_reload()` restores audio boot values, while AltScreen reads its own fields. See [current audio controls](../audio/STEREO_TO_5_1_UPMIX.md#mmi-level), [CarPlaySettingsUi.java](../../java_patch/com/luka/carplay/connectivity/CarPlaySettingsUi.java), [SoundProcessingProfiles.java](../../java_patch/com/luka/carplay/tone/SoundProcessingProfiles.java) and `cfg_on_cmd` in [altscreen_hook.c](../../hook/altscreen/altscreen_hook.c). **[code]**
 
 ---
 
@@ -134,7 +162,7 @@ sequenceDiagram
 
 ## 🔄 History: PPS to TCP
 
-Until early 2026 the hook wrote QNX PPS objects and Java subscribed in delta mode: `/ramdisk/pps/iap2/routeguidance` became `EVT_RGD_UPDATE`, `/ramdisk/pps/iap2/coverart_notify` became `EVT_COVERART`, and `PPS.java` plus the PPS writer were deleted. The text payload deliberately kept the PPS `key:type:value\n` format so consumers barely changed. The first TCP version had the **hook as server**; it was inverted to hook = client because Java lives from boot while dio_manager is spawned per phone connect, which removed the retry and sleep hacks the other direction needed (`bus.c:6-10`). See [Archive and History](ARCHIVE_AND_HISTORY.md).
+Until early 2026 the hook wrote QNX PPS objects and Java subscribed in delta mode: `/ramdisk/pps/iap2/routeguidance` became `EVT_RGD_UPDATE`, `/ramdisk/pps/iap2/coverart_notify` became `EVT_COVERART`, and `PPS.java` plus the PPS writer were deleted. The text payload deliberately kept the PPS `key:type:value\n` format so consumers barely changed. The first TCP version had the **hook as server**; it was inverted to hook = client because Java lives from boot while dio_manager is spawned per phone connect, which removed the retry and sleep hacks the other direction needed (`bus.c:6-10`). See [Archive and History](archive/ARCHIVE_AND_HISTORY.md).
 
 ---
 

@@ -564,6 +564,29 @@ public class ClusterService implements NaviMoKoKDKConstants, PowerEventListener 
 
     public void updateRgActive(boolean flag) {
         this.logChannel.log(100000000, "ClusterService#updateRgActive( %1 )", flag);
+        boolean deferStop;
+        synchronized (this.rgiStateLock) {
+            if (!flag && this.carplayRgiActive) {
+                this.deferredNativeRgStop = true;
+                deferStop = true;
+            } else {
+                if (flag) {
+                    this.deferredNativeRgStop = false;
+                }
+                deferStop = false;
+            }
+        }
+        if (deferStop) {
+            this.refreshRGIValid();
+            /* Keep the GatedCombiService restoration snapshot current if native
+             * guidance stops during CarPlay RGI, without disturbing live cluster
+             * view mode, HMI models, or KDK state. */
+            if (this.combiBAPListener.combiservice instanceof com.luka.carplay.rgd.GatedCombiService) {
+                this.updateDestinationInfo(null, 0, 0);
+                this.combiBAPListener.setRgActive(false);
+            }
+            return;
+        }
         this.refreshRGIValid();
         this.clusterViewMode.refreshRGState();
         if (!flag) {
@@ -586,8 +609,8 @@ public class ClusterService implements NaviMoKoKDKConstants, PowerEventListener 
     }
 
     private void refreshRGIValid() {
-        boolean flag = this.env.getContainer().isRgActive();
-        boolean flag1 = flag && this.rgiDataValid;
+        boolean flag = this.carplayRgiActive || this.env.getContainer().isRgActive();
+        boolean flag1 = flag && (this.carplayRgiActive || this.rgiDataValid);
         this.logChannel
             .log(
                 100000000, "ClusterService#refreshRGIValid() - rgActive: %1, rgiDataValid: %2", flag, this.rgiDataValid
@@ -1105,19 +1128,43 @@ public class ClusterService implements NaviMoKoKDKConstants, PowerEventListener 
         this.refreshRGIValid();
     }
 
+    private final Object rgiStateLock = new Object();
+    private volatile boolean carplayRgiActive = false;
+    private boolean deferredNativeRgStop = false;
+
+    public boolean isNativeRgActive() {
+        return this.env != null && this.env.getContainer() != null && this.env.getContainer().isRgActive();
+    }
+
+    public void setCarPlayRgiActive(boolean flag) {
+        boolean flushStop;
+        synchronized (this.rgiStateLock) {
+            this.carplayRgiActive = flag;
+            flushStop = (!flag && this.deferredNativeRgStop);
+            if (flushStop) {
+                this.deferredNativeRgStop = false;
+            }
+        }
+        if (flushStop && !this.isNativeRgActive()) {
+            try {
+                this.clusterViewMode.refreshRGState();
+                this.initializeModels();
+                this.updateTurnToStreet("", false);
+                this.clearRouteInfoElement(this.followInfoRIE);
+                this.clearRouteInfoElement(this.nextManeuverElement);
+                this.clusterKDKHandler.updateRgActive(false);
+            } catch (Throwable ignored) { }
+        }
+    }
+
     public CombiBAPServiceNavi getCombiBAPListenerCombiService() {
         return this.combiBAPListener.combiservice;
     }
 
-    /** NavigationJobs-only recovery seam used by AltScreenNavStatusGate. */
+    /** NavigationJobs-only wrapper bootstrap. Stock updateAll seeds the new gate
+     * from current listener state, after its ownership flags have been applied. */
     public void setCombiBAPListenerCombiService(CombiBAPServiceNavi svc) {
-        this.combiBAPListener.combiservice = svc;
+        this.combiBAPListener.setCombiService(svc);
     }
 
-    /** Restore the authoritative stock INITIALIZING/NORMAL decision after CarPlay releases the
-     * cluster.  A deferred-call replay alone is insufficient when no map-ready edge occurred while
-     * the takeover was active. */
-    public synchronized void refreshInitializingScreenAfterCarPlay() {
-        this.combiBAPListener.forceShowInitScreen(this.initScreenNeededOnKombi());
-    }
 }

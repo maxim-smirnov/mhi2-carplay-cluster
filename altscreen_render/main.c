@@ -44,6 +44,17 @@ static volatile sig_atomic_t g_client_fd = -1;
 static volatile int g_startup_complete;
 static volatile int g_teardown_complete;
 
+/* Append the sink's teardown-helper stage (if any) to a watchdog reason, so
+ * the death marker names the exact OMX step ("worker_stuck:free_handle").
+ * No stage means the hang is outside the OMX teardown (Screen/EGL side). */
+static void watchdog_reason(char *buf, size_t n, const char *base) {
+    const char *st = av_sink_omx_stage();
+    if (st && *st)
+        snprintf(buf, n, "%s:%s", base, st);
+    else
+        snprintf(buf, n, "%s", base);
+}
+
 /* av_sink_open creates Screen/EGL before :19831 starts listening. A Qualcomm
  * driver hang there otherwise leaves a live PID forever; the supervisor's
  * recurring check intentionally avoids netstat churn and would adopt it. */
@@ -75,8 +86,10 @@ static void *teardown_watchdog_main(void *unused) {
     if (!g_teardown_complete) {
         static const char msg[] =
             "altscreen_render: OMX/EGL teardown watchdog TIMEOUT; exiting isolated renderer\n";
+        char reason[96];
         (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
-        _exit(93);
+        watchdog_reason(reason, sizeof(reason), "shutdown_teardown_timeout");
+        av_sink_fatal_exit(93, reason);
     }
     return NULL;
 }
@@ -485,9 +498,11 @@ static int decode_queue_frame_ex(uint32_t generation, const uint8_t *data, uint3
     if (result < 0)
         decode_queue_fail(generation);
     if (workerStuck) {
+        char reason[96];
         fprintf(stderr,
                 "altscreen_render: decoder worker made no progress for 20s; exiting isolated renderer\n");
-        _exit(90);
+        watchdog_reason(reason, sizeof(reason), "worker_stuck");
+        av_sink_fatal_exit(90, reason);
     }
     return result;
 }
@@ -553,15 +568,17 @@ static int decode_startup_drained_locked(int ready, uint64_t now) {
     return alt_queue_can_enter_steady(&view, now);
 }
 
-static int decode_video_ready(void) {
-    int ready, backlogged = 0;
+static int decode_presentation_state(void) {
+    int ready, loader = 0, current, backlogged = 0;
     uint32_t generation;
     pthread_mutex_lock(&g_decode_lock);
     /* Keep the generation and sink snapshot together. The sink readiness lock
      * is a leaf here: no sink callback acquires g_decode_lock. An old callback
      * or queued END must never make a new/unconnected stream appear ready. */
-    ready = !g_decode_stop && !g_decode_failed && g_decode_client_fd >= 0 &&
-        g_decode_active_generation == g_decode_generation && av_sink_video_ready();
+    current = !g_decode_stop && !g_decode_failed && g_decode_client_fd >= 0 &&
+        g_decode_active_generation == g_decode_generation;
+    ready = current && av_sink_video_ready();
+    if (current && !ready) loader = av_sink_loader_ready();
     {
         uint64_t now = decode_now_ms();
         if (!g_decode_steady && decode_startup_drained_locked(ready, now))
@@ -577,7 +594,7 @@ static int decode_video_ready(void) {
     decode_health_send_locked(backlogged ? 0 : ready);
     pthread_mutex_unlock(&g_decode_lock);
     (void)generation;
-    return ready;
+    return ready ? ALT_PRESENT_VIDEO : (loader ? ALT_PRESENT_LOADER : ALT_PRESENT_OFF);
 }
 
 static void decode_worker_stop(void) {
@@ -596,9 +613,11 @@ static void decode_worker_stop(void) {
         waited += 10;
     }
     if (!__atomic_load_n(&g_decode_thread_exited, __ATOMIC_ACQUIRE)) {
+        char reason[96];
         fprintf(stderr,
                 "altscreen_render: decoder worker stop TIMEOUT; exiting isolated renderer\n");
-        _exit(88);
+        watchdog_reason(reason, sizeof(reason), "worker_stop_timeout");
+        av_sink_fatal_exit(88, reason);
     }
     pthread_join(g_decode_thread, NULL);
     g_decode_thread_started = 0;
@@ -670,9 +689,10 @@ static void socket_pace_sample(void) {
 
 /* Serve one connected client until it disconnects or a protocol error. */
 static void serve_client(int cfd, uint32_t generation) {
-    int one = 1, descriptor_flags = fcntl(cfd, F_GETFL, 0);
+    int one = 1, rcvbuf = 512 * 1024, descriptor_flags = fcntl(cfd, F_GETFL, 0);
     if (descriptor_flags < 0 || fcntl(cfd, F_SETFL, descriptor_flags | O_NONBLOCK) != 0)
         return;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     /* A static/occluded instrument-cluster scene is allowed to stop producing
      * encoded frames without closing the stream.  Do NOT put SO_RCVTIMEO on this
@@ -824,9 +844,9 @@ int main(void) {
     __sync_synchronize();
     fprintf(stderr, "%s altscreen_render: listening on %s:%d\n", log_stamp(), ALTAV_HOST, ALTAV_PORT);
 
-    /* Start only after av_sink_open has posted PRISM. Java treats the first
-     * VIDEO_ON/OFF as surface readiness before selecting cluster plane 99. */
-    altctl_start(decode_video_ready);
+    /* Start after sink initialization. Only a current stream's LOADER_READY
+     * or VIDEO_ON permits Java to select cluster plane 99. */
+    altctl_start(decode_presentation_state);
 
     while (g_running) {
         int cfd = accept(lfd, NULL, NULL);

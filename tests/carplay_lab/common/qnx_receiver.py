@@ -20,6 +20,10 @@ DEFAULT_LAB = ROOT / "build/carplay-lab"
 
 OUT = DEFAULT_LAB / "qnx-network"
 IMAGE_HASH = "1a05a14c8d8f2350aa15636c16f78591f1815e976f999da04f6974717d9ee2a6"
+IMAGE_HASHES = {
+    IMAGE_HASH,
+    "769e6e2f5caa41060e62716a2f6f190e1447a5dbabb7fec16c5025c1dcc635e1",
+}
 from tests.carplay_lab.qnx import qemu_capture as capture
 from tests.carplay_lab.common import qnx_clock
 
@@ -74,21 +78,21 @@ def network_manifest(source: str, pairing: bool = False, media: bool = False, so
         if source.count(preload) != 1:
             raise ValueError("expected one stock receiver preload")
         source = source.replace(preload,
-            "    MHI2Q_DIO_OWNER_MODE=wireless\n"
-            "    MHI2Q_CP_WIRELESS_PAIRING=1\n"
-            + ("    MHI2Q_CP_WIRELESS_MEDIA=1\n" if media else "") +
-            "    MHI2Q_CP_PAIRING_DIR=/mnt/pairing/store\n"
+            "    CARPLAY_DIO_OWNER_MODE=wireless\n"
+            "    CP_WIRELESS_PAIRING=1\n"
+            + ("    CP_WIRELESS_MEDIA=1\n" if media else "    CP_WIRELESS_MEDIA=0\n") +
+            "    CP_PAIRING_DIR=/mnt/pairing/store\n"
             "    LD_PRELOAD=/proc/boot/libcarplay_hook.so:/proc/boot/libdio_capture_probe.so:/proc/boot/libdioprobe.so\n")
         if legacy_altscreen:
             # This is a separate legacy MFi-SAP session. Never enable the AES
             # stream-111 receiver on paired ChaCha media or remove its guard.
-            source = source.replace("    MHI2Q_DIO_OWNER_MODE=wireless\n", "    MHI2Q_DIO_OWNER_MODE=wired\n")
-            source = source.replace("    MHI2Q_CP_WIRELESS_PAIRING=1\n", "    MHI2Q_CP_WIRELESS_PAIRING=0\n")
-            source = source.replace("    MHI2Q_CP_WIRELESS_MEDIA=1\n", "    MHI2Q_CP_WIRELESS_MEDIA=0\n"
+            source = source.replace("    CARPLAY_DIO_OWNER_MODE=wireless\n", "    CARPLAY_DIO_OWNER_MODE=wired\n")
+            source = source.replace("    CP_WIRELESS_PAIRING=1\n", "    CP_WIRELESS_PAIRING=0\n")
+            source = source.replace("    CP_WIRELESS_MEDIA=1\n", "    CP_WIRELESS_MEDIA=0\n"
                 "    ALTSCREEN_HANDLE_ALT=1\n    ALTSCREEN_ADVERT_DISPLAYS=1\n")
         if paired_altscreen:
-            source = source.replace("    MHI2Q_CP_WIRELESS_MEDIA=1\n", "    MHI2Q_CP_WIRELESS_MEDIA=1\n"
-                "    MHI2Q_CP_WIRELESS_ALT_QEMU=1\n    ALTSCREEN_HANDLE_ALT=1\n    ALTSCREEN_ADVERT_DISPLAYS=1\n")
+            source = source.replace("    CP_WIRELESS_MEDIA=1\n", "    CP_WIRELESS_MEDIA=1\n"
+                "    CP_WIRELESS_ALT_QEMU=1\n    ALTSCREEN_HANDLE_ALT=1\n    ALTSCREEN_ADVERT_DISPLAYS=1\n")
         source = source.replace("    reopen /dev/ser1\n", "    reopen /dev/ser1\n"
             "    CACHE_NOP=1 /proc/boot/devb-ram ram capacity=8192 blk cache=256k\n"
             "    waitfor /dev/hd0t77 8\n"
@@ -106,9 +110,9 @@ def network_manifest(source: str, pairing: bool = False, media: bool = False, so
         source = source.replace("LD_PRELOAD=/proc/boot/libcarplay_hook.so:/proc/boot/libdio_capture_probe.so:",
             "LD_PRELOAD=/proc/boot/libdio_capture_probe.so:/proc/boot/libcarplay_hook.so:")
     if capture_only_altscreen:
-        source = source.replace("    MHI2Q_CP_WIRELESS_ALT_QEMU=1\n", "    MHI2Q_CP_WIRELESS_ALT_QEMU=1\n    MHI2Q_CP_QEMU_CAPTURE_ONLY=1\n")
+        source = source.replace("    CP_WIRELESS_ALT_QEMU=1\n", "    CP_WIRELESS_ALT_QEMU=1\n    CP_QEMU_CAPTURE_ONLY=1\n")
     if pacing_only:
-        source = source.replace("    MHI2Q_DIO_OWNER_MODE=", "    PROBE_LOG=/dev/null\n    PROBE_IO_CAP=1\n    MHI2Q_DIO_OWNER_MODE=", 1)
+        source = source.replace("    CARPLAY_DIO_OWNER_MODE=", "    PROBE_LOG=/dev/null\n    PROBE_IO_CAP=1\n    CARPLAY_DIO_OWNER_MODE=", 1)
     if legacy_altscreen or paired_altscreen:
         source = source.replace("    reopen /dev/ser1\n", "    reopen /dev/ser1\n"
             "    procmgr_symlink /dev/ser1 /dev/shmem/carplay_hook.log\n"
@@ -117,6 +121,11 @@ def network_manifest(source: str, pairing: bool = False, media: bool = False, so
     index = source.index("/eso/lib/factories/")
     extra = ("\n[type=dir] /mnt/pairing\n" if pairing else "\n") + "".join(f"[type=file perms=0755 data=copy] /proc/boot/{name}={path}\n"
                             for name, path in assets.items())
+    if pairing:
+        # The hook reads the stock receiver's addresses only from the installer
+        # profile (hook/wireless/stock210_abi.c); without it the hook stays out of
+        # the receiver, so no pi= Bonjour key and no wireless receiver at all.
+        extra += "[type=file perms=0644 data=copy] /mnt/app/root/hooks/airplay210.profile=/work/airplay210.profile\n"
     source = source[:index] + extra + source[index:]
     # mkifs defaults to data=uip; those executables are removed after one use.
     return source.replace("/proc/boot/ifconfig=/work/", "[data=copy] /proc/boot/ifconfig=/work/").replace(
@@ -140,11 +149,27 @@ def command(transport: str = "user") -> list[str]:
             "-display", "none", "-serial", "stdio", "-monitor", "none",
             "-netdev", ("socket,id=n0,listen=127.0.0.1:32501" if transport == "socket" else
                         "user,id=n0,hostfwd=tcp:127.0.0.1:32500-:5000"), "-device", "usb-net,netdev=n0"]
+    if transport in ("vmnet", "linux"):
+        if not record_value.get("native_api_daemon"):
+            raise ValueError(f"{transport} transport requires the owned native API daemon profile")
+        result[result.index("-netdev")+1] = (
+            "socket,id=n0,listen=127.0.0.1:32501" if transport == "linux" else "vmnet-shared,id=n0,isolated=off"
+        )
+        mac=record_value.get('qnx_mac','40:54:00:12:34:56')
+        if not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',mac) or int(mac[:2],16)&1:
+            raise ValueError('invalid owned QNX virtual NIC MAC')
+        result[result.index("-device",result.index("-netdev"))+1] = 'usb-net,netdev=n0,mac='+mac
     record = OUT / "build-record.json"
     if record.exists() and json.loads(record.read_text()).get("software_mfi"):
         mfi_network = "user,id=mfi,net=10.0.3.0/24"
+        relay_port=record_value.get('relay_host_port',32504)
+        input_port=record_value.get('input_host_port',32503)
+        if any(type(port) is not int or not 1024<=port<=65535 for port in (relay_port,input_port)) or relay_port==input_port:
+            raise ValueError('invalid isolated QNX forwarding ports')
+        if record_value.get("native_api_daemon"):
+            mfi_network += f',hostfwd=tcp:127.0.0.1:{relay_port}-10.0.3.15:32504'
         if json.loads(record.read_text()).get("input_control"):
-            mfi_network += ",hostfwd=tcp:127.0.0.1:32503-10.0.3.15:32503"
+            mfi_network += f',hostfwd=tcp:127.0.0.1:{input_port}-10.0.3.15:32503'
         result += ["-netdev", mfi_network, "-device",
                    "usb-net,netdev=mfi,mac=52:54:00:12:34:57"]
     return result
@@ -156,8 +181,15 @@ def running() -> int | None:
         return None
     pid = int(record.read_text())
     transport = (OUT / "transport.txt").read_text().strip() if (OUT / "transport.txt").exists() else "user"
+    expected = command(transport)
+    if sys.platform == "linux":
+        cmdline = Path(f"/proc/{pid}/cmdline")
+        if not cmdline.exists():
+            return None
+        argv = [arg for arg in cmdline.read_bytes().split(b"\0") if arg]
+        return pid if [arg.decode("utf-8", "surrogateescape") for arg in argv] == expected else None
     check = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
-    return pid if check.returncode == 0 and check.stdout.strip() == " ".join(command(transport)) else None
+    return pid if check.returncode == 0 and check.stdout.strip() == " ".join(expected) else None
 
 
 def build(image: str, pairing: bool = False, media: bool = False, software_mfi: bool = False,
@@ -166,11 +198,11 @@ def build(image: str, pairing: bool = False, media: bool = False, software_mfi: 
           paired_altscreen: bool = False, request_ui_maps: bool = False,
           pacing_only: bool = False, input_control: bool = False,
           capture_memory: bool = False, clock_realtime: bool = False,
-          capture_only_altscreen: bool = False) -> None:
+          capture_only_altscreen: bool = False, hook_file: Path | None = None) -> None:
     if clock_realtime and not software_mfi:
         raise ValueError("realtime clock profile requires isolated software MFi")
-    if capture_only_altscreen and (not paired_altscreen or not capture_memory):
-        raise ValueError("capture-only AltScreen requires paired RAM capture")
+    if capture_only_altscreen and (not paired_altscreen or not (capture_memory or capture_video)):
+        raise ValueError("capture-only AltScreen requires paired RAM or UART capture")
     if capture_memory and (not input_control or not software_mfi or capture_video):
         raise ValueError("memory capture requires input control/software MFi and excludes UART video capture")
     if input_control and not software_mfi:
@@ -194,9 +226,13 @@ def build(image: str, pairing: bool = False, media: bool = False, software_mfi: 
     if running():
         raise RuntimeError("stop the owned QNX guest before rebuilding")
     base = capture.CARPLAY / "dio_mesh_provider_twin.bin"
-    if hashlib.sha256(base.read_bytes()).hexdigest() != IMAGE_HASH:
-        raise RuntimeError("base QNX image hash changed")
-    hook = ROOT / ("build/wireless-alt-qemu/libcarplay_hook.so" if paired_altscreen else "build/wireless/libcarplay_hook.so")
+    base_sha = hashlib.sha256(base.read_bytes()).hexdigest()
+    if base_sha not in IMAGE_HASHES:
+        raise RuntimeError(f"base QNX image hash changed: {base_sha}")
+    hook = hook_file or ROOT / ("build/wireless-alt-qemu/libcarplay_hook.so" if paired_altscreen else "build/wireless/libcarplay_hook.so")
+    hook=hook.resolve()
+    if not hook.is_relative_to((ROOT/'build').resolve()):
+        raise ValueError('receiver hook must be a local build artifact')
     if paired_altscreen and (not hook.is_file() or
             b"paired stream 111 QEMU: fresh authenticated key claimed" not in hook.read_bytes()):
         raise ValueError("build the dedicated WIRELESS_ALT_QEMU hook before enabling paired AltScreen")
@@ -207,6 +243,11 @@ def build(image: str, pairing: bool = False, media: bool = False, software_mfi: 
         path = args[0] / "capture.build"
         if pairing:
             shutil.copy2(hook, args[0] / "libcarplay_hook.so")
+            # Same address profile the installer writes on a unit, for the exact
+            # stock210 library network_manifest puts into the image.
+            stock = capture.AUDI / "Firmwares/HU/MU1316-MHI2Q_US_AUG22_P5087-JTB-07426.03.1811930398/advanced/MU1316-appimg/eso/lib/libairplay.so"
+            subprocess.run([sys.executable, str(ROOT / "deploy/binpatch/wireless_install.py"), "check-airplay",
+                            str(stock), str(args[0] / "airplay210.profile")], check=True, capture_output=True)
         path.write_text(network_manifest(path.read_text(), pairing, media, software_mfi, legacy_altscreen, paired_altscreen, pacing_only, capture_only_altscreen))
         if clock_realtime:
             startup = args[0] / "startup-virt"
@@ -242,7 +283,7 @@ def build(image: str, pairing: bool = False, media: bool = False, software_mfi: 
         capture.main()
     finally:
         capture.make_manifest, capture.docker = original_manifest, original_docker
-    (OUT / "build-record.json").write_text(json.dumps({"base_ifs_sha256": IMAGE_HASH,
+    (OUT / "build-record.json").write_text(json.dumps({"base_ifs_sha256": base_sha,
         "output_sha256": hashlib.sha256((OUT / "qemu_start_debug.bin").read_bytes()).hexdigest(),
         "toolchain": image, "interface": "ecm0", "pairing_hook": pairing,
         "paired_pairing": pairing and not legacy_altscreen,
@@ -264,8 +305,8 @@ def build(image: str, pairing: bool = False, media: bool = False, software_mfi: 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("build", "start", "stop", "status", "info"))
-    parser.add_argument("--image", default="qnx65-armv7-toolchain:8.5")
-    parser.add_argument("--transport", choices=("user", "socket"), default="user")
+    parser.add_argument("--image", default="qnx65-armv7-toolchain:latest")
+    parser.add_argument("--transport", choices=("user", "socket", "vmnet", "linux"), default="user")
     parser.add_argument("--trace-network", action="store_true", help="start the owned diagnostic QEMU with bounded TCP/USB stage timestamps")
     parser.add_argument("--lab-dir", type=Path, help="receiver artifacts inside the owned build tree")
     parser.add_argument("--pairing", action="store_true", help="build with the existing stock210 pairing hook and writable test store")
@@ -276,7 +317,7 @@ def main() -> None:
     parser.add_argument("--request-ui-maps", action="store_true", help="request the native Maps CarPlay UI URL")
     parser.add_argument("--pacing-only", action="store_true", help="disable AVC payload capture and sink socket probe traces to /dev/null; preserves authentication")
     parser.add_argument("--clock-realtime", action="store_true", help="correct pinned QNX qtime to the explicit 62.5 MHz QEMU timer")
-    parser.add_argument("--capture-only-altscreen", action="store_true", help="observe authenticated stream111 RAM without a renderer forwarder; no presentation success reported")
+    parser.add_argument("--capture-only-altscreen", action="store_true", help="capture authenticated stream111 without a renderer forwarder; requires RAM or UART capture; no presentation success reported")
     parser.add_argument("--input-control", action="store_true", help="register virtual primary touch HID and expose its bounded test endpoint on loopback")
     parser.add_argument("--capture-memory", action="store_true", help="retain a bounded AVC GOP per screen in RAM and retrieve through the owned loopback endpoint")
     parser.add_argument("--capture-video", action="store_true", help="capture bounded plaintext AVC at the mock decoder; requires --software-mfi")
@@ -353,7 +394,7 @@ def main() -> None:
     elif args.action == "status":
         transport = (OUT / "transport.txt").read_text().strip() if (OUT / "transport.txt").exists() else "user"
         print(json.dumps({"qnx_pid": running(), "transport": transport,
-                          "port": 32501 if transport == "socket" else 32500}))
+                          "port": 32501 if transport == "socket" else 5000 if transport == "vmnet" else 32500}))
     else:
         import urllib.request
         transport = (OUT / "transport.txt").read_text().strip() if (OUT / "transport.txt").exists() else "user"
@@ -364,7 +405,8 @@ def main() -> None:
                 raise RuntimeError("native QNX /info diagnostic is not ready")
             body = bytes.fromhex(packets[-1]).split(b"\r\n\r\n", 1)[1]
         else:
-            with urllib.request.urlopen("http://127.0.0.1:32500/info", timeout=5) as response:
+            url = "http://192.168.64.200:5000/info" if transport == "vmnet" else "http://127.0.0.1:32500/info"
+            with urllib.request.urlopen(url, timeout=5) as response:
                 body = response.read(65537)
         if len(body) > 65536:
             raise ValueError("receiver /info response too large")

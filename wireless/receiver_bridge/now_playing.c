@@ -1,0 +1,110 @@
+/* MU1316 native client-event queue. Capture only on a native lifecycle
+ * callback; the IPC worker uses an immutable value copy of its registration.
+ * Native helpers copy Unicode fields and transfer event ownership to mediator.
+ */
+#include "now_playing.h"
+#include "dio_symbols.h"
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
+static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static uint32_t registration[6];
+static int ready;
+static int delivered_logged;
+static struct np_update retained;
+static uint64_t retained_item;
+int now_playing_capture(void *manager) {
+    const struct dio_symbols *syms=dio_symbols();
+    if(!syms)return 0;
+    /* Manager ctor registers CIAP2ClientEventListener(manager+8).
+     * Its token lives at listener+8 (manager+16).
+     * manager+232 instead contains a JOB listener token: it belongs to a
+     * different map and must never be used to route client EVENTS.
+     * Resolve the token under the native listener-map mutex and require this
+     * exact manager's listener base before publishing a snapshot.
+     * No registration is manufactured and no native object is modified. */
+    uint32_t copy[6]={0};
+    if(!manager)return 0;
+    memcpy(copy+4,(char *)manager+16,8);
+    if(!copy[4])return 0;
+    /* Registered listener must resolve to DIO controller, never broadcast. */
+    unsigned target=copy[5]?(copy[5]&255):copy[2];
+    if(target!=1)return 0;
+    copy[2]=target;
+    void *listener=((void *(*)(uint32_t,uint16_t))(uintptr_t)syms->np_resolve_listener)(copy[4],(uint16_t)copy[5]);
+    if(listener!=(char *)manager+8)return 0;
+    pthread_mutex_lock(&lock);
+    int published=!ready;
+    if(published){memcpy(registration,copy,sizeof(copy));ready=1;}
+    pthread_mutex_unlock(&lock);
+    if(published)fputs("[dio-si] native Now Playing listener captured\n",stderr);
+    return 1;
+}
+int now_playing_submit(const uint8_t *frame,size_t length) {
+    struct np_update update;
+    if(np_decode_live(frame,length,&update)) {
+        fprintf(stderr,"[dio-si] Now Playing decode failed len=%u head=%02x%02x%02x%02x%02x%02x\n",
+                (unsigned)length,
+                length>0?frame[0]:0,length>1?frame[1]:0,length>2?frame[2]:0,
+                length>3?frame[3]:0,length>4?frame[4]:0,length>5?frame[5]:0);
+        return -1;
+    }
+    int has_item=0,has_file=0;
+    uint64_t item=0;
+    np_frame_meta(frame,length,&has_item,&item,&has_file);
+    /* ARM C++ EABI complete-object constructors/destructors return `this`. */
+    typedef void *(*ctor_fn)(void *);
+    typedef void (*set_fn)(void *,const char *,int,unsigned,int);
+    ctor_fn ctor=(ctor_fn)dlsym(RTLD_DEFAULT,"_ZN4util14UnicodeString8C1Ev");
+    ctor_fn destroy=(ctor_fn)dlsym(RTLD_DEFAULT,"_ZN4util14UnicodeString8D1Ev");
+    set_fn set_string=(set_fn)dlsym(RTLD_DEFAULT,"_ZN4util14UnicodeString89setStringEPKcNS_20UnicodeString_common8EncodingEjb");
+    const struct dio_symbols *syms=dio_symbols();
+    if(!ctor||!destroy||!set_string||!syms)return 0;
+    pthread_mutex_lock(&lock);
+    if(!ready){pthread_mutex_unlock(&lock);return 0;}
+    struct np_update next;
+    uint64_t next_item=0;
+    const unsigned track_mask=(1u<<NP_STATUS)-1;
+    const unsigned playback_mask=(1u<<NP_STATUS)|(1u<<NP_SHUFFLE)|(1u<<NP_REPEAT)|(1u<<NP_APP);
+    np_merge_update(&next,&retained,&update,&next_item,retained_item,has_item,item,has_file);
+    int result=1;
+    if(update.mask&track_mask) {
+        union {uint64_t alignment;unsigned char bytes[228];} info;
+        memset(&info,0,sizeof(info));
+        const unsigned fields[]={NP_TITLE,NP_ALBUM,NP_ARTIST,NP_GENRE,NP_COMPOSER};
+        const unsigned offsets[]={4,56,100,144,188};
+        for(unsigned i=0;i<5;++i) {
+            ctor(info.bytes+offsets[i]);
+            if(next.mask&(1u<<fields[i])) {
+                info.bytes[offsets[i]-4]=1;
+                set_string(info.bytes+offsets[i],next.text[fields[i]],3,0,0);
+            }
+        }
+        if(next.mask&(1u<<NP_DURATION)) {
+            info.bytes[44]=1;memcpy(info.bytes+48,&next.number[NP_DURATION],4);
+        }
+        result=((int (*)(void *,const void *))(uintptr_t)syms->np_track)(registration,info.bytes)!=0;
+        for(unsigned i=0;i<5;++i)destroy(info.bytes+offsets[i]);
+    }
+    if(result && (update.mask&playback_mask)) {
+        union {uint64_t alignment;unsigned char bytes[52];} info;
+        memset(&info,0,sizeof(info));
+        memcpy(info.bytes,&next.number[NP_STATUS],4);
+        memcpy(info.bytes+4,&next.number[NP_SHUFFLE],4);
+        memcpy(info.bytes+8,&next.number[NP_REPEAT],4);
+        ctor(info.bytes+12);set_string(info.bytes+12,next.text[NP_APP],3,0,0);
+        result=((int (*)(void *,const void *))(uintptr_t)syms->np_playback)(registration,info.bytes)!=0;
+        destroy(info.bytes+12);
+    }
+    if(result && (update.mask&(1u<<NP_ELAPSED)))
+        result=((int (*)(void *,unsigned))(uintptr_t)syms->np_elapsed)(registration,update.number[NP_ELAPSED])!=0;
+    int log_first=0;
+    if(result) {
+        retained=next;
+        retained_item=next_item;
+        if(!delivered_logged) { delivered_logged=1; log_first=1; }
+    }
+    pthread_mutex_unlock(&lock);
+    if(log_first)fputs("[dio-si] Now Playing queued through native listener\n",stderr);
+    return result;
+}

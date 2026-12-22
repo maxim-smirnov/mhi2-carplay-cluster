@@ -1,0 +1,15 @@
+--- a/com/luka/carplay/core/RgdModule.java
++++ b/com/luka/carplay/core/RgdModule.java
+@@ -25,8 +25,10 @@
+ 
+     public boolean start(FrameworkRef fw) {
+         if (fw == null || !fw.isReady()) return false;             /* framework not up → retry */
+-        if (!AltScreenModule.isPlatformSupported(fw)) {
+-            Log.w(TAG, "disabled with altScreen on unsupported G24 cluster");
++        /* TT: no map on the cluster, but the maneuver tile only needs the renderer window. */
++        if (!AltScreenModule.isPlatformSupported(fw)
++                && com.luka.carplay.tt.TtKdk.tileAreaIfActive() == null) {
++            Log.w(TAG, "disabled: G24 cluster without the maneuver tile");
+             return true;
+         }
+ 

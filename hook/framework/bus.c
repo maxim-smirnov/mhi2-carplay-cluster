@@ -25,6 +25,10 @@
  */
 
 #include "bus.h"
+#ifdef HOOK_TOUCH_CURSOR
+#include "../touch_cursor/pinch.h"
+#include "../touch_cursor/cursor_overlay.h"
+#endif
 #include "signal_guard.h"
 #include "logging.h"
 
@@ -43,9 +47,9 @@ DEFINE_LOG_MODULE(BUS);
 #define SEND_QUEUE_CAPACITY   256        /* must be a power of two */
 #define BUS_SHUTDOWN_WAIT_MS 2500
 /* Directly indexed events and commands. The highest current command is
- * CMD_UPMIX (0x0119); keep Java CarplayBus.MAX_TYPES in sync. */
-#define MAX_TYPES             0x0120
-#if CMD_ALT_RGI >= MAX_TYPES || CMD_VEHICLE >= MAX_TYPES || CMD_UPMIX >= MAX_TYPES
+ * CMD_AUDIO_TYPE_ACK (0x0120); keep Java CarplayBus.MAX_TYPES in sync. */
+#define MAX_TYPES             0x0128
+#if CMD_ALT_RGI >= MAX_TYPES || CMD_VEHICLE >= MAX_TYPES || CMD_UPMIX >= MAX_TYPES || CMD_SPATIAL >= MAX_TYPES || CMD_APPLINKS_REFRESH >= MAX_TYPES || CMD_AUDIO_TYPE_ACK >= MAX_TYPES
 #error a bus command is outside the bus dispatch table
 #endif
 
@@ -732,10 +736,42 @@ static void* connector_main(void* arg) {
  * modules (e.g., RGD debounce flush) piggyback without spawning their
  * own timer threads.
  * ============================================================ */
+#define BUS_MAX_TICK_CBS 8
+static pthread_mutex_t g_tick_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile bus_tick_cb_t g_tick_cb = NULL;
+static bus_tick_cb_t g_extra_ticks[BUS_MAX_TICK_CBS];
 
 void bus_set_periodic_tick(bus_tick_cb_t cb) {
     g_tick_cb = cb;
+}
+
+void bus_add_periodic_tick(bus_tick_cb_t cb) {
+    if (!cb) return;
+    pthread_mutex_lock(&g_tick_lock);
+    for (int i = 0; i < BUS_MAX_TICK_CBS; i++) {
+        if (g_extra_ticks[i] == cb) {
+            pthread_mutex_unlock(&g_tick_lock);
+            return;
+        }
+    }
+    for (int i = 0; i < BUS_MAX_TICK_CBS; i++) {
+        if (!g_extra_ticks[i]) {
+            g_extra_ticks[i] = cb;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_tick_lock);
+}
+
+void bus_remove_periodic_tick(bus_tick_cb_t cb) {
+    if (!cb) return;
+    pthread_mutex_lock(&g_tick_lock);
+    for (int i = 0; i < BUS_MAX_TICK_CBS; i++) {
+        if (g_extra_ticks[i] == cb) {
+            g_extra_ticks[i] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_tick_lock);
 }
 
 static void* timer_main(void* arg) {
@@ -745,10 +781,21 @@ static void* timer_main(void* arg) {
         usleep(1000 * 1000);   /* 1 second */
         if (g_shutdown) break;
 
-        /* Fire registered periodic tick.  Callback runs on timer
+        /* Fire registered periodic ticks.  Callbacks run on timer
          * thread; expected to be cheap (no blocking I/O). */
         bus_tick_cb_t cb = g_tick_cb;
         if (cb) cb();
+        bus_tick_cb_t extra[BUS_MAX_TICK_CBS];
+        pthread_mutex_lock(&g_tick_lock);
+        memcpy(extra, g_extra_ticks, sizeof(extra));
+        pthread_mutex_unlock(&g_tick_lock);
+        for (int i = 0; i < BUS_MAX_TICK_CBS; i++) {
+            if (extra[i]) extra[i]();
+        }
+#ifdef HOOK_TOUCH_CURSOR
+        cursor_pinch_tick();
+        cursor_overlay_tick();
+#endif
 
     }
     g_timer_up = false;

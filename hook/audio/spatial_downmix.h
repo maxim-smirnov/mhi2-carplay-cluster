@@ -79,7 +79,7 @@ enum spa_decoded_pcm_action spa_select_decoded_pcm_action(
     enum spa_decoded_pcm_kind kind, uint32_t source_channels,
     uint32_t output_channels, uint32_t sample_rate);
 
-/* Permute interleaved S16 5.1 from the decoder's native order
+/* Permute interleaved S16/F32 5.1 from the decoder's native order
  * (C L R Ls Rs LFE) into the declared CarPlay order (L R C LFE Ls Rs).
  *
  * Returns the number of output samples (frames * 6).  Exact in-place use
@@ -87,21 +87,50 @@ enum spa_decoded_pcm_action spa_select_decoded_pcm_action(
  */
 size_t spa_reorder_5_1_decoder_to_declared_s16(const int16_t *input, size_t frames,
                                                int16_t *output);
+size_t spa_reorder_5_1_decoder_to_declared_f32(const float *input, size_t frames,
+                                               float *output);
 
-/* Fold interleaved S16 5.1.2 into interleaved S16 5.1.  Input must already be
- * in the declared order documented above.
+/* Fold interleaved S16/F32 5.1.2 into interleaved 5.1.  Input must already
+ * be in the declared order documented above.
  *
  * Matrix recovered from Pioneer's SpatialAudioDownMixer path:
  *   L/R/C stay unchanged; LFE is -6 dB; each height channel is folded into
- *   its matching surround at -6 dB.  Mixed surrounds saturate to S16.
+ *   its matching surround at -6 dB.  The S16 path saturates mixed surrounds to
+ *   full scale; the F32 path preserves headroom for downstream SoundCheck and
+ *   peak limiting.
  *
  * Returns the number of output samples (frames * 6).  Exact in-place use
  * (input == output) is supported; other overlapping ranges are not.
  */
 size_t spa_downmix_5_1_2_s16(const int16_t *input, size_t frames, int16_t *output);
+size_t spa_downmix_5_1_2_f32(const float *input, size_t frames, float *output);
 
 /* Test/reference policy that deliberately discards the two height channels.
  * Input and output orders are the same as spa_downmix_5_1_2_s16(). */
 size_t spa_drop_5_1_2_s16(const int16_t *input, size_t frames, int16_t *output);
+size_t spa_drop_5_1_2_f32(const float *input, size_t frames, float *output);
+
+/* Small-height bass management for native 8-channel 5.1.2 passthrough on the
+ * upgraded J525 amplifier (external_512 / clear_512 only):
+ *   J525's elevated drivers have hardware digital HP crossovers (R276/R277 dash
+ *   mid HP 500 Hz, R220/R221 upper A-pillar tweeter HP 870 Hz) and our SHARC
+ *   hook zeroes ports 36/37 before the 8x8 matrix.  Without bass management,
+ *   all < 500 Hz content in Atmos TopL/TopR is lost.
+ *
+ *   A 4th-order Linkwitz-Riley (LR4, 450 Hz @ 48 kHz, -24 dB/oct) low-pass in
+ *   double precision folds < 450 Hz of TopL/TopR into front L/R (which in turn
+ *   feed door woofers R21/R23 and subwoofer R211 via stock Bus_LFE), while
+ *   keeping > 1 kHz ceiling localization isolated (> 28 dB @ 1 kHz, > 42 dB @
+ *   1.5 kHz) and leaving TopL/TopR itself untouched.  Headroom > 0 dBFS is
+ *   preserved in float32 for downstream SoundCheck and the linked rail guard.
+ */
+typedef struct {
+    double z1[2][2]; /* [0=TopL, 1=TopR][biquad stage 0..1] */
+    double z2[2][2];
+} spa_height_bass_mgmt_state_t;
+
+void spa_height_bass_mgmt_reset(spa_height_bass_mgmt_state_t *state);
+size_t spa_height_bass_mgmt_5_1_2_f32(spa_height_bass_mgmt_state_t *state,
+                                      float *samples, size_t frames);
 
 #endif /* SPATIAL_DOWNMIX_H */

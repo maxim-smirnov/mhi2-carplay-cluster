@@ -14,19 +14,21 @@ static OMX_ERRORTYPE submit_error;
 static unsigned presents, recycled;
 static OMX_TICKS submitted_time;
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gpu_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t gpu_cond;
 static int gpu_block, gpu_entered, gpu_error, recycle_error;
 static unsigned slot_order[8], slot_order_n;
 static pthread_t callback_thread;
 static void (*recycle_observer)(OMX_BUFFERHEADERTYPE *);
 static void (*present_observer)(unsigned);
 static unsigned last_present_slot;
+static unsigned transition_until_present, waiting_posts, waiting_before_deinit, waiting_stops;
+static int waiting_error;
 
 OMX_ERRORTYPE OMX_Init(void) {
     ++init_attempts;
     return OMX_ErrorInsufficientResources;
 }
-OMX_ERRORTYPE OMX_Deinit(void) { return OMX_ErrorNone; }
+OMX_ERRORTYPE OMX_Deinit(void) { waiting_before_deinit=waiting_posts; return OMX_ErrorNone; }
 OMX_ERRORTYPE OMX_GetHandle(OMX_HANDLETYPE *h, OMX_STRING n, OMX_PTR p, OMX_CALLBACKTYPE *c) {
     (void)h;
     (void)n;
@@ -41,6 +43,23 @@ OMX_ERRORTYPE OMX_FreeHandle(OMX_HANDLETYPE h) {
     return OMX_ErrorUndefined;
 }
 
+/* ---- wedged-core teardown harness ---------------------------------------- */
+static volatile int block_send_command;
+static unsigned teardown_freebufs;
+static OMX_ERRORTYPE stub_send(OMX_HANDLETYPE h, OMX_COMMANDTYPE c, OMX_U32 p, OMX_PTR ed) {
+    (void)h; (void)c; (void)p; (void)ed;
+    while (block_send_command) {
+        struct timespec pause = { 0, 50L * 1000000L };
+        nanosleep(&pause, NULL);
+    }
+    return OMX_ErrorNone;
+}
+static OMX_ERRORTYPE stub_freebuf(OMX_HANDLETYPE h, OMX_U32 port, OMX_BUFFERHEADERTYPE *b) {
+    (void)h; (void)port; (void)b;
+    ++teardown_freebufs;
+    return OMX_ErrorNone;
+}
+
 screen_egl_present_t *screen_egl_present_create_output(int w, int h, volatile int *m,
                                                        volatile int *s) {
     (void)w;
@@ -50,24 +69,29 @@ screen_egl_present_t *screen_egl_present_create_output(int w, int h, volatile in
     assert(0);
     return NULL;
 }
-int screen_egl_present_attach_sources(screen_egl_present_t *p, unsigned int n) {
+int screen_egl_present_attach_sources(screen_egl_present_t *p, unsigned int n,
+                                      int src_w, int src_h) {
     (void)p;
     (void)n;
+    (void)src_w;
+    (void)src_h;
     assert(0);
     return -1;
 }
 int screen_egl_present_start_loader(screen_egl_present_t *p) {
-    (void)p;
-    assert(0);
-    return -1;
+    assert(p); ++waiting_posts; return waiting_error;
 }
 void screen_egl_present_stop_loader(screen_egl_present_t *p) {
-    (void)p;
-    assert(0);
+    assert(p); ++waiting_stops;
 }
 void screen_egl_present_set_stream_pending(screen_egl_present_t *p, int pending) {
     (void)p;
     (void)pending;
+}
+int screen_egl_present_transition_active(screen_egl_present_t *p) { (void)p; return presents < transition_until_present; }
+long screen_egl_present_loader_hold_remaining_ms(screen_egl_present_t *p) {
+    (void)p;
+    return 0;
 }
 void *screen_egl_present_source_pointer(screen_egl_present_t *p, unsigned int n) {
     (void)p;
@@ -435,5 +459,57 @@ static void presentation_faults(void) {
     g_ss.outBufs = NULL;
     g_ss.nOutBufs = 0;
     g_ss.callbacksClosing = 0;
+    g_ss.running = 1;
+}
+
+static void presentation_corrupt_output(void) {
+    OMX_BUFFERHEADERTYPE b = {0};
+    OMX_BUFFERHEADERTYPE *out[] = {&b};
+    unsigned drawn = presents, returned = recycled;
+    g_ss.outBufs = out;
+    g_ss.nOutBufs = 1;
+    g_ss.winReady = g_ss.running = g_ss.started = 1;
+    g_ss.callbacksClosing = g_ss.omxError = 0;
+    g_ss.presentationHealthy = 1;
+    gpu_block = 0;
+    b.nFilledLen = 1024;
+    b.nFlags = OMX_BUFFERFLAG_DATACORRUPT;
+    assert(_StartPresentThread(&g_ss) == 0);
+    _OnFillDone(&component, &g_ss, &b);
+    assert(g_ss.omxError && g_ss.presentStop && !av_sink_video_ready());
+    assert(!g_ss.presentOwned[0] && !g_ss.presentCount);
+    _DrainCallbacksAndPresenter(&g_ss);
+    assert(presents == drawn && recycled == returned);
+    assert(!g_ss.callbacksActive && !g_ss.presentThreadStarted);
+
+    /* Bitstream errors while running are concealed: report unhealthy (STATUS 0)
+     * without latching omxError, clear the stall watch once a post-error input
+     * produces output, and latch omxError only if fed pictures stall >2000 ms. */
+    g_ss.callbacksClosing = g_ss.omxError = g_ss.presentStop = 0;
+    g_ss.winReady = g_ss.running = g_ss.started = 1;
+    g_ss.presentationHealthy = 1;
+    g_ss.inputSubmitted = g_ss.inputReturned = 10;
+    b.nFlags = 0;
+    b.nFilledLen = 1024;
+    assert(_StartPresentThread(&g_ss) == 0);
+    _OnEvent(&component, &g_ss, OMX_EventError, (OMX_U32)OMX_ErrorStreamCorrupt, 0, NULL);
+    assert(!g_ss.omxError && g_ss.bitstreamStallArmed && !av_sink_video_ready());
+    g_ss.inputSubmitted = 11;
+    present_and_wait(&b);
+    assert(!g_ss.bitstreamStallArmed && av_sink_video_ready());
+    _OnEvent(&component, &g_ss, OMX_EventError, (OMX_U32)OMX_ErrorMbErrorsInFrame, 0, NULL);
+    assert(!g_ss.omxError && g_ss.bitstreamStallArmed);
+    g_ss.bitstreamStallSinceMs = _NowMs() - 2001ULL;
+    {
+        const uint8_t pframe[] = {0, 0, 0, 1, 0x41, 0x66};
+        assert(_FeedInput(&g_ss, pframe, sizeof(pframe), OMX_BUFFERFLAG_ENDOFFRAME, 1400) == 0);
+    }
+    assert(g_ss.omxError);
+    _DrainCallbacksAndPresenter(&g_ss);
+    g_ss.outBufs = NULL;
+    g_ss.nOutBufs = 0;
+    g_ss.callbacksClosing = g_ss.omxError = g_ss.presentStop = 0;
+    g_ss.bitstreamStallArmed = 0;
+    g_ss.bitstreamStallSinceMs = 0;
     g_ss.running = 1;
 }

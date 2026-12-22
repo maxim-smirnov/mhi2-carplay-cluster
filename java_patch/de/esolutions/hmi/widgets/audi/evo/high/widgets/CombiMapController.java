@@ -108,7 +108,7 @@ public class CombiMapController extends DisplayControllerEvo implements NaviMoKo
         logKDK.log(1000000, "CombiMapController#processModelUpdateEvent %1", modelupdateevent);
 
         if (modelupdateevent.getModelId() == ICoreNaviModelBank.NAV_VIEW_SIZE_CHOICE) {
-            this.syncViewSize(false);
+            this.syncViewSize(false, true);
         } else if (this.kombiTerminal != 0) {
             /* cluster terminal: on A5 (KDK via displayables) recompute the KDK layout, then switch
              * context; other variants only need the context + frame-rate update. */
@@ -118,7 +118,7 @@ public class CombiMapController extends DisplayControllerEvo implements NaviMoKo
                  * re-read the choice model here as a backup: syncViewSize() compares against the
                  * cache and only does work on a real change, so Sport (event always fires) is a
                  * cheap no-op. */
-                this.syncViewSize(false);
+                this.syncViewSize(false, false);
                 this.handleKdk(modelupdateevent);
                 this.switchToTargetContext();
             } else {
@@ -144,6 +144,10 @@ public class CombiMapController extends DisplayControllerEvo implements NaviMoKo
      *  Both the NAV_VIEW_SIZE_CHOICE event and every KDK update route through here, so the cache is
      *  fed even on Classic clusters that drop the event during guidance. */
     private void syncViewSize(boolean force) {
+        this.syncViewSize(force, force);
+    }
+
+    private void syncViewSize(boolean forcePublish, boolean forceReposition) {
         if (this.kombiTerminal == 0) {
             return;
         }
@@ -155,18 +159,25 @@ public class CombiMapController extends DisplayControllerEvo implements NaviMoKo
         }
         boolean smallStage = this.currentViewSizeSmall();
         int now = smallStage ? 1 : 0;
-        if (!force && now == this.appliedViewSizeSmall) {
-            return;   // unchanged: no duplicate read/publish/reposition
+        boolean changed = (now != this.appliedViewSizeSmall);
+        if (!forcePublish && !forceReposition && !changed) {
+            return;   // unchanged KDK backup poll: no duplicate read/publish/reposition
         }
         this.appliedViewSizeSmall = now;
-        /* The Audi View button is the authoritative fullscreen/smallscreen transition.
-         * Publish it to the altScreen hook even while its RTSP session is not up; both Java and C
-         * cache the desired mode.  setViewAreaMode() is the single writer of the view-size cache and
-         * fans out to the renderer, the hook bus and ClusterLayerController.reapply(). */
-        com.luka.carplay.core.AltScreenModule.setViewAreaMode(
-            smallStage
-                ? com.luka.carplay.core.AltScreenModule.VIEWAREA_SMALLSCREEN
-                : com.luka.carplay.core.AltScreenModule.VIEWAREA_FULLSCREEN);
+        if (dm instanceof IDisplayManagerKombiControl) {
+            com.luka.carplay.cluster.ClusterLayerController.updateLayout(
+                (IDisplayManagerKombiControl) dm, this.kombiTerminal, layout);
+        }
+        if (forcePublish || changed) {
+            /* The Audi View button is the authoritative fullscreen/smallscreen transition.
+             * Publish it to the altScreen hook even while its RTSP session is not up; both Java and C
+             * cache the desired mode.  setViewAreaMode() is the single writer of the view-size cache and
+             * fans out to the renderer, the hook bus and ClusterLayerController.reapply(). */
+            com.luka.carplay.core.AltScreenModule.setViewAreaMode(
+                smallStage
+                    ? com.luka.carplay.core.AltScreenModule.VIEWAREA_SMALLSCREEN
+                    : com.luka.carplay.core.AltScreenModule.VIEWAREA_FULLSCREEN);
+        }
         this.positionMap(dm, layout, smallStage);
     }
 
@@ -254,9 +265,13 @@ public class CombiMapController extends DisplayControllerEvo implements NaviMoKo
             dm.setOpacity(kdk, this.kombiTerminal, this.kdkOpacity);
         }
 
-        this.positionKdkBackgrounds(dm, layout);
-        dm.setOpacity(visibleBg, this.kombiTerminal, visibleBgOpacity);
-        dm.setOpacity(hiddenBg,  this.kombiTerminal, OPACITY_HIDDEN_FULL);
+        if (!(this.kombiTerminal == CLUSTER_TERMINAL
+                && com.luka.carplay.core.AltScreenModule.isConnected()
+                && com.luka.carplay.core.AltScreenModule.isNavActive())) {
+            this.positionKdkBackgrounds(dm, layout);
+            dm.setOpacity(visibleBg, this.kombiTerminal, visibleBgOpacity);
+            dm.setOpacity(hiddenBg,  this.kombiTerminal, OPACITY_HIDDEN_FULL);
+        }
         dm.setKDKVisible(kdk, this.kombiTerminal);
     }
 

@@ -26,6 +26,7 @@
 #include "log_stamp.h"
 #include "loader/prism_baked.h"
 #include "loader/prism_waiting.h"
+#include "loader/prism_transition.h"
 #include "cluster_surface.h"
 #include "loader/loader_layout.h"
 
@@ -34,7 +35,7 @@
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
-#define GLPC_DIR "/mnt/persist/var/app/luka_carplay_altscreen"
+#define GLPC_DIR "/mnt/persist/var/app/carplay_altscreen"
 #include "gl_program_cache.h"
 
 #include <errno.h>
@@ -74,6 +75,8 @@
 struct screen_egl_present {
     int width;
     int height;
+    int src_width;
+    int src_height;
     unsigned int source_count;
 
     cluster_surface_t *rgba_surface;
@@ -99,16 +102,36 @@ struct screen_egl_present {
     GLint attr_uv;
     GLint uniform_tex;
 
+    /* Single-pass 8-tap RGSS + FidelityFX CAS downsampler (used automatically
+     * whenever src_width != width || src_height != height). */
+    GLuint ds_program;
+    GLint ds_attr_pos;
+    GLint ds_attr_uv;
+    GLint ds_uniform_tex;
+    GLint ds_uniform_dst_texel;
+
+    GLuint transition_program, transition_art, transition_fbo;
+    GLint transition_pos, transition_uv, transition_camera, transition_mix, transition_art_rect;
+    GLfloat art_rect[4];
+    GLint transition_video, transition_art_sampler, transition_material;
+    uint64_t transition_started_ns, loader_elapsed_ms;
+    uint64_t transition_work_ns, transition_max_ns;
+    unsigned transition_frames;
+    int transition_pending, transition_active;
+    prism_layout_t transition_layout;
+
     GLuint loader_program;
     GLint loader_attr_pos;
     GLint loader_u_ires, loader_u_itime;
-    GLint loader_u_content, loader_u_sigrect;
+    int loader_show_signature;
+    GLint loader_u_content, loader_u_logorect, loader_u_sigrect, loader_u_raster;
     GLint loader_u_logo, loader_u_sig;
     GLuint logo_texture, sig_texture;
     pthread_t loader_thread;
     volatile int loader_thread_started;
     volatile int loader_stop;
     volatile int loader_exited;
+    volatile uint64_t loader_hold_until_ns;
     int loader_stream_pending;
     unsigned long loader_frames;
     unsigned long loader_failures;
@@ -207,21 +230,21 @@ static GLuint ep_compile_shader(GLenum type, const char *source,
 static int ep_make_program(screen_egl_present_t *p) {
     static const char *vertex_source =
         "attribute vec2 a_pos;\n"
-        "attribute vec2 a_uv;\n"
-        "varying vec2 v_uv;\n"
+        "attribute highp vec2 a_uv;\n"
+        "varying highp vec2 v_uv;\n"
         "void main() { gl_Position=vec4(a_pos,0.0,1.0); v_uv=a_uv; }\n";
     static const char *fragment_source =
         "#extension GL_OES_EGL_image_external : require\n"
         "precision mediump float;\n"
         "uniform samplerExternalOES u_tex;\n"
-        "varying vec2 v_uv;\n"
+        "varying highp vec2 v_uv;\n"
         "void main() { gl_FragColor=texture2D(u_tex,v_uv); }\n";
     GLuint vs = 0, fs = 0;
     GLint ok = 0;
 
     p->program = glCreateProgram();
     if (!p->program) goto fail;
-    if (glpc_load(p->program, "altscreen:yuv", vertex_source, fragment_source)) {
+    if (glpc_load(p->program, "altscreen:yuv:hp2", vertex_source, fragment_source)) {
         ok = 1;
     } else {
         vs = ep_compile_shader(GL_VERTEX_SHADER, vertex_source, "vertex");
@@ -231,7 +254,7 @@ static int ep_make_program(screen_egl_present_t *p) {
         glAttachShader(p->program, fs);
         glLinkProgram(p->program);
         glGetProgramiv(p->program, GL_LINK_STATUS, &ok);
-        if (ok) glpc_store(p->program, "altscreen:yuv", vertex_source, fragment_source);
+        if (ok) glpc_store(p->program, "altscreen:yuv:hp2", vertex_source, fragment_source);
     }
     if (!ok) {
         char log[768];
@@ -245,13 +268,109 @@ static int ep_make_program(screen_egl_present_t *p) {
     p->attr_pos = glGetAttribLocation(p->program, "a_pos");
     p->attr_uv = glGetAttribLocation(p->program, "a_uv");
     p->uniform_tex = glGetUniformLocation(p->program, "u_tex");
-    glDeleteShader(vs);
-    glDeleteShader(fs);
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
     return (p->attr_pos >= 0 && p->attr_uv >= 0 && p->uniform_tex >= 0) ? 0 : -1;
 
 fail:
     if (vs) glDeleteShader(vs);
     if (fs) glDeleteShader(fs);
+    return -1;
+}
+
+/* Single-pass 8-tap RGSS + AMD FidelityFX CAS downsampler for hi-res cluster
+ * streams (1792x672 / 1920x720 -> 1440x542).  All 8 tap coordinates are
+ * precomputed in the 4-vertex shader and passed via 4 highp vec4 varyings so
+ * every texture2D() on Adreno 320 is a non-dependent hardware fetch using
+ * GL_CLAMP_TO_EDGE with zero per-pixel UV math. */
+static int ep_make_ds_program(screen_egl_present_t *p) {
+    static const char *vertex_source =
+        "attribute vec2 a_pos;\n"
+        "attribute highp vec2 a_uv;\n"
+        "uniform highp vec2 u_dst_texel;\n"
+        "varying highp vec4 v_uv01;\n"
+        "varying highp vec4 v_uv23;\n"
+        "varying highp vec4 v_uvNS;\n"
+        "varying highp vec4 v_uvEW;\n"
+        "void main() {\n"
+        "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+        "    highp vec2 d = u_dst_texel;\n"
+        "    v_uv01 = vec4(a_uv + vec2( 0.125,  0.375) * d, a_uv + vec2(-0.125, -0.375) * d);\n"
+        "    v_uv23 = vec4(a_uv + vec2( 0.375, -0.125) * d, a_uv + vec2(-0.375,  0.125) * d);\n"
+        "    v_uvNS = vec4(a_uv + vec2( 0.0,   -d.y),       a_uv + vec2( 0.0,    d.y));\n"
+        "    v_uvEW = vec4(a_uv + vec2( d.x,    0.0),       a_uv + vec2(-d.x,    0.0));\n"
+        "}\n";
+    static const char *fragment_source =
+        "#extension GL_OES_EGL_image_external : require\n"
+        "precision mediump float;\n"
+        "uniform samplerExternalOES u_tex;\n"
+        "varying highp vec4 v_uv01;\n"
+        "varying highp vec4 v_uv23;\n"
+        "varying highp vec4 v_uvNS;\n"
+        "varying highp vec4 v_uvEW;\n"
+        "void main() {\n"
+        "    vec3 c = 0.25 * (\n"
+        "        texture2D(u_tex, v_uv01.xy).rgb +\n"
+        "        texture2D(u_tex, v_uv01.zw).rgb +\n"
+        "        texture2D(u_tex, v_uv23.xy).rgb +\n"
+        "        texture2D(u_tex, v_uv23.zw).rgb);\n"
+        "    vec3 n = texture2D(u_tex, v_uvNS.xy).rgb;\n"
+        "    vec3 s = texture2D(u_tex, v_uvNS.zw).rgb;\n"
+        "    vec3 e = texture2D(u_tex, v_uvEW.xy).rgb;\n"
+        "    vec3 w = texture2D(u_tex, v_uvEW.zw).rgb;\n"
+        "    vec3 mn = min(min(min(n, s), min(e, w)), c);\n"
+        "    vec3 mx = max(max(max(n, s), max(e, w)), c);\n"
+        "    float amp = sqrt(clamp(min(mn.g, 1.0 - mx.g) / max(mx.g, 0.0001), 0.0, 1.0));\n"
+        "    float wt = amp * -0.15625;\n"
+        "    vec3 rgb = clamp((c + wt * (n + s + e + w)) / (1.0 + 4.0 * wt), 0.0, 1.0);\n"
+        "    gl_FragColor = vec4(rgb, 1.0);\n"
+        "}\n";
+    GLuint vs = 0, fs = 0;
+    GLint ok = 0;
+
+    p->ds_program = glCreateProgram();
+    if (!p->ds_program) goto fail;
+    if (glpc_load(p->ds_program, "altscreen:yuv:rgss_cas2", vertex_source, fragment_source)) {
+        ok = 1;
+    } else {
+        vs = ep_compile_shader(GL_VERTEX_SHADER, vertex_source, "ds-vertex");
+        fs = ep_compile_shader(GL_FRAGMENT_SHADER, fragment_source, "ds-rgss-cas");
+        if (!vs || !fs) goto fail;
+        glAttachShader(p->ds_program, vs);
+        glAttachShader(p->ds_program, fs);
+        glLinkProgram(p->ds_program);
+        glGetProgramiv(p->ds_program, GL_LINK_STATUS, &ok);
+        if (ok) glpc_store(p->ds_program, "altscreen:yuv:rgss_cas2", vertex_source, fragment_source);
+    }
+    if (!ok) {
+        char log[768];
+        GLsizei used = 0;
+        log[0] = '\0';
+        glGetProgramInfoLog(p->ds_program, (GLsizei)sizeof(log) - 1, &used, log);
+        log[(used >= 0 && used < (GLsizei)sizeof(log)) ? used : (GLsizei)sizeof(log) - 1] = '\0';
+        fprintf(stderr, "altscreen_render[egl]: downsampler program link FAILED: %s\n", log);
+        goto fail;
+    }
+    p->ds_attr_pos = glGetAttribLocation(p->ds_program, "a_pos");
+    p->ds_attr_uv = glGetAttribLocation(p->ds_program, "a_uv");
+    p->ds_uniform_tex = glGetUniformLocation(p->ds_program, "u_tex");
+    p->ds_uniform_dst_texel = glGetUniformLocation(p->ds_program, "u_dst_texel");
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
+    if (p->ds_attr_pos < 0 || p->ds_attr_uv < 0 || p->ds_uniform_tex < 0 ||
+        p->ds_uniform_dst_texel < 0)
+        goto fail_cleanup;
+    return 0;
+
+fail:
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
+fail_cleanup:
+    if (p->ds_program) {
+        glDeleteProgram(p->ds_program);
+        p->ds_program = 0;
+    }
+    for (int e = 0; e < 32 && glGetError() != GL_NO_ERROR; ++e) {}
     return -1;
 }
 
@@ -291,22 +410,78 @@ static int ep_make_loader_program(screen_egl_present_t *p) {
         goto fail;
     }
     p->loader_attr_pos = glGetAttribLocation(p->loader_program, "a_pos");
+    p->loader_u_raster = glGetUniformLocation(p->loader_program, "uRaster");
     p->loader_u_ires   = glGetUniformLocation(p->loader_program, "iRes");
     p->loader_u_itime  = glGetUniformLocation(p->loader_program, "iTime");
     p->loader_u_content = glGetUniformLocation(p->loader_program, "uContent");
+    p->loader_u_logorect = glGetUniformLocation(p->loader_program, "uLogoRect");
     p->loader_u_sigrect = glGetUniformLocation(p->loader_program, "uSigRect");
     p->loader_u_logo = glGetUniformLocation(p->loader_program, "uMaterial");
     p->loader_u_sig = glGetUniformLocation(p->loader_program, "uSig");
-    glDeleteShader(vs);
-    glDeleteShader(fs);
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
     return (p->loader_attr_pos >= 0 && p->loader_u_ires >= 0 &&
-            p->loader_u_itime >= 0 && p->loader_u_content >= 0 &&
-            p->loader_u_sigrect >= 0 && p->loader_u_logo >= 0 &&
+            p->loader_u_itime >= 0 && p->loader_u_raster >= 0 && p->loader_u_content >= 0 &&
+            p->loader_u_logorect >= 0 && p->loader_u_sigrect >= 0 && p->loader_u_logo >= 0 &&
             p->loader_u_sig >= 0) ? 0 : -1;
 
 fail:
     if (vs) glDeleteShader(vs);
     if (fs) glDeleteShader(fs);
+    return -1;
+}
+
+/* Compiled once; optional failure falls back to direct video. */
+static int ep_make_transition(screen_egl_present_t *p) {
+    static const char *vs_source =
+        "attribute vec2 a_pos; attribute vec2 a_uv; varying vec2 v_uv;\n"
+        "void main(){ gl_Position=vec4(a_pos,0.0,1.0); v_uv=a_uv; }\n";
+    GLuint vs=0, fs=0;
+    GLint linked=0;
+    p->transition_program=glCreateProgram();
+    if (!p->transition_program) return -1;
+    if (glpc_load(p->transition_program,"altscreen:prism-flight",vs_source,PRISM_TRANSITION_GLES)) linked=1;
+    else {
+        vs=ep_compile_shader(GL_VERTEX_SHADER,vs_source,"PRISM flight vertex");
+        fs=ep_compile_shader(GL_FRAGMENT_SHADER,PRISM_TRANSITION_GLES,"PRISM flight");
+        if (vs && fs) {
+            glAttachShader(p->transition_program,vs); glAttachShader(p->transition_program,fs);
+            glLinkProgram(p->transition_program);
+            glGetProgramiv(p->transition_program,GL_LINK_STATUS,&linked);
+            if (linked) glpc_store(p->transition_program,"altscreen:prism-flight",vs_source,PRISM_TRANSITION_GLES);
+        }
+    }
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
+    if (!linked) goto fail;
+    p->transition_pos=glGetAttribLocation(p->transition_program,"a_pos");
+    p->transition_uv=glGetAttribLocation(p->transition_program,"a_uv");
+    p->transition_camera=glGetUniformLocation(p->transition_program,"uCamera");
+    p->transition_art_rect=glGetUniformLocation(p->transition_program,"uArtRect");
+    p->transition_mix=glGetUniformLocation(p->transition_program,"uMix");
+    p->transition_video=glGetUniformLocation(p->transition_program,"uVideo");
+    p->transition_art_sampler=glGetUniformLocation(p->transition_program,"uArt");
+    p->transition_material=glGetUniformLocation(p->transition_program,"uMaterial");
+    glGenTextures(1,&p->transition_art);
+    glBindTexture(GL_TEXTURE_2D,p->transition_art);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,PRISM_CACHE_WIDTH,PRISM_CACHE_HEIGHT,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+    glGenFramebuffers(1,&p->transition_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER,p->transition_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,p->transition_art,0);
+    linked=glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE && glGetError()==GL_NO_ERROR;
+    glBindFramebuffer(GL_FRAMEBUFFER,0);
+    if (linked && p->transition_pos>=0 && p->transition_uv>=0 &&
+        p->transition_art_rect>=0 && p->transition_camera>=0 && p->transition_mix>=0 && p->transition_video>=0 &&
+        p->transition_art_sampler>=0 && p->transition_material>=0) return 0;
+fail:
+    if (p->transition_fbo) glDeleteFramebuffers(1,&p->transition_fbo);
+    if (p->transition_art) glDeleteTextures(1,&p->transition_art);
+    glDeleteProgram(p->transition_program);
+    p->transition_fbo=p->transition_art=p->transition_program=0;
     return -1;
 }
 
@@ -350,7 +525,7 @@ static int ep_create_source_buffers(screen_egl_present_t *p) {
     int format = EP_QCOM_TILED_NV12;
     int usage = EP_QCOM_VIDEO_USAGE;
     int visible = 0;
-    int size[2] = { p->width, p->height };
+    int size[2] = { p->src_width, p->src_height };
     unsigned int i;
 
     if (screen_create_window(&p->source_window, p->screen_ctx) != 0) goto fail;
@@ -418,13 +593,13 @@ static int ep_create_source_buffers(screen_egl_present_t *p) {
          * capacity and let the OMX binder reject any allocation smaller than
          * the component's nBufferSize instead of risking an overrun. */
         if (stride > 0) {
-            unsigned int chroma_rows = (unsigned int)((p->height + 1) / 2);
+            unsigned int chroma_rows = (unsigned int)((p->src_height + 1) / 2);
             chroma_rows = (chroma_rows + 31u) & ~31u;
             if (offsets[1] > 0)
                 p->source_capacities[i] = (unsigned int)offsets[1]
                     + (unsigned int)stride * chroma_rows;
             else {
-                unsigned int luma_rows = ((unsigned int)p->height + 31u) & ~31u;
+                unsigned int luma_rows = ((unsigned int)p->src_height + 31u) & ~31u;
                 p->source_capacities[i] = (unsigned int)stride
                     * (luma_rows + chroma_rows);
             }
@@ -456,7 +631,7 @@ fail:
 static int ep_alias_source_pixmaps(screen_egl_present_t *p) {
     int format = EP_QCOM_TILED_NV12;
     int usage = EP_QCOM_VIDEO_USAGE;
-    int size[2] = { p->width, p->height };
+    int size[2] = { p->src_width, p->src_height };
     unsigned int i;
 
     p->source_pixmaps = (screen_pixmap_t *)calloc(p->source_count,
@@ -564,10 +739,15 @@ static int ep_init_egl(screen_egl_present_t *p) {
     }
     t_egl = ep_monotonic_ns();
     if (ep_make_program(p) != 0) return -1;
+    if (ep_make_ds_program(p) != 0)
+        fprintf(stderr, "altscreen_render[egl]: RGSS+CAS downsampler unavailable; falling back to 1-tap highp\n");
     t_yuv = ep_monotonic_ns();
     if (ep_make_loader_program(p) != 0) return -1;
     t_prism = ep_monotonic_ns();
+    for (int e = 0; e < 32 && glGetError() != GL_NO_ERROR; ++e) {}
     if (ep_make_loader_textures(p) != 0) return -1;
+    if (ep_make_transition(p) != 0)
+        fprintf(stderr,"altscreen_render[loader]: flight unavailable; direct-video fallback\n");
     t_art = ep_monotonic_ns();
     /* Startup cost split: shows whether EGL, a shader build (cache miss/hit)
      * or the PRISM art dominates "Screen/EGL open took". */
@@ -662,6 +842,8 @@ static void ep_release_sources(screen_egl_present_t *p) {
     p->images = NULL;
     p->textures = NULL;
     p->source_count = 0;
+    p->src_width = 0;
+    p->src_height = 0;
 }
 
 screen_egl_present_t *screen_egl_present_create_output(int width, int height,
@@ -711,19 +893,23 @@ fail:
 }
 
 int screen_egl_present_attach_sources(screen_egl_present_t *p,
-                                      unsigned int source_count) {
+                                      unsigned int source_count,
+                                      int src_width, int src_height) {
     int result = -1;
-    if (!p || source_count == 0 || !p->gl_lock_initialized) return -1;
+    if (!p || source_count == 0 || src_width <= 0 || src_height <= 0 ||
+        !p->gl_lock_initialized) return -1;
 
     pthread_mutex_lock(&p->gl_lock);
-    if (p->source_count == source_count && p->source_pointers && p->images) {
+    if (p->source_count == source_count && p->src_width == src_width &&
+        p->src_height == src_height && p->source_pointers && p->images) {
         result = 0;
         goto out;
     }
     if (p->source_count != 0) {
         fprintf(stderr,
-                "altscreen_render[egl]: refusing live source-count change old=%u new=%u\n",
-                p->source_count, source_count);
+                "altscreen_render[egl]: refusing live source change old=%ux(%dx%d) new=%ux(%dx%d)\n",
+                p->source_count, p->src_width, p->src_height,
+                source_count, src_width, src_height);
         goto out;
     }
     if (!eglMakeCurrent(p->egl_display, p->egl_surface, p->egl_surface,
@@ -735,17 +921,21 @@ int screen_egl_present_attach_sources(screen_egl_present_t *p,
     }
 
     p->source_count = source_count;
+    p->src_width = src_width;
+    p->src_height = src_height;
     if (ep_create_source_buffers(p) != 0 || ep_alias_source_pixmaps(p) != 0 ||
         ep_import_sources(p) != 0) {
         fprintf(stderr,
-                "altscreen_render[egl]: attach %u native sources FAILED\n",
-                source_count);
+                "altscreen_render[egl]: attach %u native sources (%dx%d) FAILED\n",
+                source_count, src_width, src_height);
         ep_release_sources(p);
         goto release_context;
     }
     fprintf(stderr,
-            "altscreen_render[egl]: attached %u native-32m sources to existing RGBA plane 99\n",
-            source_count);
+            "altscreen_render[egl]: attached %u native-32m sources (%dx%d -> %dx%d %s) to RGBA plane 99\n",
+            source_count, src_width, src_height, p->width, p->height,
+            ((src_width > p->width || src_height > p->height) && p->ds_program)
+                ? "8-tap RGSS+CAS" : "1-tap highp");
     result = 0;
 
 release_context:
@@ -770,37 +960,22 @@ static int ep_loader_should_stop(screen_egl_present_t *p) {
     return stop;
 }
 
-static int ep_loader_frame(screen_egl_present_t *p, uint64_t elapsed_ms) {
+/* GL context current, gl_lock held. No allocation and no video copy. */
+static void ep_draw_waiting(screen_egl_present_t *p, const prism_layout_t *layout,
+                            uint64_t elapsed_ms, int width, int height, const float raster[4]) {
     GLfloat positions[24];
-    GLenum gl_error = GL_NO_ERROR;
-    int ok = -1;
-    int viewMode, layoutStyle;
-    prism_layout_t layout;
-    if (!p || !p->logo_texture || !p->sig_texture) return -1;
-    viewMode = (p->loader_view_area_mode && *p->loader_view_area_mode == 1) ? 1 : 0;
-    layoutStyle = (p->loader_layout_style &&
-                   *p->loader_layout_style == LOADER_STYLE_CLASSIC)
-        ? LOADER_STYLE_CLASSIC : LOADER_STYLE_SPORT;
-    layout = prism_layout(viewMode, layoutStyle, PRISM_SIGNATURE_W, PRISM_SIGNATURE_H);
-    prism_waiting_vertices(&layout, positions);
-
-    pthread_mutex_lock(&p->gl_lock);
-    if (p->loader_stop) {
-        pthread_mutex_unlock(&p->gl_lock);
-        return 1;
-    }
-    if (!eglMakeCurrent(p->egl_display, p->egl_surface, p->egl_surface,
-                        p->egl_context)) goto out;
-
-    glViewport(0, 0, p->width, p->height);
+    prism_waiting_vertices_in_rect(layout,raster,positions);
+    glViewport(0, 0, width, height);
     glDisable(GL_BLEND);
     glUseProgram(p->loader_program);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    glUniform2f(p->loader_u_ires, (float)p->width, (float)p->height);
+    glUniform2f(p->loader_u_ires, (float)width, (float)height);
+    glUniform4fv(p->loader_u_raster,1,raster);
     glUniform1f(p->loader_u_itime, (float)elapsed_ms / 1000.0f);
-    glUniform4fv(p->loader_u_content, 1, layout.content);
-    glUniform4fv(p->loader_u_sigrect, 1, layout.signature);
+    glUniform4fv(p->loader_u_content, 1, layout->content);
+    glUniform4fv(p->loader_u_logorect, 1, layout->logo);
+    glUniform4fv(p->loader_u_sigrect, 1, layout->signature);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, p->logo_texture);
     glUniform1i(p->loader_u_logo, 0);
@@ -812,6 +987,35 @@ static int ep_loader_frame(screen_egl_present_t *p, uint64_t elapsed_ms) {
                           positions);
     glDrawArrays(GL_TRIANGLES, 0, 12);
     glDisableVertexAttribArray((GLuint)p->loader_attr_pos);
+}
+
+static int ep_loader_frame(screen_egl_present_t *p, uint64_t elapsed_ms) {
+    GLenum gl_error = GL_NO_ERROR;
+    int ok = -1;
+    int viewMode, layoutStyle;
+    prism_layout_t layout;
+    if (!p || !p->logo_texture || !p->sig_texture) return -1;
+    viewMode = (p->loader_view_area_mode && *p->loader_view_area_mode == 1) ? 1 : 0;
+    layoutStyle = (p->loader_layout_style &&
+                   *p->loader_layout_style == LOADER_STYLE_CLASSIC)
+        ? LOADER_STYLE_CLASSIC : LOADER_STYLE_SPORT;
+    layout = prism_layout(viewMode, layoutStyle, PRISM_SIGNATURE_W, PRISM_SIGNATURE_H,
+                          p->loader_show_signature);
+
+    pthread_mutex_lock(&p->gl_lock);
+    if (p->loader_stop) {
+        pthread_mutex_unlock(&p->gl_lock);
+        return 1;
+    }
+    if (!eglMakeCurrent(p->egl_display, p->egl_surface, p->egl_surface,
+                        p->egl_context)) goto out;
+
+    {
+        const float raster[4]={0,0,PRISM_WIDTH,PRISM_HEIGHT};
+        ep_draw_waiting(p,&layout,elapsed_ms,p->width,p->height,raster);
+    }
+    p->loader_elapsed_ms=elapsed_ms;
+    p->transition_layout=layout;
     gl_error = glGetError();
     if (gl_error != GL_NO_ERROR ||
         !eglSwapBuffers(p->egl_display, p->egl_surface)) goto out;
@@ -840,11 +1044,23 @@ out:
     return ok;
 }
 
-/* Start on the completed glass silhouette. A cold/reconnect context may show
- * plane 99 immediately; beginning with the old 0.0s black/outline frames let
- * a decoded picture appear before the PRISM artwork became visible. The light
- * within the glass continues moving from this timestamp. */
-#define EP_PRISM_VISIBLE_MS 2700ULL
+#define EP_LOADER_DEFAULT_MIN_MS 1000ULL
+
+static uint64_t ep_loader_min_hold_ns(void) {
+    const char *env = getenv("ALTSCREEN_LOADER_MIN_MS");
+    if (env && *env) {
+        long v = atol(env);
+        if (v >= 0) return (uint64_t)v * 1000000ULL;
+    }
+    return EP_LOADER_DEFAULT_MIN_MS * 1000000ULL;
+}
+
+static void ep_arm_loader_hold(screen_egl_present_t *p) {
+    uint64_t now = ep_monotonic_ns();
+    uint64_t hold = ep_loader_min_hold_ns();
+    if (p && now != 0 && hold != 0)
+        p->loader_hold_until_ns = now + hold;
+}
 
 /* The waiting loader stops completely before the first video draw. Preserve
  * swap-interval pacing; only wait for unused frame time if an invisible QNX
@@ -852,7 +1068,7 @@ out:
 static void *ep_loader_thread_main(void *context) {
     screen_egl_present_t *p = (screen_egl_present_t *)context;
     uint64_t now = ep_monotonic_ns();
-    uint64_t offset = EP_PRISM_VISIBLE_MS * 1000000ULL;
+    uint64_t offset = PRISM_START_MS * 1000000ULL;
     uint64_t started = now > offset ? now - offset : 0;
 
     while (!ep_loader_should_stop(p)) {
@@ -866,8 +1082,15 @@ static void *ep_loader_thread_main(void *context) {
             ? alt_loader_decode_remaining_ns(now, end)
             : alt_frame_remaining_ns(now, end);
         if (remaining) {
-            struct timespec pause = {0, (long)remaining};
-            while (nanosleep(&pause, &pause) != 0 && errno == EINTR && !p->loader_stop) {}
+            uint64_t sleep_end = end + remaining;
+            while (!__sync_fetch_and_add(&p->loader_stop, 0)) {
+                uint64_t cur = ep_monotonic_ns();
+                if (!cur || cur >= sleep_end) break;
+                uint64_t step = sleep_end - cur;
+                if (step > 2000000ULL) step = 2000000ULL;
+                struct timespec pause = {0, (long)step};
+                nanosleep(&pause, NULL);
+            }
         }
     }
     __sync_synchronize();
@@ -884,16 +1107,24 @@ int screen_egl_present_start_loader(screen_egl_present_t *p) {
         pthread_mutex_unlock(&p->gl_lock);
         return 0;
     }
+    const char *disable_signature = getenv("DISABLE_SIGNATURE");
+    p->loader_show_signature = !disable_signature || strcmp(disable_signature, "1") != 0;
+    p->transition_pending=1;
+    p->transition_active=0;
+    p->transition_started_ns=0;
+    p->transition_work_ns=p->transition_max_ns=0;
+    p->transition_frames=0;
     p->loader_stop = 0;
     p->loader_exited = 0;
     p->loader_frames = 0;
     p->loader_failures = 0;
     p->loader_first_logged = 0;
+    ep_arm_loader_hold(p);
     pthread_mutex_unlock(&p->gl_lock);
     /* Post one fully visible waiting frame synchronously. The next phone IDR
      * can now take over at any time without beating an unstarted loader thread
      * or exposing an old video buffer from the previous session. */
-    if (ep_loader_frame(p, EP_PRISM_VISIBLE_MS) != 0) return -1;
+    if (ep_loader_frame(p, PRISM_START_MS) != 0) return -1;
     pthread_mutex_lock(&p->gl_lock);
     result = pthread_create(&p->loader_thread, NULL, ep_loader_thread_main, p);
     if (result == 0) p->loader_thread_started = 1;
@@ -907,7 +1138,23 @@ int screen_egl_present_start_loader(screen_egl_present_t *p) {
 }
 
 void screen_egl_present_set_stream_pending(screen_egl_present_t *p, int pending) {
-    if (p) __sync_lock_test_and_set(&p->loader_stream_pending, pending ? 1 : 0);
+    int was_pending;
+    if (!p) return;
+    was_pending=__sync_lock_test_and_set(&p->loader_stream_pending, pending ? 1 : 0);
+    /* One deadline per incoming stream, including a persistent idle loader.
+     * Source attachment calls this again: it must not prolong the UX hold. */
+    if (pending && !was_pending && p->loader_thread_started)
+        ep_arm_loader_hold(p);
+}
+
+long screen_egl_present_loader_hold_remaining_ms(screen_egl_present_t *p) {
+    uint64_t now, until;
+    if (!p || !p->loader_thread_started) return 0;
+    until = p->loader_hold_until_ns;
+    if (until == 0) return 0;
+    now = ep_monotonic_ns();
+    if (now == 0 || now >= until) return 0;
+    return (long)((until - now + 999999ULL) / 1000000ULL);
 }
 
 void screen_egl_present_stop_loader(screen_egl_present_t *p) {
@@ -915,6 +1162,7 @@ void screen_egl_present_stop_loader(screen_egl_present_t *p) {
     int started;
     uint64_t deadline;
     if (!p || !p->gl_lock_initialized) return;
+    if (!p->loader_thread_started && p->loader_stop) return;
 
     /* Do not take gl_lock to request stop: the loader deliberately holds that
      * lock across eglSwapBuffers(), and an Adreno/WFD wedge there would block
@@ -927,7 +1175,7 @@ void screen_egl_present_stop_loader(screen_egl_present_t *p) {
     deadline = ep_monotonic_ns() + ALT_LOADER_STOP_WAIT_MS * 1000000ULL;
     while (!p->loader_exited) {
         uint64_t now = ep_monotonic_ns();
-        struct timespec pause = { 0, 10L * 1000000L };
+        struct timespec pause = { 0, 1L * 1000000L };
         if (now == 0 || now >= deadline) {
             fprintf(stderr,
                     "altscreen_render[loader]: stop TIMEOUT in EGL/Adreno handoff; exiting isolated renderer safely\n");
@@ -979,6 +1227,7 @@ int screen_egl_present_frame(screen_egl_present_t *p,
     int ok = -1;
     uint64_t entry_ns, swap_begin_ns, phase_us = 0;
     int trace;
+    GLint draw_pos=0, draw_uv=1;
 
     if (!p || source_index >= p->source_count || filled_len == 0) return -1;
 
@@ -1020,6 +1269,29 @@ int screen_egl_present_frame(screen_egl_present_t *p,
         phase_us = n;
     }
 
+    if (p->transition_pending) {
+        p->transition_pending=0;
+        if (p->transition_program) {
+            prism_cache_rect(&p->transition_layout,p->art_rect);
+            glBindFramebuffer(GL_FRAMEBUFFER,p->transition_fbo);
+            ep_draw_waiting(p,&p->transition_layout,p->loader_elapsed_ms,
+                            PRISM_CACHE_WIDTH,PRISM_CACHE_HEIGHT,p->art_rect);
+            glBindFramebuffer(GL_FRAMEBUFFER,0);
+            if (glGetError()==GL_NO_ERROR) {
+                p->transition_active=1;
+                p->transition_started_ns=ep_monotonic_ns();
+                fprintf(stderr,"%s altscreen_render[loader]: Apple flight begin (700 ms, cached glass, native video)\n",log_stamp());
+            }
+        }
+    }
+    if (p->transition_active && ep_monotonic_ns()-p->transition_started_ns >= PRISM_TRANSITION_MS*1000000ULL) {
+        p->transition_active=0;
+        fprintf(stderr,"%s altscreen_render[loader]: Apple flight complete; direct video; frames=%u present_mean_us=%llu max_us=%llu\n",
+                log_stamp(),p->transition_frames,
+                (unsigned long long)(p->transition_frames?p->transition_work_ns/p->transition_frames/1000:0),
+                (unsigned long long)(p->transition_max_ns/1000));
+    }
+
     /* The EGLImage objects are created before OMX ever writes these buffers.
      * Adreno 320 updates luma through the persistent binding, but on this old
      * driver the UV plane/cache state can remain from image creation (solid
@@ -1047,15 +1319,43 @@ int screen_egl_present_frame(screen_egl_present_t *p,
     stage = "draw external image";
     glViewport(0, 0, p->width, p->height);
     glDisable(GL_BLEND);
-    glUseProgram(p->program);
-    glUniform1i(p->uniform_tex, 0);
-    glEnableVertexAttribArray((GLuint)p->attr_pos);
-    glEnableVertexAttribArray((GLuint)p->attr_uv);
-    glVertexAttribPointer((GLuint)p->attr_pos, 2, GL_FLOAT, GL_FALSE, 0,
+    draw_pos=p->attr_pos; draw_uv=p->attr_uv;
+    if (p->transition_active) {
+        float camera[4], mix[4];
+        float progress=(float)(ep_monotonic_ns()-p->transition_started_ns)/(PRISM_TRANSITION_MS*1000000.0f);
+        prism_transition_uniforms(&p->transition_layout,progress,camera,mix);
+        glUseProgram(p->transition_program);
+        glUniform4fv(p->transition_art_rect,1,p->art_rect);
+        glUniform4fv(p->transition_camera,1,camera);
+        glUniform4fv(p->transition_mix,1,mix);
+        glUniform1i(p->transition_video,0);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,p->transition_art);
+        glUniform1i(p->transition_art_sampler,1);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D,p->logo_texture);
+        glUniform1i(p->transition_material,2);
+        glActiveTexture(GL_TEXTURE0);
+        draw_pos=p->transition_pos; draw_uv=p->transition_uv;
+    } else if (p->ds_program &&
+               (p->src_width > p->width || p->src_height > p->height)) {
+        glUseProgram(p->ds_program);
+        glUniform1i(p->ds_uniform_tex, 0);
+        glUniform2f(p->ds_uniform_dst_texel,
+                    1.0f / (GLfloat)p->width, 1.0f / (GLfloat)p->height);
+        draw_pos = p->ds_attr_pos;
+        draw_uv = p->ds_attr_uv;
+    } else {
+        glUseProgram(p->program);
+        glUniform1i(p->uniform_tex, 0);
+    }
+    glEnableVertexAttribArray((GLuint)draw_pos);
+    glEnableVertexAttribArray((GLuint)draw_uv);
+    glVertexAttribPointer((GLuint)draw_pos, 2, GL_FLOAT, GL_FALSE, 0,
                           positions);
-    glVertexAttribPointer((GLuint)p->attr_uv, 2, GL_FLOAT, GL_FALSE, 0,
+    glVertexAttribPointer((GLuint)draw_uv, 2, GL_FLOAT, GL_FALSE, 0,
                           texcoords);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray((GLuint)draw_uv);
+    glDisableVertexAttribArray((GLuint)draw_pos);
     if (trace) {
         uint64_t n = alt_timing_now_us();
         alt_timing_elapsed(&p->stages[5], phase_us, n);
@@ -1091,8 +1391,8 @@ int screen_egl_present_frame(screen_egl_present_t *p,
     if (!p->first_success_logged) {
         p->first_success_logged = 1;
         fprintf(stderr,
-                "altscreen_render[egl]: VISIBLE PATH OK: Qcom 32m -> EGLImage external sampler -> RGBA8888 swap (%dx%d src=%u)\n",
-                p->width, p->height, source_index);
+                "altscreen_render[egl]: VISIBLE PATH OK: Qcom 32m -> EGLImage external sampler -> RGBA8888 swap (%dx%d -> %dx%d src=%u)\n",
+                p->src_width, p->src_height, p->width, p->height, source_index);
     } else if ((p->frames % 600) == 0 && log_verbose_marker()) {
         unsigned long n = p->pace_samples, swaps = p->pace_swap_samples;
         fprintf(stderr,
@@ -1151,6 +1451,12 @@ out:
     {
         uint64_t end_ns = ep_monotonic_ns();
         if (entry_ns && end_ns >= entry_ns) {
+            if (p->transition_active) {
+                uint64_t duration=end_ns-entry_ns;
+                p->transition_work_ns+=duration;
+                if (duration>p->transition_max_ns) p->transition_max_ns=duration;
+                ++p->transition_frames;
+            }
             uint64_t work = end_ns - entry_ns;
             p->pace_work_samples++;
             p->pace_work_sum_ns += work;
@@ -1168,6 +1474,11 @@ out:
         p->timing_startup_pending = 0;
     pthread_mutex_unlock(&p->gl_lock);
     return ok;
+}
+
+/* Presentation-worker only; teardown joins it before resetting this state. */
+int screen_egl_present_transition_active(screen_egl_present_t *p) {
+    return p && p->transition_active;
 }
 
 void screen_egl_present_reset_timing(screen_egl_present_t *p) {
@@ -1281,9 +1592,13 @@ void screen_egl_present_destroy(screen_egl_present_t *p) {
     release_wait.tv_nsec = 50L * 1000L * 1000L; /* >=3 frames at 60 Hz */
     while (nanosleep(&release_wait, &release_wait) != 0 && errno == EINTR) {}
     ep_release_sources(p);
+    if (p->transition_fbo) glDeleteFramebuffers(1,&p->transition_fbo);
+    if (p->transition_art) glDeleteTextures(1,&p->transition_art);
+    if (p->transition_program) glDeleteProgram(p->transition_program);
     if (p->logo_texture) glDeleteTextures(1, &p->logo_texture);
     if (p->sig_texture) glDeleteTextures(1, &p->sig_texture);
     if (p->loader_program) glDeleteProgram(p->loader_program);
+    if (p->ds_program) glDeleteProgram(p->ds_program);
     if (p->program) glDeleteProgram(p->program);
     if (p->egl_display != EGL_NO_DISPLAY) {
         eglMakeCurrent(p->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,

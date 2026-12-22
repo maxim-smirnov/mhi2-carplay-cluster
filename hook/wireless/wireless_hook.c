@@ -2,8 +2,13 @@
 #include "pairing.h"
 #include "stock210_abi.h"
 #include "media.h"
+#include "iap_channel.h"
 #include "advertisement.h"
+#include "peer_health.h"
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 DEFINE_LOG_MODULE(WIRELESS);
 #define CONNECTIONS 8
@@ -12,12 +17,16 @@ static cp_pair_store *store;
 static int enabled;
 static void *http_server, *http_queue;
 static int admission_closed, advertisement_failed;
+static int session_seen;
 static void (*queue_retain)(void *), (*queue_release)(void *);
 static void (*queue_sync)(void *,void *,void (*)(void *));
 static struct connection {
     void *http;
     int fd, commit_pending;
+    void *record_pending_session;
+    int record_pending_state; /* 0=none, 1=awaiting status line, 2=200 OK in flight */
     cp_pair_connection *pair;
+    struct cp_peer_health health;
 } connections[CONNECTIONS];
 
 static struct connection *find_connection(void *http, int fd)
@@ -31,23 +40,33 @@ static struct connection *find_connection(void *http, int fd)
 
 static void wireless_init(void)
 {
-    const char *mode = getenv("MHI2Q_DIO_OWNER_MODE");
-    const char *flag = getenv("MHI2Q_CP_WIRELESS_PAIRING");
-    const char *directory = getenv("MHI2Q_CP_PAIRING_DIR");
+    const char *directory = getenv("CP_PAIRING_DIR");
     int err;
-    if (!mode || strcmp(mode, "wireless") || !flag || strcmp(flag, "1")) return;
-    if (!directory) directory = "/mnt/persist/mhi2q-carplay/pairing";
-    if (!strcmp(directory, "/mnt/persist/mhi2q-carplay/pairing")) {
-        if (mkdir("/mnt/persist/mhi2q-carplay", 0700) != 0 && errno != EEXIST) {
+    if (!cp_wireless_feature_enabled("CP_WIRELESS_PAIRING")) return;
+    if (!directory) directory = "/mnt/persist/carplay/pairing";
+    if (!strcmp(directory, "/mnt/persist/carplay/pairing")) {
+        struct stat st;
+        if (mkdir("/mnt/persist/carplay", 0700) != 0 && errno != EEXIST) {
             LOG_ERROR(LOG_MODULE, "pairing parent unavailable errno=%d", errno);
             return;
+        }
+        if (lstat("/mnt/persist/carplay", &st) == 0 &&
+            S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 077)) {
+            (void)chmod("/mnt/persist/carplay", 0700);
+        }
+        if (lstat(directory, &st) == 0 &&
+            S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 077)) {
+            if (chmod(directory, 0700) == 0) {
+                LOG_WARN(LOG_MODULE, "tightened loose pairing dir mode %04o -> 0700",
+                         (unsigned)(st.st_mode & 0777));
+            }
         }
     }
     pthread_mutex_lock(&lock);
     err = cp_pair_store_open(directory, &store);
     enabled = err == 0;
     pthread_mutex_unlock(&lock);
-    if (err) LOG_ERROR(LOG_MODULE, "pairing store unavailable status=%d", err);
+    if (err) LOG_ERROR(LOG_MODULE, "pairing store unavailable status=%d%s", err, ap_status(err));
     else LOG_WARN(LOG_MODULE, "stock210 pairing store ready; receiver readiness awaits guarded HTTP/media");
 }
 
@@ -87,13 +106,47 @@ HOOK_EXPORT int carplay_wireless_receiver_ready(void)
 }
 
 struct receiver_operation { void *server; unsigned operation; int result; };
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if(clock_gettime(CLOCK_MONOTONIC,&ts))return 0;
+    return (uint64_t)ts.tv_sec*1000+(unsigned)ts.tv_nsec/1000000;
+}
 static void receiver_on_queue(void *opaque)
 {
     struct receiver_operation *op=opaque;
     unsigned i;
-    /* Operations 1=idle stop, 2=resume admission, 3=wired drain. Every SETUP
+    /* 1=idle stop, 2=resume, 3=wired drain, 4=read-only status,
+     * 5=sample peer health / shutdown only its silent authenticated socket.
+     * Every SETUP
      * and connection finalizer runs on this same retained stock HTTP queue. */
     pthread_mutex_lock(&lock);
+    if(op->operation==4 || op->operation==5) {
+        unsigned flags=0;
+        for(i=0;i<CONNECTIONS;++i) {
+            struct connection *c=&connections[i];
+            void *context=c->http?cp210_ptr(c->http,8):NULL;
+            void *session=context?cp210_ptr(context,244):NULL;
+            if(!session || !cp_pair_is_encrypted(c->pair))continue;
+            session_seen=1; flags|=1;
+            int started=*((volatile uint8_t *)session+702)!=0;
+            if(started)flags|=2;
+            if(op->operation==5 && cp_peer_health_sample(&c->health,(uintptr_t)session,
+                started,cp210_get(session,488),cp210_get(session,496),
+                cp210_get(session,564),cp210_get(session,612),monotonic_ms())) {
+                /* SDK fields are pinned: 488=data rx, 496=HTTP/screen
+                 * activity, 564=accepted timing responses, 612=correlated
+                 * responses rejected only for clock-sync RTT (>70 ms). The finalizer
+                 * and ASI notification stay entirely native. */
+                LOG_WARN(LOG_MODULE,"wireless peer deadline expired (%s); closing control and screen sockets",
+                         started?"silent 10s":"SETUP without RECORD 30s");
+                (void)shutdown(c->fd,SHUT_RDWR);
+                (void)cp_media_shutdown_screen(session);
+            }
+        }
+        op->result=(int)(flags | (session_seen?4:0));
+        pthread_mutex_unlock(&lock);return;
+    }
     if(op->operation==2) {
         admission_closed=0;op->result=0;pthread_mutex_unlock(&lock);return;
     }
@@ -124,7 +177,7 @@ HOOK_EXPORT int carplay_wireless_receiver_control(void *server,unsigned operatio
     struct receiver_operation op={server,operation,-1};
     void **actual=(void **)dlsym(RTLD_NEXT,"gAirPlayReceiverServer");
     void *queue=NULL;
-    if(!actual || *actual!=server || !server || operation<1 || operation>3)return -1;
+    if(!actual || *actual!=server || !server || operation<1 || operation>5)return -1;
     pthread_mutex_lock(&lock);
     if(http_queue && queue_sync && queue_retain && queue_release) {
         queue=http_queue;queue_retain(queue);
@@ -153,9 +206,9 @@ HOOK_EXPORT int carplay_wireless_copy_pairing_identity(char *id, size_t capacity
 static int wireless_open(void *http)
 {
     size_t i;
-    int err = -6728;
+    int err = kNoMemoryErr;
     pthread_mutex_lock(&lock);
-    if (!enabled) { pthread_mutex_unlock(&lock); return -6740; }
+    if (!enabled) { pthread_mutex_unlock(&lock); return kBadReferenceErr; }
     for (i = 0; i < CONNECTIONS; ++i) if (!connections[i].http) {
         err = cp_pair_connection_create(store, &connections[i].pair);
         if (!err) {
@@ -207,7 +260,7 @@ static int respond(void *http, void *request, int status, const void *body, size
     uint8_t *header = (uint8_t *)response + CP210_MSG_HEADER;
     unsigned int seq;
     int err;
-    if (!init || !set_body || !field || !scan || !send_response) return -6740;
+    if (!init || !set_body || !field || !scan || !send_response) return kBadReferenceErr;
     err = init(header, "HTTP/1.1", status, NULL);
     if (!err) err = set_body(response, "application/pairing+tlv8", body, length);
     if (!err) err = field(header, "Server", "%s", "AirTunes/210.81");
@@ -226,6 +279,8 @@ static int wireless_request(void *http, void *message, int *result)
     pthread_mutex_lock(&lock);
     struct connection *c = find_connection(http, -1);
     if (!c) { pthread_mutex_unlock(&lock); return 0; }
+    c->record_pending_session = NULL;
+    c->record_pending_state = 0;
     verify = token(message, CP210_MSG_PATH_PTR, CP210_MSG_PATH_LENGTH, "/pair-verify");
     setup = token(message, CP210_MSG_PATH_PTR, CP210_MSG_PATH_LENGTH, "/pair-setup");
     if (!verify && !setup) {
@@ -239,11 +294,22 @@ static int wireless_request(void *http, void *message, int *result)
                 pthread_mutex_unlock(&lock);
                 return 1;
             }
-            int media_err = cp_media_enabled() ? cp_media_normalize_setup(message) : -6735;
+            int media_err = cp_media_enabled() ? cp_media_normalize_setup(message) : kUnsupportedErr;
             if (!media_err) { pthread_mutex_unlock(&lock); return 0; }
             *result = respond(http, message, 461, NULL, 0);
             pthread_mutex_unlock(&lock);
             return 1;
+        }
+        if (token(message, CP210_MSG_METHOD_PTR, CP210_MSG_METHOD_LENGTH, "RECORD") &&
+            cp_pair_is_encrypted(c->pair)) {
+            void *context = cp210_ptr(http, 8);
+            void *session = context ? cp210_ptr(context, 244) : NULL;
+            if (session) {
+                c->record_pending_session = session;
+                c->record_pending_state = 1;
+            }
+            pthread_mutex_unlock(&lock);
+            return 0;
         }
         pthread_mutex_unlock(&lock);
         return 0;
@@ -257,7 +323,7 @@ static int wireless_request(void *http, void *message, int *result)
     else {
         err = cp_pair_exchange(c->pair, verify, cp210_ptr(message, CP210_MSG_BODY_PTR),
                                cp210_get(message, CP210_MSG_BODY_OFFSET), &output, &length, &done);
-        if (err) LOG_WARN(LOG_MODULE, "pairing exchange failed verify=%d status=%d", verify, err);
+        if (err) LOG_WARN(LOG_MODULE, "pairing exchange failed verify=%d status=%d%s", verify, err, ap_status(err));
         status = err ? 400 : 200;
         if (!err && verify && done) c->commit_pending = 1;
     }
@@ -281,16 +347,51 @@ static int wireless_read(int fd, void *message, int *result)
     return handled ? 1 : cp_media_event_read(fd, message, result);
 }
 
+static int response_status_ok(struct iovec *const *vectors, const int *count)
+{
+    if (!vectors || !*vectors || !count || *count <= 0) return 0;
+    const char *p = (const char *)(*vectors)[0].iov_base;
+    size_t n = (*vectors)[0].iov_len;
+    if (!p || n < 12) return 0;
+    if (memcmp(p, "RTSP/", 5) != 0 && memcmp(p, "HTTP/", 5) != 0) return 0;
+    size_t line_end = 0;
+    while (line_end < n && p[line_end] != '\r' && p[line_end] != '\n') ++line_end;
+    const char *sp = (const char *)memchr(p, ' ', line_end);
+    if (!sp || (size_t)(sp - p) + 4 > line_end) return 0;
+    return sp[1] == '2' && sp[2] == '0' && sp[3] == '0' &&
+           ((size_t)(sp - p) + 4 == line_end || sp[4] == ' ');
+}
+
 static int wireless_write(int fd, struct iovec **vectors, int *count, int *result)
 {
     int handled = 0;
+    void *record_session = NULL;
     pthread_mutex_lock(&lock);
     struct connection *c = find_connection(NULL, fd);
     if (c && cp_pair_is_encrypted(c->pair)) {
+        if (c->record_pending_session && c->record_pending_state == 1) {
+            if (response_status_ok(vectors, count)) {
+                c->record_pending_state = 2;
+            } else {
+                c->record_pending_session = NULL;
+                c->record_pending_state = 0;
+            }
+        }
         *result = cp_pair_writev(c->pair, vectors, count);
         handled = 1;
+        if (c->record_pending_session && c->record_pending_state == 2) {
+            if (*result == 0) {
+                record_session = c->record_pending_session;
+                c->record_pending_session = NULL;
+                c->record_pending_state = 0;
+            } else if (*result != EWOULDBLOCK && *result != EAGAIN) {
+                c->record_pending_session = NULL;
+                c->record_pending_state = 0;
+            }
+        }
     }
     pthread_mutex_unlock(&lock);
+    if (record_session) cp_iap_channel_on_record(record_session);
     return handled ? 1 : cp_media_event_write(fd, vectors, count, result);
 }
 
@@ -310,6 +411,7 @@ static void wireless_shutdown(void)
 {
     size_t i;
     int active = 0;
+    cp_iap_channel_shutdown();
     pthread_mutex_lock(&lock);
     enabled = 0;
     for (i = 0; i < CONNECTIONS; ++i) if (connections[i].http) {
@@ -328,7 +430,7 @@ static void wireless_setup(hook_setup_ctx_t *setup)
     pthread_mutex_lock(&lock);
     /* Never normalize a paired SETUP and then silently run legacy media if
      * the guarded stock context cannot be associated with its verifier. */
-    setup->result = -6709;
+    setup->result = kStateErr;
     for (i = 0; i < CONNECTIONS; ++i) {
         struct connection *c = &connections[i];
         void *context = c->http ? cp210_ptr(c->http, 8) : NULL;
@@ -340,13 +442,33 @@ static void wireless_setup(hook_setup_ctx_t *setup)
     pthread_mutex_unlock(&lock);
 }
 
+static void wireless_setup_response(hook_setup_ctx_t *setup)
+{
+    cp_media_setup_response(setup);
+    cp_iap_channel_on_setup_response(setup);
+}
+
+static void wireless_teardown_request(void *session, void *request, int reason)
+{
+    cp_iap_channel_teardown(session, request);
+    cp_media_teardown_request(session, request, reason);
+}
+
+static void wireless_teardown_final(void *session, void *request, int reason)
+{
+    if (!request) cp_iap_channel_teardown(session, NULL);
+    cp_media_teardown(session, request, reason);
+}
+
 const hook_module_def_t wireless_module_def = {
     .name = "wireless", .priority = HOOK_PRIORITY_FIRST,
     .on_init = wireless_init, .on_shutdown = wireless_shutdown,
     .airplay = { .on_setup_request = wireless_setup,
                  .on_server_info_final = cp_advertisement_info,
-                 .on_setup_response = cp_media_setup_response,
-                 .on_teardown_final = cp_media_teardown },
+                 .on_setup_response = wireless_setup_response,
+                 .on_control = cp_iap_channel_on_control,
+                 .on_teardown = wireless_teardown_request,
+                 .on_teardown_final = wireless_teardown_final },
     .http = { .on_open = wireless_open, .on_close = wireless_close,
               .on_close_final = cp_media_forget,
               .on_request = wireless_request, .on_read = wireless_read,

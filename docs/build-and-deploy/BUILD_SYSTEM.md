@@ -11,19 +11,22 @@ Everything cross-compiles inside one Docker image family, `qnx65-armv7-toolchain
 ```bash
 git clone https://github.com/luka-dev/qnx65-armv7-toolchain
 cd qnx65-armv7-toolchain
-./host-scripts/qnx-run.sh build        # :8.5-full, also tagged :latest
-./host-scripts/qnx-run.sh build 4.9    # :4.9, only for QNX_TOOLCHAIN_VARIANT=4.9
+./host-scripts/qnx-run.sh build        # :latest (GCC 15.3.0 + binutils 2.47 + Go 1.27.5 + Rust nightly)
+./host-scripts/qnx-run.sh build 15     # :15, GCC 15.3.0 C/C++ only
+./host-scripts/qnx-run.sh build rust   # :rust, GCC 15.3.0 + Rust nightly
+./host-scripts/qnx-run.sh build 8.5    # :8.5, GCC 8.5.0 compat (only for QNX_TOOLCHAIN_VARIANT=8.5)
 ```
 
 The tag picks the compiler:
 
 | Tag | Compiler | Used by |
 |---|---|---|
-| `latest` | GCC 8.5.0 (`:latest` is the `8.5-full` image) | the default for the hook and the only tag the renderers use |
-| `8.5` | GCC 8.5.0 + gas 2.38 | the hook, if you ask for it |
-| `4.9` | GCC 4.9.4 + stock gas 2.19 | the hook, as the legacy baseline |
+| `latest` | GCC 15.3.0 + binutils 2.47 + Go 1.27.5 + Rust nightly | preferred default for the hook, renderers, wireless C tools, and Rust fallback |
+| `15` | GCC 15.3.0 + binutils 2.47 (C/C++ only) | fallback for the hook and renderers when `:latest` is not installed |
+| `rust` | GCC 15.3.0 + binutils 2.47 + Rust nightly (`libc-0.2.191`) | preferred default for the Rust wireless daemon (`QNX_RUST_IMAGE`) |
+| `8.5` | GCC 8.5.0 + binutils 2.47 | compat fallback (`QNX_TOOLCHAIN_VARIANT=8.5`) |
 
-`QNX_TOOLCHAIN_VARIANT` chooses the tag for the hook. Only `latest`, `4.9` and `8.5` are accepted, and it defaults to `latest`. The renderers always use `:latest`.
+The hook and renderers honor `QNX_TOOLCHAIN_VARIANT`. When it is unset, both prefer an installed `:latest` image and fall back to `:15`, then `:8.5`. The hook accepts `latest`, `15`, `8.5` and legacy `4.9`. The wireless Rust daemon uses `QNX_RUST_IMAGE`, which prefers `qnx65-armv7-toolchain:rust` and falls back to `qnx65-armv7-toolchain:latest`. [Toolchain resolver](../../scripts/qnx_toolchain.sh)
 
 The BSP client libraries (`libscreen`, `libEGL`, `libGLESv2`, `libOmxCore`) export their API **only on the unit**, because the generic SDP does not have them. The renderer build therefore generates **import stubs**: the right symbol names with empty bodies, under the right SONAME, so the link resolves. It also links with `--allow-shlib-undefined`, which leaves each BSP library's own dependencies to be resolved on the unit at runtime.
 
@@ -31,18 +34,22 @@ The BSP client libraries (`libscreen`, `libEGL`, `libGLESv2`, `libOmxCore`) expo
 
 | Script | Input | Output | Notes |
 |---|---|---|---|
-| `scripts/build_hook.sh` | `hook/`, `apac_decoder/` | `build/unprotected/libcarplay_hook.so` (+ `libcarplay_apac.so`) | It takes no arguments, sets `OUTDIR_REL=build/unprotected` and calls the shared core. |
+| `Makefile` | — | — | Convenience entrypoint (`make build`, `make pack`, `make hook`, `make java`, `make renderers`, `make wireless`, `make test`, `make test-fast`). |
+| `scripts/prepare_install.sh [--no-build]` | Java, renderers, wireless stack, audio and installer payloads | `build/install_<stamp>.zip`, `build/uninstall_<stamp>.zip`, `build/logging_<stamp>.zip` (staged under `build/release/`) | Unified release package (`mod/` directly at each ZIP root). Pass `--no-build` to re-verify and repack existing outputs. |
+| `scripts/build_wireless.sh` | Wireless components and the shared hook | Wireless daemon, SI adapter, launcher, helpers and unified hook under their respective build directories | The unified hook and APAC library are written to `build/wireless/`. |
+| `scripts/build_hook.sh` | `hook/`, `apac_decoder/`, `wireless/receiver_bridge/` | `build/wireless/libcarplay_hook.so` (+ `libcarplay_apac.so`) | Unified wired + wireless + audio + APAC hook build (always compiles the full feature set; wireless paths stay inert unless `CARPLAY_DIO_OWNER_MODE=wireless`). |
+| `scripts/build_hook_common.sh` | — | — | The one shared compile+verify core, `carplay_build_hook()`, sourced by `scripts/build_hook.sh`. |
 | `scripts/build_mhi2_capture.sh` | `hook/mhi2/`, shared RGD and bus | `build/mhi2_tt/libcarplay_iap2_capture.so` | Experimental TT capture/subscription; see [TT builds](#audi-tt-builds). |
-| `scripts/build_hook_common.sh` | — | — | The one shared compile+verify core, `carplay_build_hook()`, sourced by the hook build scripts. |
 | `scripts/build_java.sh` | `java_patch/` (+ `java_patch_cn/*.patch`) + `java_resources/` | `build/carplay_hook.jar` (US/EU) + `build/carplay_hook_cn.jar` (CN), each with a `-build.json` receipt | Targets Foundation 1.1 with `-source 1.4 -target 1.4`. It takes no arguments. |
 | `scripts/build_renderers.sh [grid]` | `maneuver_render/`, `altscreen_render/`, `common/` | `build/maneuver_render`, `build/altscreen_render` (+ `build/libmaneuver_scene.a`) | The `grid` argument adds `-DCR_DEBUG_GRID` to the maneuver build. |
 | `scripts/apac_flags.sh` | — | — | The single source of the APAC compiler flags. The hook core and `apac_decoder/bench/build_qnx_bench.sh` both source it. |
-| `scripts/run_tests.sh` | `hook/`, `tests/` | — | Host-side tests for the hook. The APAC decoder has its own suite, `make -C apac_decoder check`. |
+| `scripts/test_all.sh [--fast] [group ...]` | Entire repository (`checks`, `amp`, `hook`, `renderers`, `java`, `wireless`, `installer`) | — | Single-entry host test runner across C/C++, Rust, Java, Python, amp contract and installer E2E suites. `--fast` skips the long libFuzzer runs. |
+| `scripts/run_tests.sh` | `hook/`, `tests/` | — | Core hook & audio host tests (also invoked by `scripts/test_all.sh hook`). |
 
 ## 🔧 The hook build and its verify
 
 
-The APAC decoder ships as an **optional** `libcarplay_apac.so`. The hook only `dlopen`s it for a buffered Spatial stream and has no `DT_NEEDED` entry for it. It is C++ behind a C interface and is linked with GCC rather than G++, so `libstdc++.so.6` never ends up in `DT_NEEDED`; the unit's image does not carry that library.
+The standard installer includes the APAC decoder as `libcarplay_apac.so`. The hook only `dlopen`s it for a buffered Spatial stream and has no `DT_NEEDED` entry for it. It is C++ behind a C interface and is linked with GCC rather than G++, so `libstdc++.so.6` never ends up in `DT_NEEDED`; the unit's image does not carry that library.
 
 ```mermaid
 flowchart TB
@@ -58,7 +65,7 @@ flowchart TB
 
   subgraph verify_stage [ABI-safety verify]
     hook_checks["hook asserts 1 to 6"]
-    apac_checks["APAC asserts if HOOK_AUDIO=1"]
+    apac_checks["APAC asserts"]
     markers["trace marker strings"]
   end
 
@@ -88,32 +95,35 @@ Each assert is there because breaking it makes the `.so` crash or fail to load o
 
 | Assert (`build_hook_common.sh`) | Why it matters |
 |---|---|
-| `emutls = 0` (`:163`) | `__thread` on GCC/QNX 6.5 ARMv7 produces emulated TLS, and its resolver crashes host threads that were created before our `LD_PRELOAD`. See [Landmines](../LANDMINES.md). |
-| No `__cxa_throw` / `__gxx_personality` / `_ZTI` / `_ZTS` / `_ZTV` (`:167`) | No exceptions or RTTI reached the link. |
-| No undefined `_Znw` / `_Zna` / `_ZdlPv` / `_ZdaPv` / `__cxa_guard` / `_ZSt` / `_ZNSt` (`:171`) | Nothing from the C++ runtime or STL, and no static-init guards. |
-| No `libstdc++` in `DT_NEEDED` (`:175`) | The unit's image does not carry it. |
-| No `libcarplay_apac` in `DT_NEEDED` (`:177`) | The codec must stay `dlopen`-only, never a hard dependency. |
-| QSA bridge exports: exactly 5 with audio, 0 without (`:179-184`) | `snd_pcm_{open_name,plugin_params,plugin_setup,plugin_write,close}` must match `HOOK_AUDIO`. |
-| Trace HID seams: 2 in trace builds, 0 in quiet builds (`:185-190`) | `HIDRemotePlaybackFillReport` and `HIDDevicePostReport` exist only with `AUDIO_STATE_TRACE=1`. |
-| Exact export allowlist (`:196-221`) | The `LD_PRELOAD` ABI is a fixed set of interposed symbols. Everything compiles hidden by default and goes through a version script, and the result is diffed against `hook/carplay_hook.exports.map`. That list is trimmed first for quiet builds and for `HOOK_AUDIO=0`. The map has 28 entries, so a quiet audio build exports **26**, a trace build **28**, and a quiet `HOOK_AUDIO=0` build **9** (Setup, TearDown, CopyServerInfo, SetNightMode, `CinemoCreateIAP` and the four NME seams). Before hidden visibility the hook exported about 125 (2026-08-11 seam audit) to 208 (2026-09-07 audit) symbols — module defs, helpers, stb — all preemptible; the 2026-09-07 audit's "24 / 26" counts predate the current map. |
-| `.init_array` size `000004` and no `*_module_(init\|fini)` (`:228-231`) | Only the compiler's own entry is allowed. Eager module constructors used to call `pthread_create` while the QNX loader lock was held, so cold start depended on scheduler timing and could deadlock. |
-| APAC: emutls, exceptions/RTTI, STL, `libstdc++` and `.init_array` checks repeated, plus exactly one `spa_apac_codec_get_api` export (`:240-252`) | Loading the codec with `dlopen` must not bring back the hazards removed from the hook. This is skipped for `HOOK_AUDIO=0`. |
-| Marker strings (`:259-268`) | `AUDIO_STATE_TRACE=1` must contain `IAP_NOW_PLAYING_START`, and `ALTSCREEN_PACE_TRACE=1` must contain `111 pace gen=`. |
+| `emutls = 0` | `__thread` on GCC/QNX 6.5 ARMv7 produces emulated TLS, and its resolver crashes host threads that were created before our `LD_PRELOAD`. See [Landmines](../LANDMINES.md). |
+| No `__cxa_throw` / `__gxx_personality` / `_ZTI` / `_ZTS` / `_ZTV` | No exceptions or RTTI reached the link. |
+| No undefined `_Znw` / `_Zna` / `_ZdlPv` / `_ZdaPv` / `__cxa_guard` / `_ZSt` / `_ZNSt` | Nothing from the C++ runtime or STL, and no static-init guards. |
+| No `libstdc++` in `DT_NEEDED` | The unit's image does not carry it. |
+| No `libcarplay_apac` in `DT_NEEDED` | The codec must stay `dlopen`-only, never a hard dependency. |
+| QSA bridge exports: exactly 5 | `snd_pcm_{open_name,plugin_params,plugin_setup,plugin_write,close}` must all be exported. |
+| HID exports | Normal builds export `HIDDevicePostReport` for multitouch. State-trace builds also export `HIDRemotePlaybackFillReport`. |
+| Exact export allowlist | The verifier compares the [export map](../../hook/carplay_hook.exports.map) (minus `HIDRemotePlaybackFillReport` on non-trace builds) with the symbols defined in the built library. A missing or extra export fails the build. |
+| `.init_array` size `000004` and no `*_module_(init\|fini)` | Only the compiler's own entry is allowed. Eager module constructors used to call `pthread_create` while the QNX loader lock was held, so cold start depended on scheduler timing and could deadlock. |
+| APAC: emutls, exceptions/RTTI, STL, `libstdc++` and `.init_array` checks repeated, plus exactly one `spa_apac_codec_get_api` export | Loading the codec with `dlopen` must not bring back the hazards removed from the hook. |
+| Marker strings | `AUDIO_STATE_TRACE=1` must contain `IAP_NOW_PLAYING_START`, and `ALTSCREEN_PACE_TRACE=1` must contain `111 pace gen=`. |
 
 <details>
-<summary>Build flags (all set as <code>env=value</code> before the command)</summary>
+<summary>Development hook build flags</summary>
 
 ---
+
+Direct hook builds accept the feature and trace flags below. The release packager always enables audio and wireless, uses normal logging and disables both traces, raw packet logging and laboratory modes.
 
 All of these are validated as `0`/`1` in `build_hook_common.sh:54-66`, except the toolchain variant.
 
 | Flag | Default | Effect |
 |---|---|---|
-| `HOOK_AUDIO` | `1` | `0` removes the type-103 audio path at compile time (`-DHOOK_AUDIO=0`): the `hook/audio/*` sources and the QSA/AirPlay audio interposers are left out, and `libcarplay_apac.so` is not built. A codec left in the output directory by an earlier audio build is removed. `AUDIO_SPATIAL=0` only disables type 103 at runtime; `HOOK_AUDIO=0` takes it out of the binary. |
-| `AUDIO_STATE_TRACE` | `0` | `1` sets `-DENABLE_STATE_TRACE=1`, a compact lifecycle trace; like `ALTSCREEN_PACE_TRACE=1` it compiles the normal hook log out (`-DENABLE_LOGGING=0`). It exports the two trace HID seams and checks the markers after the build. |
+| `AUDIO_STATE_TRACE` | `0` | `1` sets `-DENABLE_STATE_TRACE=1`, a compact lifecycle trace; like `ALTSCREEN_PACE_TRACE=1` it compiles the normal hook log out (`-DENABLE_LOGGING=0`). It adds the trace-only HID export and checks the trace markers after the build. |
 | `ALTSCREEN_PACE_TRACE` | `0` | `1` sets `-DENABLE_ALTSCREEN_PACE_TRACE=1`, a stream-111 pacing trace. The markers are checked after the build. |
 | `LOG_RGD_PACKET_RAW` | `0` | `1` sets `-DRGD_TRACE_RAW_FULL=1`, which logs raw RGD packets. Not with a trace build. |
-| `QNX_TOOLCHAIN_VARIANT` | `latest` | `latest`, `4.9` or `8.5` (`:44-48`). The default `latest` is GCC 8.5. |
+| `QNX_TOOLCHAIN_VARIANT` | Installed `latest`, otherwise `15`, then `8.5` | Overrides the C toolchain tag (`latest`, `15`, `8.5`, legacy `4.9`). |
+
+<a id="logging-options"></a>
 
 There is one production image; the old `LOG=0` variant was removed on 2026-09-24 and `LOG=0` now stops the build. A trace build (`AUDIO_STATE_TRACE=1` or `ALTSCREEN_PACE_TRACE=1`) compiles the normal hook log out on its own and writes only its compact ledger. Everything else is switched at runtime by one marker file, `/mnt/app/carplay_verbose` or `/tmp/carplay_verbose`:
 
@@ -180,7 +190,13 @@ uninstall cards; see [TT installation](DEPLOY_AND_RELEASE.md#audi-tt-installatio
 `java_patch_mhi2_tt/` overlays the shared `java_patch/` sources, like the CN
 variant: remove entries in `remove.txt`, copy `src/`, apply patches with
 `patch -p1 -F0`, then compile. Output is `build/carplay_hook_mhi2_tt.jar`.
-The TT omits the UpMix sound-menu row and uses the stock maneuver tile; see
+Classes in the TT's MMI-in-cluster skin live in `hmi.evohighmmikombi` instead of
+`hmi.evohigh`; the build renames them. The TT jar gets none of the stock-class
+bytecode patches.
+
+These are off on the TT: wireless CarPlay, the CarPlay settings menu, sound
+profiles and UpMix, console key remapping (the keys stay stock), preset shortcuts
+and the map on the cluster. The TT uses the stock maneuver tile; see
 [TT route guidance](../cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
 
 The native build produces `build/mhi2_tt/libcarplay_iap2_capture.so`. It reuses
@@ -222,14 +238,14 @@ register preservation, stack alignment and continuation through the trampoline.
 
 ## 📊 The renderers
 
-`build_renderers.sh` builds `maneuver_render` and `altscreen_render` in `qnx65-armv7-toolchain:latest` (`:23`).
+`build_renderers.sh` builds `maneuver_render` and `altscreen_render` with the shared QNX toolchain resolver.
 
 - The maneuver scene engine (`maneuver_render/scene/*.cpp`) is C++11 compiled with `-fno-exceptions -fno-rtti` and archived into `build/libmaneuver_scene.a`. If it pulls in any C++ runtime symbol, the build fails (`:61-77`). The top-level binaries are C.
 - `maneuver_render` links stubs for `libscreen`, `libEGL` and `libGLESv2` (`:57-74`).
 - `altscreen_render` links stubs for `libscreen`, `libOmxCore`, `libEGL` and `libGLESv2` (`:82-92`). It uses EGL/GLES because its loader is a GLES2 shader (`loader/prism.c`, `screen_egl_present.c`).
 - Both binaries are checked to be ARM ELF with `emutls = 0` (`:95-102`).
 
-At runtime, `maneuver_render`'s EGL needs `GRAPHICS_ROOT=/proc/boot`. The generation monitor starts every renderer with that variable set and with `LD_PRELOAD` cleared (`deploy/smartphone_integrator/carplay_monitor.sh:93`). See `memory/graphics_root_egl_trap.md` and [Landmines](../LANDMINES.md).
+At runtime, `maneuver_render`'s EGL needs `GRAPHICS_ROOT=/proc/boot`. The generation monitor starts every renderer with that variable set and with `LD_PRELOAD` cleared (`deploy/smartphone_integrator/carplay_monitor.sh:93`). See [Landmines](../LANDMINES.md).
 
 ## ⚡ Determinism note
 
@@ -239,13 +255,17 @@ Provenance: `scripts/build_hook.sh`, `scripts/build_hook_common.sh`, `scripts/bu
 
 ## 🔍 Checking a build beyond the asserts
 
-The asserts gate the hook `.so` only. The Java jar and the cross-process wire are checked by separate scripts, used by every production audit ([Production Audits](PRODUCTION_AUDITS.md)):
+Run `make build` before `make test-release`. The release checks require Bash, ksh or mksh, and the local unpacked P5087, P5092 and K1004 firmware trees. Set `CARPLAY_UNPACKED_ROOT` to their parent if they are outside `../../Tools/mhi2q-qemu/out/unpacked`. Each tree uses `qnx6/MMX2QC/app/10/default/app/`. P5087 also needs `qnx6/MMX2QC/efs-sys/10/default/system/`. The full installer suite can also read flat stock directories from `CARPLAY_ER_DIR` and `CARPLAY_CN_DIR`.
+
+For the MU1316 UI smoke test, pass `INSTALLER=build/install_<stamp>.zip` to `make test-release`. This checks boot, input and screen changes. Phone connection and audio playback still need separate testing. Run `scripts/test_qemu.sh` for the native QNX scenarios. Ordinary `make test` reports skipped firmware checks when local fixtures are unavailable.
+
+The asserts gate the hook `.so` only. The Java jar and the cross-process wire are checked by separate scripts, used by every production audit ([Production Audits](archive/PRODUCTION_AUDITS.md)):
 
 - `scripts/audit_java_stock.sh` rebuilds the jar and checks every reference both ways against the real MU1316 J9 classes (`MU1316-final.jar`, `MU1316-combined.jar`, the firmware `jcl.jar`), never the JDK 8 `rt.jar`. This is what catches a 1.5 API that `-target 1.4` lets through.
 - `scripts/check_local_protocols.py` checks that the Java and C wire constants match (39–41 of them across audits) and that every shipped class is version 48.0.
 - After a Java build, `javap -verbose` on a class should show the real build ID; a literal `@BUILD_ID@` means the generated source was not used.
 
-History: before the Docker image the hook was built by `compile_c.sh` over SSH on a QNX 6.5 SDP VM, and the jar was described as "Java 1.2" but compiled with `-source 8 -target 8`; both are superseded ([Archive and History](../reference/ARCHIVE_AND_HISTORY.md)). The 2026-09-14 baseline audit removed an unused `-lm` from the altScreen link; the later PRISM loader needs libm again, so both renderer links carry `-lm` today (`scripts/build_renderers.sh:74`, `:92`). **[code]**
+History: before the Docker image the hook was built by `compile_c.sh` over SSH on a QNX 6.5 SDP VM, and the jar was described as "Java 1.2" but compiled with `-source 8 -target 8`; both are superseded ([Archive and History](../reference/archive/ARCHIVE_AND_HISTORY.md)). The 2026-09-14 baseline audit removed an unused `-lm` from the altScreen link; the later PRISM loader needs libm again, so both renderer links carry `-lm` today (`scripts/build_renderers.sh:74`, `:92`). **[code]**
 
 ---
 
@@ -257,3 +277,15 @@ Merged originals were removed from the tree after this note absorbed them; they 
 - `HOOK_RELEASE_SAFETY_AUDIT`: origin of the hidden-visibility export allowlist.
 - `FRIDAY_BASELINE_AUDIT_2026_09_14`: the `-lm` removal.
 - `oldREADME`: the pre-Docker build.
+
+## 📚 Documentation checks
+
+Run these from the repository root when changing documentation:
+
+```sh
+python3 scripts/gen_docs_map.py --check
+python3 scripts/check_docs.py
+python3 scripts/test_check_docs.py
+```
+
+If the generated map is stale, update its topic placement and run `python3 scripts/gen_docs_map.py`. The link checker covers the root README and all `docs/` Markdown, including historical sources. It ignores code examples and external websites. Public export also runs it and fails on broken targets/anchors; new documentation and the checker must be deliberately tracked before export, because the snapshot uses `git ls-files`.

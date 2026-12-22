@@ -86,6 +86,21 @@
                                         /* battery (0-100, -1 unknown) and    */
                                         /* charging (0 off/1 charging/2 full, */
                                         /* -1 unknown) from PowerUpdate 0xAE01 */
+#define EVT_PINCH_READY         0x0042  /* sticky binary [u32 BE token]        */
+#define EVT_CURSOR_READY        0x0043  /* sticky binary [u8 0=off 1=ready]    */
+/* 0x0044 reserved (formerly EVT_CURSOR_TARGETS).                              */
+#define EVT_TEL_CALLS           0x0045  /* sticky text: c.n / c.<i>.id|num|    */
+                                        /* name|st|dir (iAP2 0x4155 calls)     */
+#define EVT_VEHICLE_STATUS_SUB  0x0046  /* sticky binary [u8 want_mask]        */
+                                        /* (VEH_WANT_* bits from Start/Stop)   */
+#define EVT_APPLINKS_CATALOG    0x0047  /* sticky text: state, count,          */
+                                        /* p.<name>, a.<i>=cat|hash|bundle|    */
+                                        /* path|name                           */
+#define EVT_APPLINKS_ICON       0x0048  /* text: bundle, hash, path            */
+#define EVT_AUDIO_FORMAT        0x0049  /* sticky binary [u8 fmt]: 0=none,     */
+                                        /* 1=2.0, 2=5.1, 3=5.1.2               */
+#define EVT_DESTINATION         0x004A  /* non-sticky text: uid, name, lat,    */
+                                        /* lon (iAP2 0x10DB DestinationInfo)   */
 
 /* ============================================================
  * Command types (Java -> Hook)
@@ -106,12 +121,7 @@
                                         /* binary [u8 mode][i32 LE status]     */
                                         /* status 0 = phone applied it, else   */
                                         /* OSStatus/send error                 */
-/* More MHI3-ported session commands (Java→hook), all via AirPlayReceiverSessionSendCommand. */
-/* 0x0113 remains reserved (zoom uses the deployed 0x0110 ABI). */
-#define CMD_ALT_APPEARANCE      0x0114  /* binary [u8 target][u8 mode][u8 set] */
-                                        /* target 0=ui 1=map; day/night sync   */
-#define CMD_ALT_UICTX           0x0115  /* payload = UTF-8 url string — deep-  */
-                                        /* link cluster UI context             */
+/* 0x0113..0x0115 remain reserved (zoom uses the deployed 0x0110 ABI). */
 #define CMD_ALT_RGI             0x0116  /* binary [u8 0=off 1=on] — Java's     */
                                         /* confirmed RGI presentation; hook    */
                                         /* picks the Maps cluster URL (showUI) */
@@ -128,12 +138,25 @@
                                         /* Speed at most 10 Hz, slow fields on */
                                         /* change. Hook: $PASCD (0xFFFB) and   */
                                         /* VehicleStatusUpdate (0xA101).       */
-#define CMD_UPMIX               0x0119  /* binary [u8 level 0 off 1 moderate 2  */
-                                        /* normal 3 full 4 aggressive], the    */
-                                        /* MMI "CarPlay UpMix" row (Java keeps */
-                                        /* it; boot value via /tmp file)       */
+#define CMD_UPMIX               0x0119  /* binary [u8 level 0 off 1 normal     */
+                                        /* 2 intense], the MMI "UpMix" row     */
+                                        /* (replayed on CarplayBus connect)    */
+#define CMD_SPATIAL             0x011A  /* binary [u8 enable]: 0=off (2.0),    */
+                                        /* 1=on (5.1 or 5.1.2 on amp_512)      */
+                                        /* (replayed on CarplayBus connect)    */
+#define CMD_ALT_CFG             0x011B  /* binary [u8 altscreen 0/1][u8 url_mode 0/1][u8 layout 0=left 1=center 2=right][u8 map_view 0/1][u8 scale 0..2] */
+#define CMD_PINCH_INPUT         0x011C  /* binary [u32 BE tok][u8 op][4*u16 LE] */
+#define CMD_CURSOR_STATE        0x011D  /* binary [u8 flags][u16 LE x][u16 LE y] */
+                                        /* [u8 alpha][4B rsvd=0] = 10 B          */
+#define CMD_AUDIO_CFG           0x011E  /* binary [u8 h20 0/1][u8 h51 0/1]     */
+                                        /* optional ext (9 B): [u8 hbm512 0/1] */
+                                        /* [s8 c20 r20 c51 r51 c512 r512 dB]   */
+                                        /* 11 B adds [u8 cm51][u8 cm512] 0/1  */
+#define CMD_APPLINKS_REFRESH    0x011F  /* [u8 mode=1] or ASCII bundleID icon  */
+#define CMD_AUDIO_TYPE_ACK      0x0120  /* binary [u8 dsiAudioType]: Java      */
+                                        /* responseUpdateMainAudioType ACK     */
 /* NOTE: dispatchable inbound types must be < MAX_TYPES in bus.c (grown to      */
-/* cover this 0x11x block).                                                     */
+/* cover this 0x11x..0x12x block).                                              */
 
 /* ============================================================
  * Classification helpers (header range checks, optional)

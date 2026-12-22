@@ -1,7 +1,7 @@
 /* scene_clusters.c — StageClusters of tools/stereo-upmix-render/scene_upmix.py in C (variant J).
  *
  * Slow pan clustering: the rear stage is a small set of PLACES (13.2 item 2). Float32 only, no
- * allocation, no dependency on the rest of the hook beyond scene_engine_math.c. The Python's
+ * allocation, no libm beyond expf/sqrtf/fabsf, no dependency on the rest of the hook. The Python's
  * order of operations is kept wherever a rounding could cross one of its thresholds; the Python's
  * unbounded lists (clusters, song memory) are the fixed arrays of scene_engine.h, see the two
  * ponytail notes for what happens when they are full. */
@@ -11,7 +11,24 @@
 #include "scene_clusters.h"
 #include "scene_simd.h"
 
-/* ----------------------------------------------------------------------------- local helpers */
+/* ----------------------------------------------------------------------------- local helpers
+ * Copies of the Python helpers (scene_engine.c has scene_smoothstep/scene_ema_alpha; this file
+ * stays linkable on its own, so it carries its own four-line versions). */
+static float smoothstep_f(float x, float lo, float hi)
+{
+    float d = hi - lo;
+    float t = (x - lo) / (d > 1e-9f ? d : 1e-9f);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static float ema_alpha_f(float tau_ms, int hop)
+{
+    if (tau_ms <= 0.0f) return 1.0f;
+    return 1.0f - expf(-(float)hop / (float)SCENE_SR / (tau_ms / 1000.0f));
+}
+
 static float sign_f(float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); }
 
 /* np.linspace(-1, 1, 22): edges[i] = i * (2/21) + (-1), the last one exactly the stop value */
@@ -36,14 +53,49 @@ static int hist_bin(float v)
 
 /* ----------------------------------------------------------------------------- song memory
  * _remember / _remembered: places admitted earlier in this song (re-admitted after admit_s*(1-boost)) */
-static void remember(struct scene_clusters *c, float centre)
+static struct scene_signature signature(const struct scene_clusters *c, float centre)
+{
+    struct scene_signature sound = {0};
+    struct scene_observation sum = {0};
+    const int bin = hist_bin(centre);
+    for (int i = bin - 1; i <= bin + 1; i++) {
+        if (i < 0 || i >= SCENE_HIST_BINS) continue;
+        const struct scene_observation *o = &c->observation[i];
+        sum.power += o->power;
+        sum.octave_sum += o->octave_sum;
+        sum.octave_sq_sum += o->octave_sq_sum;
+        sum.falling += o->falling;
+    }
+    if (sum.power <= 1e-12f || c->silent) return sound;
+    sound.centroid = sum.octave_sum / sum.power;
+    const float variance = sum.octave_sq_sum / sum.power - sound.centroid * sound.centroid;
+    sound.spread = sqrtf(variance > 0.0f ? variance : 0.0f);
+    sound.decay = sum.falling / sum.power;
+    sound.valid = 1;
+    return sound;
+}
+
+static void remember(struct scene_clusters *c, float centre, int observe)
 {
     int i, s;
     for (i = 0; i < c->n_memory; i++) {
         struct scene_memory *m = &c->memory[i];
         if (fabsf(m->centre - centre) < 0.15f) {
+            if (c->song_s - m->last_s > c->cfg.memory_s) m->sound.valid = 0;
             m->centre += 0.1f * (centre - m->centre);
             m->last_s = c->song_s;
+            if (observe) {
+                const struct scene_signature fresh = signature(c, centre);
+                if (fresh.valid) {
+                    if (!m->sound.valid) m->sound = fresh;
+                    else {
+                        /* About 1.5 s across active picks; allow notes and articulation to vary. */
+                        m->sound.centroid += 0.2f * (fresh.centroid - m->sound.centroid);
+                        m->sound.spread += 0.2f * (fresh.spread - m->sound.spread);
+                        m->sound.decay += 0.2f * (fresh.decay - m->sound.decay);
+                    }
+                }
+            }
             return;
         }
     }
@@ -57,17 +109,28 @@ static void remember(struct scene_clusters *c, float centre)
         for (i = 1; i < SCENE_MEMORY_MAX; i++)
             if (c->memory[i].last_s < c->memory[s].last_s) s = i;
     }
+    c->memory[s].sound = observe ? signature(c, centre) : (struct scene_signature){0};
     c->memory[s].centre = centre;
     c->memory[s].last_s = c->song_s;
 }
 
-static int remembered(const struct scene_clusters *c, float centre)
+static float return_credit(const struct scene_clusters *c, float centre, int match_sound)
 {
-    int i;
-    for (i = 0; i < c->n_memory; i++)
-        if (fabsf(c->memory[i].centre - centre) < 0.15f && c->song_s - c->memory[i].last_s <= c->cfg.memory_s)
-            return 1;
-    return 0;
+    for (int i = 0; i < c->n_memory; i++) {
+        const struct scene_memory *m = &c->memory[i];
+        if (fabsf(m->centre - centre) >= 0.15f || c->song_s - m->last_s > c->cfg.memory_s)
+            continue;
+        if (!match_sound) return 1.0f;
+        const struct scene_signature now = signature(c, centre);
+        if (!now.valid || !m->sound.valid) return 0.0f;
+        /* A shifted note may move the centroid. Spectral width and fractional
+         * energy decay per hop supply independent evidence about articulation. */
+        const float centroid = smoothstep_f(fabsf(now.centroid - m->sound.centroid), 0.50f, 1.10f);
+        const float spread = smoothstep_f(fabsf(now.spread - m->sound.spread), 0.28f, 0.75f);
+        const float decay = smoothstep_f(fabsf(now.decay - m->sound.decay), 0.009f, 0.022f);
+        return (1.0f - centroid) * (1.0f - spread) * (1.0f - decay);
+    }
+    return 0.0f;
 }
 
 /* ----------------------------------------------------------------------------- _shadow
@@ -107,7 +170,7 @@ static int peak_less(const struct peak *a, const struct peak *b)
     return a->sig < b->sig;
 }
 
-static void pick(struct scene_clusters *c)
+static void pick(struct scene_clusters *c, int match_sound)
 {
     const struct scene_config *cfg = &c->cfg;
     struct peak peaks[SCENE_HIST_BINS], chosen[SCENE_HIST_BINS], pend[SCENE_HIST_BINS];
@@ -188,6 +251,11 @@ static void pick(struct scene_clusters *c)
             k->mass = mass;
             thr = k->admitted ? cfg->drop_mass : cfg->admit_mass;
             k->present = mass >= thr;
+            /* The first pick can fall a few milliseconds after the onset. Judge
+             * the envelope once, after a whole uninterrupted pick interval. */
+            if (k->check_return && match_sound && k->present)
+                k->seen_s += cfg->admit_s * cfg->memory_boost * return_credit(c, cen, 1);
+            k->check_return = 0;
             if (k->present) {
                 k->absent_s = 0.0f;
                 k->seen_s += c->dt_pick;
@@ -199,11 +267,12 @@ static void pick(struct scene_clusters *c)
             /* a new cluster counts as matched in its own pick (its dwell starts now); Python appends it
              * here, which a later peak of this pick can neither match nor see, so it is added below */
             pend[npend] = chosen[i];
-            pend_seen0[npend++] = c->dt_pick + (remembered(c, cen) ? cfg->admit_s * cfg->memory_boost : 0.0f);
+            pend_seen0[npend++] = c->dt_pick + (match_sound ? 0.0f : cfg->admit_s * cfg->memory_boost * return_credit(c, cen, 0));
         }
     }
     for (i = 0; i < c->n; i++) {
         if (matched[i]) continue;
+        c->c[i].check_return = 0;
         c->c[i].absent_s += c->dt_pick;
         if (!c->c[i].admitted) c->c[i].seen_s = 0.0f;
     }
@@ -230,6 +299,7 @@ static void pick(struct scene_clusters *c)
         k = &c->c[slot];
         k->centre = pend[i].cen; k->sigma = pend[i].sig; k->mass = pend[i].mass; k->seen_s = pend_seen0[i];
         k->absent_s = 0.0f; k->gain = 0.0f; k->admitted = 0; k->present = 1; k->dying = 0;
+        k->check_return = match_sound;
         matched[slot] = 1;
     }
     /* merge: a younger cluster within 0.15 of an older one fades out (no one-pick step);
@@ -265,36 +335,68 @@ void scene_clusters_init(struct scene_clusters *c, const struct scene_config *cf
     c->frame_s = frame_s;
     for (i = 0; i < SCENE_HIST_BINS; i++)              /* 0.5 * (edges[:-1] + edges[1:]) */
         c->centres_h[i] = 0.5f * (hist_edge(i) + hist_edge(i + 1));
-    c->a_hist = scene_ema_alpha(cfg->hist_tau_s * 1000.0f, cfg->hop);
+    c->a_hist = ema_alpha_f(cfg->hist_tau_s * 1000.0f, cfg->hop);
     /* Python round() is half-even; +0.5 truncation differs only at an exact .5 (0.34 s / 5.33 ms = 63.75) */
     c->pick_every = (int)(cfg->pick_every_s / frame_s + 0.5f);
     if (c->pick_every < 1) c->pick_every = 1;
     c->dt_pick = (float)c->pick_every * frame_s;
-    c->a_centre = scene_ema_alpha(cfg->centre_tau_s * 1000.0f, cfg->hop * c->pick_every);   /* per PICK */
+    c->a_centre = ema_alpha_f(cfg->centre_tau_s * 1000.0f, cfg->hop * c->pick_every);   /* per PICK */
     /* tot_ref: slow maximum of the eligible primary power: silence = 30 dB below it (no peaks, places go absent) */
 }
 
 void scene_clusters_update(struct scene_clusters *c, const float *p, const float *ps, const int *ok, int G)
+{
+    scene_clusters_update_profile(c, p, ps, ok, G, NULL);
+}
+
+void scene_clusters_update_profile(struct scene_clusters *c, const float *p, const float *ps, const int *ok,
+                                   int G, const float *octave)
 {
     const struct scene_config *cfg = &c->cfg;
     float h[SCENE_HIST_BINS], tot = 0.0f, decayed;
     const float dt = c->frame_s;
     int g, i, j;
 
+    if (c->profile_active != (octave != NULL)) {
+        /* No envelope differences across a level switch and no signatures
+         * inherited from a period when only pan was being tracked. */
+        c->profile_active = octave != NULL;
+        memset(c->previous_power, 0, sizeof c->previous_power);
+        memset(c->observation, 0, sizeof c->observation);
+        for (i = 0; i < c->n_memory; i++) c->memory[i].sound.valid = 0;
+        for (i = 0; i < c->n; i++) c->c[i].check_return = 0;
+    }
     memset(h, 0, sizeof h);
     for (g = 0; g < G; g++) {
         if (!ok[g]) continue;
         i = hist_bin(p[g]);
-        if (i >= 0) h[i] += ps[g];
+        if (i >= 0) {
+            h[i] += ps[g];
+            if (octave) {
+                const float moment = ps[g] * octave[g];
+                c->observation[i].octave_sum += moment;
+                c->observation[i].octave_sq_sum += moment * octave[g];
+            }
+        }
         tot += ps[g];
     }
     for (i = 0; i < SCENE_HIST_BINS; i++) c->hist[i] += c->a_hist * (h[i] - c->hist[i]);
+    if (octave) {
+        for (i = 0; i < SCENE_HIST_BINS; i++) {
+            struct scene_observation *o = &c->observation[i];
+            const float fall = c->previous_power[i] - h[i];
+            o->power += h[i];
+            if (fall > 0.0f) o->falling += fall;
+            c->previous_power[i] = h[i];
+        }
+    }
     decayed = c->tot_ref * (1.0f - c->frame_s / 60.0f);
     c->tot_ref = tot > decayed ? tot : decayed;
     c->silent = tot < 1e-3f * c->tot_ref;
     c->frame += 1;
     c->song_s += dt;
-    if (c->frame % c->pick_every == 0) pick(c);
+    const int at_pick = c->frame % c->pick_every == 0;
+    if (at_pick) pick(c, octave != NULL);
     for (i = 0; i < c->n; i++) {
         struct scene_place *k = &c->c[i];
         float target, step;
@@ -303,7 +405,7 @@ void scene_clusters_update(struct scene_clusters *c, const float *p, const float
             if (shadow(c, i)) k->dying = 1;            /* the same instrument seen through shared cells: not a new place */
             else k->admitted = 1;
         }
-        if (k->admitted && !k->dying && k->present) remember(c, k->centre);
+        if (k->admitted && !k->dying && k->present) remember(c, k->centre, octave && at_pick);
         alive = k->admitted && !k->dying && k->absent_s < cfg->drop_s;
         target = alive ? 1.0f : 0.0f;
         step = target > k->gain ? dt / cfg->ramp_s : dt / 1.5f;
@@ -311,6 +413,7 @@ void scene_clusters_update(struct scene_clusters *c, const float *p, const float
         if (k->gain < 0.0f) k->gain = 0.0f;
         if (k->gain > 1.0f) k->gain = 1.0f;
     }
+    if (at_pick) memset(c->observation, 0, sizeof c->observation);
     for (i = 0, j = 0; i < c->n; i++) {
         const struct scene_place *k = &c->c[i];
         if (k->gain <= 0.0f && (k->dying || k->absent_s >= cfg->drop_s)) continue;
@@ -334,8 +437,8 @@ void scene_clusters_membership(struct scene_clusters *c, const float *p_slow, co
         const struct scene_place *k = &c->c[j];
         if (k->gain <= 0.0f) continue;
         den2[nl] = 2.0f * (k->sigma * k->sigma);
-        qk[nl] = sign_f(k->centre) * (0.78f + 0.17f * scene_smoothstep(fabsf(k->centre), 0.05f, 0.92f));
-        ak[nl] = scene_smoothstep(fabsf(k->centre), cfg->min_abs_pan, 0.45f);
+        qk[nl] = sign_f(k->centre) * (0.78f + 0.17f * smoothstep_f(fabsf(k->centre), 0.05f, 0.92f));
+        ak[nl] = smoothstep_f(fabsf(k->centre), cfg->min_abs_pan, 0.45f);
         live[nl++] = j;
     }
     for (i = 0; i < n; i += 4) {
@@ -378,6 +481,8 @@ void scene_clusters_reset(struct scene_clusters *c)
     int i;
     for (i = 0; i < c->n; i++) c->c[i].dying = 1;      /* every place fades out over 1.5 s (the dying ramp) */
     memset(c->hist, 0, sizeof c->hist);
+    memset(c->observation, 0, sizeof c->observation);
+    memset(c->previous_power, 0, sizeof c->previous_power);
     c->n_memory = 0;
     c->song_s = 0.0f;
 }

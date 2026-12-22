@@ -7,11 +7,11 @@
  * Timing.  The SCENE backend (stereo_upmix.c spa_scene_process) hands the net its 512 newest stereo frames
  * at every mask control boundary (pushed = 256 + 512 k) and, at the same boundary before submitting,
  * installs the newest completed row through scene_engine_set_mask().  The row of control k is therefore
- * applied from boundary k+1 on: ONE CONTROL (512 frames, 10.7 ms) after the Python's own timing
- * (stereo_upmix.h SPA_SCENE_MASK_PREFILL_FRAMES), plus one more control for every 10.7 ms the net needs
- * beyond its period.  The engine's instrument smoother (inst_attack_ms 300) makes a control of lateness
- * inaudible.  The net never runs on the audio thread: tools and tests use this worker too, without a
- * thread (SPA_SCENE_MASK_WORKER_NO_THREAD, stepped by the caller).
+ * applied from boundary k+1 on: ONE CONTROL (512 frames, 10.7 ms) later than the synchronous path, which
+ * installs it at boundary k (stereo_upmix.h SPA_SCENE_MASK_PREFILL_FRAMES), plus one more control for every
+ * 10.7 ms the net needs beyond its period.  The engine's instrument smoother (inst_attack_ms 300) makes a
+ * control of lateness inaudible; the synchronous path stays selectable (no provider: tools, tests, the unit
+ * with AUDIO_SCENE_MASK_SYNC=1) and is the reference the port tests check.
  *
  * Slower than realtime.  One job is in flight and one may wait; a submit while both slots are full is
  * refused (busy++) and its 512 frames never reach the net, which then sees a splice in its 2048-sample
@@ -27,6 +27,7 @@
 #include <stdint.h>
 
 #include "scene_mask.h"
+#include "scene_voc.h"
 
 /* What the audio thread takes from a completed control: the two 257-bin rows and the raw LFE V2
  * posteriors (spa_scene_mask_lfe_posteriors below; the backend smooths them). */
@@ -36,6 +37,18 @@ struct spa_scene_mask_row {
     float prot[SMASK_BINS];
     float lfe_bass;
     float lfe_drum;
+    float voc[SMASK_BINS];     /* the vocal posterior (post[0]): the centre (scene_engine_set_vocal) */
+    /* the centre move's section gate (scene_engine_set_vocal): the "other" posterior (post[3]) and
+     * post[0..3] summed.  A provider that leaves own at 0 keeps the ownership sum under the gate's
+     * threshold: the gate is inert, the move is as without the rows. */
+    float other[SMASK_BINS];
+    float own[SMASK_BINS];
+    /* Original frozen trunk net-c vocal row and ownership sum at the same timestamp/sequence
+     * when a split vocal net (scene_voc) produced voc[].  clear_512 keeps slow gate & voc_band
+     * on trunk_voc/trunk_own while driving C transfer, H, and confirmed early reopen from voc[]. */
+    float trunk_voc[SMASK_BINS];
+    float trunk_own[SMASK_BINS];
+    uint8_t has_trunk_voc;
 };
 
 /* The backend's view of a mask source (stereo_upmix.h spa_stereo_upmix_config.scene_mask_provider).
@@ -71,17 +84,25 @@ struct spa_scene_mask_worker_stats {
     uint32_t stale_discarded;  /* jobs or rows of a generation the audio thread had already left */
     uint32_t superseded;       /* completed rows dropped because a newer one was ready at the same receive */
     uint32_t resets;
+    uint32_t discontinuities;  /* sequence gaps caught on the worker (GRU/history cleanly reset) */
 };
 
-/* Fields are public so the hook can embed the complete object (the net is 215 KB) without a heap
+/* Fields are public so the hook can embed the complete object (the net is 193 KB) without a heap
  * allocation.  Callers must treat every field except provider as private. */
+enum { SPA_SMW_RESULT_SLOTS = 4 };
+
 struct spa_scene_mask_worker {
     pthread_t _thread;
+    pthread_mutex_t _wake_lock;
+    pthread_cond_t _wake_cond;
     struct scene_mask _net;             /* the worker thread's instance; the audio thread never touches it */
+    struct scene_voc *_voc;             /* the single split net, or NULL for plain net c */
+    float _voc_row[SMASK_BINS];
     struct spa_scene_mask_provider provider;
     struct spa_scene_mask_job _jobs[2];
-    struct spa_scene_mask_result _results[2];
+    struct spa_scene_mask_result _results[SPA_SMW_RESULT_SLOTS];
     uint32_t _active_generation;        /* worker thread only */
+    uint32_t _last_sequence;            /* worker thread only: detects dropped/skipped controls */
     volatile uint32_t _stop;
     volatile uint32_t _started;
     volatile uint32_t _requested_generation;
@@ -95,7 +116,9 @@ struct spa_scene_mask_worker {
     volatile uint32_t _stale_discarded;
     volatile uint32_t _superseded;
     volatile uint32_t _resets;
+    volatile uint32_t _discontinuities;
     int _priority;
+    int _use_monotonic;
 };
 
 /* No thread: the caller drives spa_scene_mask_worker_step() itself (deterministic tests, the bench). */
@@ -107,6 +130,12 @@ struct spa_scene_mask_worker {
 int  spa_scene_mask_worker_start(struct spa_scene_mask_worker *worker,
                                  const struct scene_mask_weights *blob,
                                  uint32_t initial_generation, int priority);
+/* The same with the vocal net: an initialised instance, caller owned, outliving the worker; NULL = none.
+ * The worker runs ONLY this net when present (shared FFT and frozen trunk),
+ * every job. Its rear/LFE and vocal outputs all describe t-K; reset clears every delay line. */
+int  spa_scene_mask_worker_start_voc(struct spa_scene_mask_worker *worker,
+                                     const struct scene_mask_weights *blob, struct scene_voc *voc,
+                                     uint32_t initial_generation, int priority);
 void spa_scene_mask_worker_stop(struct spa_scene_mask_worker *worker);
 const struct spa_scene_mask_provider *spa_scene_mask_worker_provider(struct spa_scene_mask_worker *worker);
 void spa_scene_mask_worker_get_stats(const struct spa_scene_mask_worker *worker,

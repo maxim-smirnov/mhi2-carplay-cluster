@@ -33,17 +33,23 @@
 #include "../framework/logging.h"
 #include "../framework/bus.h"
 #include "altscreen_hook.h"
+#include "maps_profile.h"
 #include "altscreen_av.h"
 #include "../../common/alt_timing_stats.h"
 #include "avcc_config.h"
 #include "command_policy.h"
+#include "receiver_io.h"
 #include "../../common/alt_monotonic_condition.h"
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef __QNX__
+#include "receiver_runtime.h"
+#endif
+#ifdef CARPLAY_WIRELESS_ALT
 #include "../wireless/media.h"
 #include "../wireless/paired_screen_crypto.h"
 #endif
 #if ENABLE_LOGGING || ENABLE_ALTSCREEN_PACE_TRACE
 #include "pace_trace.h"
+#include "sender_telemetry.h"
 #endif
 
 #include <unistd.h>
@@ -51,13 +57,14 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdlib.h>   /* realloc/free (self-contained receiver) */
-#include <errno.h>    /* EINTR/EAGAIN in read_exact */
+#include <errno.h>
 #include <string.h>   /* memcpy */
-#include <poll.h>     /* poll() in read_exact — wait for data + honor teardown stop */
+#include <poll.h>
 #include <stdio.h>    /* snprintf for avcC diagnostics */
 #include <sys/time.h> /* rate-limit key-frame recovery without frame-rate assumptions */
 #include <fcntl.h>    /* explicit O_NONBLOCK on accepted stream socket */
 #include <time.h>     /* clock_gettime + timespec for the bounded alt_setup close-wait (R2) */
+#include <sys/socket.h>
 
 DEFINE_LOG_MODULE(altscreen);
 
@@ -65,22 +72,25 @@ DEFINE_LOG_MODULE(altscreen);
 
 /* ── libairplay CFLite builders (resolved lazily; all are dio imports) ─────────── */
 typedef void *(*cf_str_t)(void *, const char *, unsigned);          /* CFStringCreateWithCString */
-typedef void *(*cf_arrm_t)(void *, long, const void *);             /* CFArrayCreateMutable       */
-typedef int   (*cf_arrappc_t)(void *, const char *, int);          /* CFArrayAppendCString(arr,str,len=-1) */
-typedef void  (*cf_arrapp_t)(void *, const void *);                /* CFArrayAppendValue         */
+typedef void *(*cf_arrm_t)(void *, int, const void *);              /* CFArrayCreateMutable       */
+typedef int   (*cf_arrappc_t)(void *, const char *, size_t);        /* CFArrayAppendCString(arr,str,len=SIZE_MAX) */
+typedef void  (*cf_arrapp_t)(void *, const void *);                 /* CFArrayAppendValue         */
 typedef int   (*cf_arrappi64_t)(void *, int64_t);                   /* CFArrayAppendInt64         */
-typedef void *(*cf_ret_t)(void *);                                 /* CFRetain                   */
-typedef void  (*cf_rel_t)(void *);                                 /* CFRelease                  */
-typedef void  (*cf_dictset_t)(void *, const void *, const void *); /* CFDictionarySetValue       */
-typedef void *(*cf_dictm_t)(void *, long, const void *, const void *); /* CFDictionaryCreateMutable */
-typedef int   (*cf_dictseti_t)(void *, const void *, int64_t);     /* CFDictionarySetInt64 -> OSStatus */
-typedef int64_t (*fn_cfdict_geti64_t)(void *, const void *, void *); /* CFDictionaryGetInt64      */
-typedef int64_t (*fn_cf_geti64_t)(void *, void *);                  /* CFGetInt64                 */
+typedef void *(*cf_ret_t)(void *);                                  /* CFRetain                   */
+typedef void  (*cf_rel_t)(void *);                                  /* CFRelease                  */
+typedef void  (*cf_dictset_t)(void *, const void *, const void *);  /* CFDictionarySetValue       */
+typedef void *(*cf_dictm_t)(void *, int, const void *, const void *); /* CFDictionaryCreateMutable */
+typedef int   (*cf_dictseti_t)(void *, const void *, int64_t);      /* CFDictionarySetInt64 -> OSStatus */
+typedef int64_t (*fn_cfdict_geti64_t)(void *, const void *, int32_t *); /* CFDictionaryGetInt64  */
+typedef int64_t (*fn_cf_geti64_t)(void *, int32_t *);               /* CFGetInt64                 */
 typedef void *(*fn_cfdict_getval_t)(void *, const void *);          /* CFDictionaryGetValue       */
+typedef uint32_t (*fn_cf_typeof_t)(const void *);                   /* CFGetTypeID                */
+typedef uint32_t (*fn_cf_typeid_t)(void);                           /* CF*GetTypeID               */
+typedef uint8_t (*fn_cf_getcstr_t)(const void *, char *, int, uint32_t); /* CFStringGetCString    */
 /* AirPlayReceiverSessionScreen_CopyDisplaysInfo(screenSession, outErr) — 280 ref
  * ignores the session arg ((void)inSession) and builds the MAIN display dict via
  * ScreenCopyMain(); we pass NULL. */
-typedef void *(*fn_copydisp_t)(void *, void *);
+typedef void *(*fn_copydisp_t)(void *, int32_t *);
 
 static cf_str_t     cf_str;
 static cf_arrm_t    cf_arrm;
@@ -96,9 +106,17 @@ static fn_cfdict_geti64_t cf_geti64;
 static fn_cf_geti64_t cf_geti64_value;
 static fn_copydisp_t fn_copydisp;
 static fn_cfdict_getval_t cf_getval;   /* resolved in alt_resolve(); used by main_disp_modernize */
+static fn_cf_typeof_t cf_typeof;
+static fn_cf_typeid_t cf_arrtype;
+static fn_cf_typeid_t cf_strtype;
+static fn_cf_typeid_t cf_dicttype;
+static fn_cf_getcstr_t cf_getcstr;
 static const void  *arr_cb;          /* array callbacks constant (CFLite)            */
 static const void  *dict_keycb;      /* dictionary key callbacks constant            */
 static const void  *dict_valcb;      /* dictionary value callbacks constant          */
+static const void  *cf_bool_true;    /* kCFLBooleanTrue singleton ref (dereferenced) */
+static const void  *cf_bool_false;   /* kCFLBooleanFalse singleton ref (dereferenced)*/
+static int          cf_bool_fallback_warned;
 static int          cf_ok = -1;      /* extendedFeatures (#1a) builders ready         */
 static int          disp_ok = -1;    /* displays (#1b) builders ready                 */
 static pthread_mutex_t cf_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -109,17 +127,33 @@ static pthread_mutex_t advert_lock = PTHREAD_MUTEX_INITIALIZER;
 static void           *g_advert_session;
 static void           *g_advert_displays;
 static void           *g_advert_features;
+static void           *g_advert_suggest_urls;
 static int             g_advert_ready;
 static int             g_advert_published;
+static int             g_advert_zone_mode;
+static int             g_advert_map_view;
+static int             g_advert_scale;
 static uint32_t        g_advert_sequence;
 /* Seeded from stock /info's nightMode, then updated by the
  * dio->libairplay AirPlayReceiverSessionSetNightMode boundary call.  The /info
  * value is dio's startInNightMode byte, written only at startService and never by
  * requestNightMode (dio 0x167ccc): once dio has set the mode for a session, that
- * session's later /info must not overwrite it (issue #40: main day, cluster night). */
-static volatile int g_alt_night_mode;
-static void *volatile g_alt_night_dio_session;
+ * session's later /info must not overwrite it (issue #40: main day, cluster night).
+ * All three fields are guarded by advert_lock (leaf among altscreen locks; never
+ * acquire alt_lock, cf_lock, or g_alt_cmd_lock while holding it). */
+static int      g_alt_night_mode;
+static void    *g_alt_night_dio_session;
+static uint64_t g_alt_night_seq = 1;
 static void advert_apply_night_locked(int night);
+static int  alt_night_mode_snapshot(uint64_t *seq_out);
+static int  alt_night_mode_get(void);
+static int  alt_night_sync(uint32_t gen, const char *reason);
+static int alt_zone_mode_get(void);
+static const char *alt_cluster_url(void);
+static const char *alt_cluster_url_for_mode(int mode);
+static int alt_show_ui_for_mode(uint32_t gen, int mode, const char *reason);
+static uint32_t g_alt_shown_ui_gen;
+static const char *g_alt_shown_ui_url;
 
 /* the CFLite array-callbacks constant has moved names across builds; try both */
 static const void *resolve_arr_cb(void)
@@ -162,9 +196,35 @@ static int cf_init(void)
         cf_geti64  = (fn_cfdict_geti64_t)dlsym(RTLD_DEFAULT, "CFDictionaryGetInt64");
         cf_geti64_value = (fn_cf_geti64_t)dlsym(RTLD_DEFAULT, "CFGetInt64");
         fn_copydisp= (fn_copydisp_t)dlsym(RTLD_DEFAULT, "AirPlayReceiverSessionScreen_CopyDisplaysInfo");
+        cf_typeof  = (fn_cf_typeof_t) dlsym(RTLD_DEFAULT, "CFGetTypeID");
+        cf_arrtype = (fn_cf_typeid_t) dlsym(RTLD_DEFAULT, "CFArrayGetTypeID");
+        cf_strtype = (fn_cf_typeid_t) dlsym(RTLD_DEFAULT, "CFStringGetTypeID");
+        cf_dicttype= (fn_cf_typeid_t) dlsym(RTLD_DEFAULT, "CFDictionaryGetTypeID");
+        cf_getcstr = (fn_cf_getcstr_t)dlsym(RTLD_DEFAULT, "CFStringGetCString");
         arr_cb     = resolve_arr_cb();
         dict_keycb = dlsym(RTLD_DEFAULT, "kCFLDictionaryKeyCallBacksCFLTypes");
         dict_valcb = dlsym(RTLD_DEFAULT, "kCFLDictionaryValueCallBacksCFLTypes");
+        {
+            /* libairplay.so exports kCFLBooleanTrue/False as CFLBooleanRef pointers
+             * (same indirection as kCFBooleanTrue/False; see audio_hook.c).  Resolve
+             * as a matched pair so CFLite and CF singletons are never mixed. */
+            const void * const *bt = (const void * const *)dlsym(RTLD_DEFAULT, "kCFLBooleanTrue");
+            const void * const *bf = (const void * const *)dlsym(RTLD_DEFAULT, "kCFLBooleanFalse");
+            if (bt && bf && *bt && *bf) {
+                cf_bool_true  = *bt;
+                cf_bool_false = *bf;
+            } else {
+                bt = (const void * const *)dlsym(RTLD_DEFAULT, "kCFBooleanTrue");
+                bf = (const void * const *)dlsym(RTLD_DEFAULT, "kCFBooleanFalse");
+                if (bt && bf && *bt && *bf) {
+                    cf_bool_true  = *bt;
+                    cf_bool_false = *bf;
+                } else {
+                    cf_bool_true  = NULL;
+                    cf_bool_false = NULL;
+                }
+            }
+        }
         /* #1a needs: a mutable array + a way to add the implemented feature keys + CFStringCreate (the
          * /info key) + CFDictionarySetValue (add the key to the returned dict). */
         cf_ok = (arr_cb && cf_arrm && (cf_arrappc || (cf_str && cf_arrapp)) &&
@@ -175,9 +235,9 @@ static int cf_init(void)
          * builder.  If any is missing we still advertise extendedFeatures (#1a). */
         disp_ok = (cf_ok && cf_dictm && cf_dictseti && cf_arrapp && cf_dictset && cf_str &&
                    dict_keycb && dict_valcb && fn_copydisp) ? 1 : 0;
-        LOG_INFO(LOG_MODULE, "cf_init ok=%d disp_ok=%d dictm=%p seti=%p copydisp=%p keycb=%p valcb=%p",
+        LOG_INFO(LOG_MODULE, "cf_init ok=%d disp_ok=%d dictm=%p seti=%p copydisp=%p keycb=%p valcb=%p bt=%p bf=%p",
                  cf_ok, disp_ok, (void*)cf_dictm, (void*)cf_dictseti, (void*)fn_copydisp,
-                 dict_keycb, dict_valcb);
+                 dict_keycb, dict_valcb, cf_bool_true, cf_bool_false);
     }
     pthread_mutex_unlock(&cf_lock);
     return cf_ok;
@@ -192,8 +252,8 @@ static void *build_extfeatures(void)
     void *arr = cf_arrm(0, 2, arr_cb);
     if (!arr) return 0;
     if (cf_arrappc) {
-        if (cf_arrappc(arr, "altScreen", -1) != 0 ||
-            cf_arrappc(arr, "viewAreas", -1) != 0) {
+        if (cf_arrappc(arr, "altScreen", SIZE_MAX) != 0 ||
+            cf_arrappc(arr, "viewAreas", SIZE_MAX) != 0) {
             if (cf_rel) cf_rel(arr);
             return 0;
         }
@@ -206,6 +266,40 @@ static void *build_extfeatures(void)
         if (!s) { if (cf_rel) cf_rel(arr); return 0; }
         cf_arrapp(arr, s);
         if (cf_rel) cf_rel(s);
+    }
+    return arr;
+}
+
+/* Build the top-level /info altScreenSuggestUIURLs array so CarKit's
+ * CARHandleSuggestUI filter (CarKit.mm:3945-4009) intersects the app's
+ * suggested cluster URLs instead of returning an empty urls:[] list. */
+static void *build_suggest_urls(void)
+{
+    static const char *const urls[] = {
+        "maps:/car/instrumentcluster",
+        "maps:/car/instrumentcluster/map",
+        "maps:/car/instrumentcluster/instructioncard",
+        "maps:/",
+        NULL
+    };
+    void *arr = cf_arrm(0, 4, arr_cb);
+    int i;
+    if (!arr) return 0;
+    for (i = 0; urls[i]; ++i) {
+        if (cf_arrappc) {
+            if (cf_arrappc(arr, urls[i], SIZE_MAX) != 0) {
+                if (cf_rel) cf_rel(arr);
+                return 0;
+            }
+        } else {
+            void *s = cf_str(0, urls[i], CFENC_UTF8);
+            if (!s) {
+                if (cf_rel) cf_rel(arr);
+                return 0;
+            }
+            cf_arrapp(arr, s);
+            if (cf_rel) cf_rel(s);
+        }
     }
     return arr;
 }
@@ -231,6 +325,28 @@ static int set_i64(void *d, const char *key, int64_t val)
     int rc = k ? cf_dictseti(d, k, val) : -1;
     if (k && cf_rel) cf_rel(k);
     return rc;
+}
+/* AirPlaySender reads per-display "nightMode", "limitedUI" and "cornerMasks"
+ * via FigCFDictionaryGetBooleanIfPresent, which strictly requires CFBoolean
+ * (CFNumber(1) is ignored as absent -> false; issue #166). */
+static int set_bool(void *d, const char *key, int val)
+{
+    void *k;
+    if (!cf_bool_true || !cf_bool_false) {
+        int have_i64 = (cf_dictseti && cf_str) ? 1 : 0;
+        if (!__atomic_exchange_n(&cf_bool_fallback_warned, 1, __ATOMIC_RELAXED))
+            LOG_WARN(LOG_MODULE,
+                     "CFBoolean singletons unavailable (true=%p false=%p); %s",
+                     cf_bool_true, cf_bool_false,
+                     have_i64 ? "falling back to set_i64" : "cannot encode boolean");
+        return have_i64 ? set_i64(d, key, val ? 1 : 0) : -1;
+    }
+    if (!cf_str || !cf_dictset) return -1;
+    k = cf_str(0, key, CFENC_UTF8);
+    if (!k) return -1;
+    cf_dictset(d, k, val ? cf_bool_true : cf_bool_false);
+    if (cf_rel) cf_rel(k);
+    return 0;
 }
 
 /* Audi Kombi (instrument-cluster) panel — from firmware qcdisplaycfg_MMX2.xml
@@ -273,36 +389,125 @@ static int set_i64(void *d, const char *key, int64_t val)
  * physical non-rectangular masks cannot be represented exactly; keep critical
  * UI in the nested safe frame:
  *
- *   fullscreen rectangular safeArea: cells D2 through M5, cut at y=380
- *              = x 270..1170, y 90..380 = (270,90) 900x290
- *   sportscreen rectangular safeArea (compact Sport layout): B2 through E5, cut at y=390
- *              = x 90..450, y 90..390 = (90,90) 360x300
- *   classicscreen uses the same compact dimensions, centered horizontally
- *              = x 540..900, y 90..390 = (540,90) 360x300
+ *   fullscreen rectangular safeArea: x 330..1110, y 88..382 = (330,88) 780x294
+ *              (clears the left/right small-stage gauge bezels in D4..D5 and M4..M5)
+ *   sportscreen rectangular safeArea (compact Sport layout):
+ *              = x 108..456, y 88..382 = (108,88) 348x294
+ *              (clears the top-left bezel in B2 and the central tachometer in F3..F4)
+ *   classicscreen compact safeArea, between the two big gauges, 2 px left of centre:
+ *              = x 538..898, y 88..382 = (538,88) 360x294
  *
- * Bottom edge: the VC draws its own translucent map bar ("10ft ... 100ft N" in
- * fullscreen, "offroad" in the small stage) from about y=390 down over row 5
- * and hides row 6 behind the clock/temperature bar.  Maps anchors its bottom
- * text to the safeArea edge, so with the old y=452 edge that text sat in the
- * lower half of H5 under the bar (calibration-grid photos, 2026-09-19).
+ * Top/bottom edges: the VC top header border ends at y=84 and the translucent
+ * NavStatus bar ("10ft ... 100ft N" in fullscreen, "offroad" in small stage)
+ * starts at y=384 over row 5 while row 6 is behind the clock/temperature bar.
+ * Maps anchors its bottom text to the safeArea edge, so y=88..382 keeps the
+ * full safe frame strictly between both bars (calibration-grid photos,
+ * 2026-09-19 and 2026-11-04).
  *
  * The background may render under a physical mask; route focus and critical UI
  * stay inside these nested safe rectangles. */
-#define FULL_SAFE_X     270
-#define FULL_SAFE_Y      90
-#define FULL_SAFE_W     900
-#define FULL_SAFE_H     290
+#define FULL_SAFE_X     330
+#define FULL_SAFE_Y      88
+#define FULL_SAFE_W     780
+#define FULL_SAFE_H     294
 
-/* Zone safe areas run y=90..390 (10 px lower than fullscreen's 380) to stay 300 px tall: CarPlaySupport's
+/* Zone safe areas run y=88..382 (294 px tall): CarPlaySupport's
  * CPSInstrumentClusterCardLayout treats a safe area narrower than ~498 px (660 px at its
  * 0.153 mm reference pitch, our pitch 292/1440 mm) as "narrow" and then needs
- * 0.3*height > ~87 px for the centred card layout; below that it logs "Undefined layout
+ * 0.3*height > ~86.8 px for the centred card layout; below that it logs "Undefined layout
  * (0), will not show cluster content" and hides ETA and turn card for third-party apps. */
-#define SMALLSCREEN_SAFE_X       90
-#define SMALLSCREEN_SAFE_Y       90
-#define SMALLSCREEN_SAFE_W      360
-#define SMALLSCREEN_SAFE_H      300
-#define CLASSICSCREEN_SAFE_X    540
+#define SMALLSCREEN_SAFE_X      108
+#define SMALLSCREEN_SAFE_Y       88
+#define SMALLSCREEN_SAFE_W      348
+#define SMALLSCREEN_SAFE_H      294
+/* Not 540: a view-area switch between two safe areas with the same centre x (540+360/2 ==
+ * 330+780/2 == 720) leaves a third-party app's maneuver card at the compact width against
+ * the left edge of the fullscreen safe area until the next showUI with another position.
+ * Sport <-> fullscreen, whose centres differ, never did. With the compact area 2 px off
+ * centre the phone lays the card out again by itself (iOS 26.6.2, Waze, card position
+ * Centre, 2026-12-07; issue #119). */
+#define CLASSICSCREEN_SAFE_X    538
+#define CLASSICSCREEN_SAFE_W    360
+typedef char alt_safe_centres_differ[
+    (2 * CLASSICSCREEN_SAFE_X + CLASSICSCREEN_SAFE_W != 2 * FULL_SAFE_X + FULL_SAFE_W &&
+     2 * SMALLSCREEN_SAFE_X + SMALLSCREEN_SAFE_W != 2 * FULL_SAFE_X + FULL_SAFE_W) ? 1 : -1];
+
+/* Hi-res cluster render presets (downscaled in altscreen_render via single-pass
+ * 8-tap RGSS + FidelityFX CAS onto the native 1440x542 panel; #190):
+ *   0 = Standard  1440x542 (1.00x native, 1-tap highp)
+ *   1 = Balanced  1792x672 (1.24x, 128x32 aligned, 0 H.264/32m padding)
+ *   2 = Compact   1920x720 (1.33x, 128x16 aligned, 0 H.264 padding, MIB3 VC native)
+ * All safeArea coordinates are even (clean @2x points) and preserve the #119
+ * off-centre Classic invariant so third-party apps relayout on Classic<->Full. */
+enum {
+    ALT_SCALE_STANDARD = 0,
+    ALT_SCALE_BALANCED = 1,
+    ALT_SCALE_COMPACT  = 2
+};
+
+#define BALANCED_W                1792
+#define BALANCED_H                 672
+#define BALANCED_FULL_SAFE_X       410
+#define BALANCED_FULL_SAFE_Y       108
+#define BALANCED_FULL_SAFE_W       972
+#define BALANCED_FULL_SAFE_H       364
+#define BALANCED_SMALL_SAFE_X      134
+#define BALANCED_SMALL_SAFE_W      432
+#define BALANCED_CLASSIC_SAFE_X    670
+#define BALANCED_CLASSIC_SAFE_W    448
+
+#define COMPACT_W                 1920
+#define COMPACT_H                  720
+#define COMPACT_FULL_SAFE_X        440
+#define COMPACT_FULL_SAFE_Y        116
+#define COMPACT_FULL_SAFE_W       1040
+#define COMPACT_FULL_SAFE_H        392
+#define COMPACT_SMALL_SAFE_X       144
+#define COMPACT_SMALL_SAFE_W       464
+#define COMPACT_CLASSIC_SAFE_X     716
+#define COMPACT_CLASSIC_SAFE_W     480
+
+typedef char alt_hires_safe_centres_differ[
+    (2 * BALANCED_CLASSIC_SAFE_X + BALANCED_CLASSIC_SAFE_W != 2 * BALANCED_FULL_SAFE_X + BALANCED_FULL_SAFE_W &&
+     2 * BALANCED_SMALL_SAFE_X   + BALANCED_SMALL_SAFE_W   != 2 * BALANCED_FULL_SAFE_X + BALANCED_FULL_SAFE_W &&
+     2 * COMPACT_CLASSIC_SAFE_X  + COMPACT_CLASSIC_SAFE_W  != 2 * COMPACT_FULL_SAFE_X  + COMPACT_FULL_SAFE_W &&
+     2 * COMPACT_SMALL_SAFE_X    + COMPACT_SMALL_SAFE_W    != 2 * COMPACT_FULL_SAFE_X  + COMPACT_FULL_SAFE_W &&
+     BALANCED_FULL_SAFE_X + BALANCED_FULL_SAFE_W <= BALANCED_W &&
+     BALANCED_FULL_SAFE_Y + BALANCED_FULL_SAFE_H <= BALANCED_H &&
+     BALANCED_SMALL_SAFE_X + BALANCED_SMALL_SAFE_W <= BALANCED_W &&
+     BALANCED_CLASSIC_SAFE_X + BALANCED_CLASSIC_SAFE_W <= BALANCED_W &&
+     COMPACT_FULL_SAFE_X  + COMPACT_FULL_SAFE_W  <= COMPACT_W &&
+     COMPACT_FULL_SAFE_Y  + COMPACT_FULL_SAFE_H  <= COMPACT_H &&
+     COMPACT_SMALL_SAFE_X + COMPACT_SMALL_SAFE_W <= COMPACT_W &&
+     COMPACT_CLASSIC_SAFE_X + COMPACT_CLASSIC_SAFE_W <= COMPACT_W &&
+     ((BALANCED_W | BALANCED_H | BALANCED_FULL_SAFE_X | BALANCED_FULL_SAFE_Y |
+       BALANCED_FULL_SAFE_W | BALANCED_FULL_SAFE_H | BALANCED_SMALL_SAFE_X |
+       BALANCED_SMALL_SAFE_W | BALANCED_CLASSIC_SAFE_X | BALANCED_CLASSIC_SAFE_W |
+       COMPACT_W | COMPACT_H | COMPACT_FULL_SAFE_X | COMPACT_FULL_SAFE_Y |
+       COMPACT_FULL_SAFE_W | COMPACT_FULL_SAFE_H | COMPACT_SMALL_SAFE_X |
+       COMPACT_SMALL_SAFE_W | COMPACT_CLASSIC_SAFE_X | COMPACT_CLASSIC_SAFE_W) & 1) == 0) ? 1 : -1];
+
+typedef struct {
+    int w, h;
+    int full_x, full_y, full_w, full_h;
+    int small_x, small_y, small_w, small_h;
+    int classic_x, classic_w;
+} alt_cluster_geom_t;
+
+static const alt_cluster_geom_t g_alt_geoms[3] = {
+    { CLUSTER_W, CLUSTER_H,
+      FULL_SAFE_X, FULL_SAFE_Y, FULL_SAFE_W, FULL_SAFE_H,
+      SMALLSCREEN_SAFE_X, SMALLSCREEN_SAFE_Y, SMALLSCREEN_SAFE_W, SMALLSCREEN_SAFE_H,
+      CLASSICSCREEN_SAFE_X, CLASSICSCREEN_SAFE_W },
+    { BALANCED_W, BALANCED_H,
+      BALANCED_FULL_SAFE_X, BALANCED_FULL_SAFE_Y, BALANCED_FULL_SAFE_W, BALANCED_FULL_SAFE_H,
+      BALANCED_SMALL_SAFE_X, BALANCED_FULL_SAFE_Y, BALANCED_SMALL_SAFE_W, BALANCED_FULL_SAFE_H,
+      BALANCED_CLASSIC_SAFE_X, BALANCED_CLASSIC_SAFE_W },
+    { COMPACT_W, COMPACT_H,
+      COMPACT_FULL_SAFE_X, COMPACT_FULL_SAFE_Y, COMPACT_FULL_SAFE_W, COMPACT_FULL_SAFE_H,
+      COMPACT_SMALL_SAFE_X, COMPACT_FULL_SAFE_Y, COMPACT_SMALL_SAFE_W, COMPACT_FULL_SAFE_H,
+      COMPACT_CLASSIC_SAFE_X, COMPACT_CLASSIC_SAFE_W }
+};
 
 /* one rect dict, iOS keys: {originXPixels, originYPixels, widthPixels, heightPixels}
  * (CarKit CROrigin/CRSizeFromAirPlayDictionary). */
@@ -406,23 +611,52 @@ fail:
     return 0;
 }
 
-static void *build_cluster_dict(int night)
+#define CLUSTER_DISPLAY_UUID "C1057E12-A0D1-4E20-B0C0-1057E12A0D10"
+
+static int alt_cluster_max_fps(void)
 {
+    if (cp_dio_owner_is_wireless()) {
+        const char *v = getenv("ALTSCREEN_WIRELESS_MAX_FPS");
+        if (v && *v) {
+            char *end = NULL;
+            long n = strtol(v, &end, 10);
+            if (end && *end == '\0' && n >= 5 && n <= 60) return (int)n;
+        }
+        /* Post-Wave-1 wireless 2.4 GHz uap0 (WMM VI A-MPDU + BA 32/32, non-RED PF)
+         * measures 20-32 Mbps usable capacity: 30 FPS matches the 30 Hz cluster
+         * output cadence 1:1 without 4:5 pulldown judder (override via ALTSCREEN_WIRELESS_MAX_FPS). */
+        return 30;
+    }
+    return 30;
+}
+
+static int alt_map_view_get(void);
+static int alt_scale_get(void);
+
+static const alt_cluster_geom_t *alt_geom_for_scale(int s)
+{
+    if (s < ALT_SCALE_STANDARD || s > ALT_SCALE_COMPACT)
+        s = ALT_SCALE_STANDARD;
+    return &g_alt_geoms[s];
+}
+
+static void *build_cluster_dict_cfg(int night, int zone_mode, int map_view, int scale)
+{
+    const alt_cluster_geom_t *g = alt_geom_for_scale(scale);
     int properties_ok = 0;
     int view_areas_ok = 0;
     int initial_stream_ok = 0;
     int adjacent_ok = 0;
+    int initial_area = (zone_mode == 1) ? 1 : ((zone_mode == 2) ? 2 : 0);
     void *d = cf_dictm(0, 0, dict_keycb, dict_valcb);
     if (!d) return 0;
     if (set_str(d, "name", "Instrument Cluster") != 0 ||
         set_i64(d, "type", 111) != 0 ||
-        /* 30, matching stock: dio_manager.json declares "screen": { "maxFPS": 30 } for the main
-         * screen, and 30 is also what we actually deliver on the cluster - AltScreenModule's
-         * CLUSTER_FPS is 30, maneuver_render's CR_TARGET_FPS is 30, and altscreen_render presents
-         * at 30.  Advertising 60 promised twice the rate that exists. */
-        set_i64(d, "maxFPS", 30) != 0 ||
-        set_i64(d, "widthPixels", CLUSTER_W) != 0 ||
-        set_i64(d, "heightPixels", CLUSTER_H) != 0 ||
+        /* Both wired and wireless default to 30 FPS to match the 30 Hz VC encoder
+         * (wireless remains overridable via ALTSCREEN_WIRELESS_MAX_FPS). */
+        set_i64(d, "maxFPS", alt_cluster_max_fps()) != 0 ||
+        set_i64(d, "widthPixels", g->w) != 0 ||
+        set_i64(d, "heightPixels", g->h) != 0 ||
         set_i64(d, "widthPhysical", CLUSTER_PHYS_W) != 0 ||
         set_i64(d, "heightPhysical", CLUSTER_PHYS_H) != 0)
         goto fail;
@@ -430,35 +664,61 @@ static void *build_cluster_dict(int night)
      * iOS 26.1 CarKit decompile — initWithPhysicalScreenDictionary reads objectForKey:@"uid";
      * a missing uid → CARDisplayInfo init returns nil → the whole displays array is rejected →
      * the phone teardown-loops the session).  We previously sent "uuid" → that was the reject. */
-    if (set_str(d, "uid", "C1057E12-A0D1-4E20-B0C0-1057E12A0D10") != 0)
+    if (set_str(d, "uid", CLUSTER_DISPLAY_UUID) != 0)
         goto fail;  /* CarKit displayPanels reads "uid" */
     /* AirPlaySender's raw "displays" path reads "uuid" and picks stream 110 vs 111 by whether a
      * display's uuid DIFFERS from display-0's uuid (VERIFIED in iOS 26.6 AirPlaySender: 110/111 is a
      * UUID compare, NOT the type:111 field).  The dict is injected under BOTH "displays" (uuid consumer)
      * and "displayPanels" (uid consumer), so carry BOTH ids.  Cluster uuid MUST differ from main's. */
-    if (set_str(d, "uuid", "C1057E12-A0D1-4E20-B0C0-1057E12A0D10") != 0)
+    if (set_str(d, "uuid", CLUSTER_DISPLAY_UUID) != 0)
         goto fail;
-    /* properties = ["Instrument Cluster"] → CarKit supportsInstrumentClusterContent (+0xB).  NOTE
-     * (verified 26.6): this is NOT the stream-111 gate and NOT hasGaugeClusterScreen (that predicate =
-     * supportsDDPContent).  The 111 gate is the negotiated enabledFeatures altScreen flag + raw displays
-     * count>=2 + UUID≠display0.  Kept because CarKit's physical-panel model still parses it. */
+    /* properties = ["Instrument Cluster", "showsInstruments"] (Complementary, default)
+     * or ["Instrument Cluster"] (Synchronized, #148):
+     *  - "Instrument Cluster" → CarKit supportsInstrumentClusterContent (+0xB).  NOTE
+     *    (verified 26.6): this is NOT the stream-111 gate and NOT hasGaugeClusterScreen
+     *    (that predicate = supportsDDPContent).  The 111 gate is the negotiated
+     *    enabledFeatures altScreen flag + raw displays count>=2 + UUID≠display0.  Kept
+     *    because CarKit's physical-panel model still parses it.
+     *  - "showsInstruments"   → CarKit showsInstruments (+0xD), which
+     *    initWithPhysicalScreenDictionary defaults to NO (unlike MHI3's legacy
+     *    logical-screen displays[] path, where secondary displays default to YES).
+     *    DashBoard sets CRSUIInstrumentClusterSceneSettings.displayLocation =
+     *    showsInstruments ^ 1 (0 = Instrument Cluster, 1 = Center Console), and Maps'
+     *    CarHybridInstrumentClusterNavigationModeController only binds the cluster scene
+     *    to the complementary instrumentClusterCameraStyle (3D tracking vs 2D overview)
+     *    when displayLocation is 0 or 3; omitting it (displayLocation == 1) mirrors the
+     *    center-console camera style on both screens (#78, #148). */
     {
+        const char *props[3];
+        int nprops = 0;
+        props[nprops++] = "Instrument Cluster";
+        if (map_view == 0)
+            props[nprops++] = "showsInstruments";
+        props[nprops] = NULL;
         void *k   = cf_str(0, "properties", CFENC_UTF8);
-        void *arr = cf_arrm(0, 1, arr_cb);
-        if (arr) {
-            if (cf_arrappc)
-                properties_ok = (cf_arrappc(arr, "Instrument Cluster", -1) == 0);
-            else {
-                void *s = cf_str(0, "Instrument Cluster", CFENC_UTF8);
-                if (s) {
+        void *arr = cf_arrm(0, nprops, arr_cb);
+        if (k && arr) {
+            int i;
+            properties_ok = 1;
+            for (i = 0; props[i]; ++i) {
+                if (cf_arrappc) {
+                    if (cf_arrappc(arr, props[i], SIZE_MAX) != 0) {
+                        properties_ok = 0;
+                        break;
+                    }
+                } else {
+                    void *s = cf_str(0, props[i], CFENC_UTF8);
+                    if (!s) {
+                        properties_ok = 0;
+                        break;
+                    }
                     cf_arrapp(arr, s);
-                    properties_ok = 1;
                     if (cf_rel) cf_rel(s);
                 }
             }
-            if (k && properties_ok) cf_dictset(d, k, arr);
-            if (cf_rel) cf_rel(arr);
+            if (properties_ok) cf_dictset(d, k, arr);
         }
+        if (arr && cf_rel) cf_rel(arr);
         if (k && cf_rel) cf_rel(k);
     }
     if (!properties_ok) goto fail;
@@ -472,15 +732,15 @@ static void *build_cluster_dict(int night)
         void *k   = cf_str(0, "viewAreas", CFENC_UTF8);
         void *arr = cf_arrm(0, 3, arr_cb);
         if (arr) {
-            void *full = build_viewarea(0, 0, CLUSTER_W, CLUSTER_H,
-                                        FULL_SAFE_X, FULL_SAFE_Y,
-                                        FULL_SAFE_W, FULL_SAFE_H);
-            void *split = build_viewarea(0, 0, CLUSTER_W, CLUSTER_H,
-                                         SMALLSCREEN_SAFE_X, SMALLSCREEN_SAFE_Y,
-                                         SMALLSCREEN_SAFE_W, SMALLSCREEN_SAFE_H);
-            void *classic = build_viewarea(0, 0, CLUSTER_W, CLUSTER_H,
-                                           CLASSICSCREEN_SAFE_X, SMALLSCREEN_SAFE_Y,
-                                           SMALLSCREEN_SAFE_W, SMALLSCREEN_SAFE_H);
+            void *full = build_viewarea(0, 0, g->w, g->h,
+                                        g->full_x, g->full_y,
+                                        g->full_w, g->full_h);
+            void *split = build_viewarea(0, 0, g->w, g->h,
+                                         g->small_x, g->small_y,
+                                         g->small_w, g->small_h);
+            void *classic = build_viewarea(0, 0, g->w, g->h,
+                                           g->classic_x, g->small_y,
+                                           g->classic_w, g->small_h);
             if (full && split && classic && k) {
                 cf_arrapp(arr, full);
                 cf_arrapp(arr, split);
@@ -488,11 +748,11 @@ static void *build_cluster_dict(int night)
                 cf_dictset(d, k, arr);
                 view_areas_ok = 1;
                 LOG_INFO(LOG_MODULE,
-                         "declared viewAreas: visible=(0,0 %dx%d); fullscreen=(%d,%d %dx%d); sportscreen=(%d,%d %dx%d); classicscreen=(%d,%d %dx%d)",
-                         CLUSTER_W, CLUSTER_H,
-                         FULL_SAFE_X, FULL_SAFE_Y, FULL_SAFE_W, FULL_SAFE_H,
-                         SMALLSCREEN_SAFE_X, SMALLSCREEN_SAFE_Y, SMALLSCREEN_SAFE_W, SMALLSCREEN_SAFE_H,
-                         CLASSICSCREEN_SAFE_X, SMALLSCREEN_SAFE_Y, SMALLSCREEN_SAFE_W, SMALLSCREEN_SAFE_H);
+                         "declared viewAreas (scale=%d): visible=(0,0 %dx%d); fullscreen=(%d,%d %dx%d); sportscreen=(%d,%d %dx%d); classicscreen=(%d,%d %dx%d)",
+                         (int)(g - g_alt_geoms), g->w, g->h,
+                         g->full_x, g->full_y, g->full_w, g->full_h,
+                         g->small_x, g->small_y, g->small_w, g->small_h,
+                         g->classic_x, g->small_y, g->classic_w, g->small_h);
             }
             if (full && cf_rel) cf_rel(full);
             if (split && cf_rel) cf_rel(split);
@@ -501,11 +761,11 @@ static void *build_cluster_dict(int night)
         }
         if (k && cf_rel) cf_rel(k);
     }
-    if (!view_areas_ok || set_i64(d, "initialViewArea", 0) != 0) goto fail;
+    if (!view_areas_ok || set_i64(d, "initialViewArea", initial_area) != 0) goto fail;
     {
         void *k = cf_str(0, "adjacentViewAreas", CFENC_UTF8);
-        void *a = cf_arrm(0, 0, arr_cb);
-        if (k && a) {
+        void *a = cf_arrm(0, initial_area == 0 ? 0 : 1, arr_cb);
+        if (k && a && (initial_area == 0 || (cf_arrappi64 && cf_arrappi64(a, 0) == 0))) {
             cf_dictset(d, k, a);
             adjacent_ok = 1;
         }
@@ -513,6 +773,7 @@ static void *build_cluster_dict(int night)
         if (k && cf_rel) cf_rel(k);
     }
     if (!adjacent_ok) goto fail;
+    if (set_str(d, "initialURL", alt_cluster_url_for_mode(zone_mode)) != 0) goto fail;
     /* Extra fields a real HU (MHI3 libairplay 450) sends in each display dict — our subset was
      * incomplete, which the phone accepts to ADD the car but rejects at SESSION start (0s teardown).
      *
@@ -521,9 +782,10 @@ static void *build_cluster_dict(int night)
      * virtual-knob experiment proved its HID reports control the main CarPlay UI,
      * not the instrument-cluster scene. Cluster map zoom is the UUID-addressed
      * changeMapZoomLevel session command below. */
-    set_i64(d, "cornerMasks",        0);
-    set_i64(d, "nightMode",          night ? 1 : 0);
-    set_i64(d, "limitedUI",          0);
+    if (set_bool(d, "cornerMasks", 0) != 0 ||
+        set_bool(d, "nightMode",   night ? 1 : 0) != 0 ||
+        set_bool(d, "limitedUI",   0) != 0)
+        goto fail;
     {   /* limitedUIElements = [] */
         void *k = cf_str(0, "limitedUIElements", CFENC_UTF8);
         void *a = cf_arrm(0, 0, arr_cb);
@@ -534,7 +796,7 @@ static void *build_cluster_dict(int night)
     /* REQUIRED by CarKit (else display rejected → teardown loop) */
     {
         void *k   = cf_str(0, "initialVideoStreams", CFENC_UTF8);
-        void *arr = build_stream_array("D1057E12-A0D1-4E20-B0C0-1057E12A0D11");
+        void *arr = build_stream_array(CLUSTER_DISPLAY_UUID);
         if (k && arr) {
             cf_dictset(d, k, arr);
             initial_stream_ok = 1;
@@ -645,9 +907,13 @@ static int main_disp_modernize(void *mainDisp, int night)
      * 0 = iOS picks (touch > knob > trackpad): knob focus mode, stock features. */
     set_i64(mainDisp, "primaryInputDevice", 0);
 #endif
-    set_i64(mainDisp, "cornerMasks",        0);
-    set_i64(mainDisp, "nightMode",          night ? 1 : 0);
-    set_i64(mainDisp, "limitedUI",          0);
+    if (set_bool(mainDisp, "cornerMasks", 0) != 0 ||
+        set_bool(mainDisp, "nightMode",   night ? 1 : 0) != 0 ||
+        set_bool(mainDisp, "limitedUI",   0) != 0) {
+        LOG_ERROR(LOG_MODULE,
+                  "main display: boolean flag build failed — refusing altScreen advert");
+        return -1;
+    }
     {
         void *k = cf_str(0, "limitedUIElements", CFENC_UTF8);
         void *a = cf_arrm(0, 0, arr_cb);
@@ -668,9 +934,9 @@ static int main_disp_modernize(void *mainDisp, int night)
     return 0;
 }
 
-static void *build_displays(int night)
+static void *build_displays(int night, int zone_mode, int map_view, int scale)
 {
-    int err = 0;
+    int32_t err = 0;
     void *mainDisp = fn_copydisp(0, &err);      /* arg ignored; builds via ScreenCopyMain */
     if (!mainDisp) {
         /* Without the stock main (display-0) the array degrades to just [cluster];
@@ -678,14 +944,15 @@ static void *build_displays(int night)
          * reject the whole displays set and teardown-loop the session.  This can
          * happen on an early /info before graphics is up, so publish NEITHER key
          * this request (caller skips injection); a later /info retries. */
-        LOG_ERROR(LOG_MODULE, "build_displays: stock main unavailable err=%d — skipping displays this /info", err);
+        LOG_ERROR(LOG_MODULE, "build_displays: stock main unavailable err=%d%s — skipping displays this /info",
+                  (int)err, ap_status(err));
         return 0;
     }
     if (main_disp_modernize(mainDisp, night) != 0) {
         if (cf_rel) cf_rel(mainDisp);
         return 0;
     }
-    void *cluster  = build_cluster_dict(night);
+    void *cluster  = build_cluster_dict_cfg(night, zone_mode, map_view, scale);
     if (!cluster) {
         if (cf_rel) cf_rel(mainDisp);
         return 0;
@@ -705,11 +972,16 @@ static void advert_clear_locked(void)
 {
     if (g_advert_displays && cf_rel) cf_rel(g_advert_displays);
     if (g_advert_features && cf_rel) cf_rel(g_advert_features);
+    if (g_advert_suggest_urls && cf_rel) cf_rel(g_advert_suggest_urls);
     g_advert_displays = NULL;
     g_advert_features = NULL;
+    g_advert_suggest_urls = NULL;
     g_advert_session = NULL;
     g_advert_ready = 0;
     g_advert_published = 0;
+    g_advert_zone_mode = 0;
+    g_advert_map_view = 0;
+    g_advert_scale = 0;
 }
 
 static void advert_clear_for_session(void *session)
@@ -758,8 +1030,8 @@ static int env_on(const char *name)
  * that the absent hardware renderer presented it. Production has no such mode. */
 static int alt_qemu_capture_only(void)
 {
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
-    const char *value = getenv("MHI2Q_CP_QEMU_CAPTURE_ONLY");
+#ifdef CARPLAY_WIRELESS_ALT_QEMU
+    const char *value = getenv("CP_QEMU_CAPTURE_ONLY");
     return value && !strcmp(value,"1");
 #else
     return 0;
@@ -770,17 +1042,17 @@ static int g_forward_available = 1; /* module init clears this on worker failure
 static int alt_wireless_blocked(void)
 {
     if (!cp_dio_owner_is_wireless()) return 0;
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT
     return !cp_media_alt_available();
 #else
     return 1;
 #endif
 }
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT_QEMU
 static pthread_once_t cluster_capture_once = PTHREAD_ONCE_INIT;
 static void (*cluster_capture)(const void *, uint32_t);
 static void cluster_capture_resolve(void)
-{ *(void **)(&cluster_capture) = dlsym(RTLD_DEFAULT,"mhi2q_probe_alt_video"); }
+{ HOOK_LOAD_SYM(cluster_capture, RTLD_DEFAULT, "probe_alt_video"); }
 static void cluster_capture_native(const void *data, uint32_t length)
 {
     pthread_once(&cluster_capture_once,cluster_capture_resolve);
@@ -788,18 +1060,106 @@ static void cluster_capture_native(const void *data, uint32_t length)
 }
 #endif
 
+enum {
+    ALT_URL_MODE_MAP_WHEN_RGI = 0,
+    ALT_URL_MODE_CARDS_ALWAYS = 1
+};
+
+enum {
+    ALT_LAYOUT_LEFT   = 0,
+    ALT_LAYOUT_CENTER = 1,
+    ALT_LAYOUT_RIGHT  = 2
+};
+
+enum {
+    ALT_MAP_VIEW_COMPLEMENTARY = 0,
+    ALT_MAP_VIEW_SYNCHRONIZED  = 1
+};
+
+static volatile int g_alt_user_enable = 1;
+static volatile int g_alt_url_mode = ALT_URL_MODE_MAP_WHEN_RGI;
+static volatile int g_alt_layout = ALT_LAYOUT_RIGHT;
+static volatile int g_alt_map_view = ALT_MAP_VIEW_COMPLEMENTARY;
+static volatile int g_alt_scale = ALT_SCALE_STANDARD;
+
+static pthread_mutex_t g_alt_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_alt_cfg_cond = PTHREAD_COND_INITIALIZER;
+static int g_alt_cfg_received = 0;
+static int g_alt_cfg_timed_out = 0;
+
+static int alt_user_enable_get(void) { return __atomic_load_n(&g_alt_user_enable, __ATOMIC_ACQUIRE); }
+static void alt_user_enable_set(int v) { __atomic_store_n(&g_alt_user_enable, v ? 1 : 0, __ATOMIC_RELEASE); }
+static int alt_url_mode_get(void) { return __atomic_load_n(&g_alt_url_mode, __ATOMIC_ACQUIRE); }
+static void alt_url_mode_set(int v) { __atomic_store_n(&g_alt_url_mode, v ? 1 : 0, __ATOMIC_RELEASE); }
+static int alt_layout_get(void) { return __atomic_load_n(&g_alt_layout, __ATOMIC_ACQUIRE); }
+static void alt_layout_set(int v)
+{
+    if (v < ALT_LAYOUT_LEFT || v > ALT_LAYOUT_RIGHT) v = ALT_LAYOUT_RIGHT;
+    __atomic_store_n(&g_alt_layout, v, __ATOMIC_RELEASE);
+}
+static int alt_map_view_get(void) { return __atomic_load_n(&g_alt_map_view, __ATOMIC_ACQUIRE); }
+static void alt_map_view_set(int v)
+{
+    __atomic_store_n(&g_alt_map_view,
+                     v == ALT_MAP_VIEW_SYNCHRONIZED ? ALT_MAP_VIEW_SYNCHRONIZED : ALT_MAP_VIEW_COMPLEMENTARY,
+                     __ATOMIC_RELEASE);
+}
+static int alt_scale_get(void) { return __atomic_load_n(&g_alt_scale, __ATOMIC_ACQUIRE); }
+static void alt_scale_set(int v)
+{
+    if (v < ALT_SCALE_STANDARD || v > ALT_SCALE_COMPACT)
+        v = ALT_SCALE_STANDARD;
+    __atomic_store_n(&g_alt_scale, v, __ATOMIC_RELEASE);
+}
+
+/* Wait briefly (<=300 ms, at most once per process) for Java's connect-time
+ * sticky CMD_ALT_CFG replay over CarplayBus before /info or SETUP response. */
+static void alt_settings_wait(void)
+{
+    if (__atomic_load_n(&g_alt_cfg_received, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_alt_cfg_lock);
+    if (!g_alt_cfg_received && !g_alt_cfg_timed_out) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+            ts.tv_nsec += 300000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            while (!g_alt_cfg_received) {
+                int rc = pthread_cond_timedwait(&g_alt_cfg_cond, &g_alt_cfg_lock, &ts);
+                if (rc == ETIMEDOUT) {
+                    g_alt_cfg_timed_out = 1;
+                    break;
+                }
+                if (rc != 0 && rc != EINTR) break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_alt_cfg_lock);
+}
+
 static int advert_preflight(void *session, uint32_t sequence)
 {
     if (!g_forward_available) return 0;
+    alt_settings_wait();
+    if (!alt_user_enable_get()) return 0;
     void *displays = NULL;
     void *features = NULL;
+    void *suggest_urls = NULL;
+    int night_mode = alt_night_mode_get();
+    int zone_mode = alt_zone_mode_get();
+    int map_view = alt_map_view_get();
+    int scale = alt_scale_get();
     if (alt_wireless_blocked() || !session ||
         !env_on("ALTSCREEN_ADVERT_DISPLAYS") || disp_ok != 1)
         goto fail;
-    displays = build_displays(g_alt_night_mode ? 1 : 0);
+    displays = build_displays(night_mode, zone_mode, map_view, scale);
     if (!displays) goto fail;
     features = build_extfeatures();
     if (!features) goto fail;
+    suggest_urls = build_suggest_urls();
+    if (!suggest_urls) goto fail;
 
     pthread_mutex_lock(&advert_lock);
     /* A slow control SETUP from the superseded RTSP session must never replace
@@ -810,6 +1170,7 @@ static int advert_preflight(void *session, uint32_t sequence)
         pthread_mutex_unlock(&advert_lock);
         if (cf_rel) cf_rel(displays);
         if (cf_rel) cf_rel(features);
+        if (cf_rel) cf_rel(suggest_urls);
         LOG_INFO(LOG_MODULE,
                  "altScreen advert preflight ignored stale session=%p seq=%u owner=%u",
                  session, (unsigned)sequence, (unsigned)ownerSequence);
@@ -820,8 +1181,12 @@ static int advert_preflight(void *session, uint32_t sequence)
     g_advert_session = session;
     g_advert_displays = displays;
     g_advert_features = features;
+    g_advert_suggest_urls = suggest_urls;
     g_advert_ready = 1;
     g_advert_published = 0;
+    g_advert_zone_mode = zone_mode;
+    g_advert_map_view = map_view;
+    g_advert_scale = scale;
     pthread_mutex_unlock(&advert_lock);
     LOG_INFO(LOG_MODULE,
              "altScreen advert preflight OK session=%p (real main uuid + 2 displays)",
@@ -831,6 +1196,7 @@ static int advert_preflight(void *session, uint32_t sequence)
 fail:
     if (displays && cf_rel) cf_rel(displays);
     if (features && cf_rel) cf_rel(features);
+    if (suggest_urls && cf_rel) cf_rel(suggest_urls);
     pthread_mutex_lock(&advert_lock);
     /* A newer failed preflight also retires an older cached contract. Otherwise
      * an even older SETUP which completes late could reclaim the advert owner. */
@@ -847,12 +1213,40 @@ fail:
     return 0;
 }
 
+static int alt_night_mode_snapshot(uint64_t *seq_out)
+{
+    int night;
+    pthread_mutex_lock(&advert_lock);
+    night = g_alt_night_mode ? 1 : 0;
+    if (seq_out) *seq_out = g_alt_night_seq;
+    pthread_mutex_unlock(&advert_lock);
+    return night;
+}
+
+static int alt_night_mode_get(void)
+{
+    return alt_night_mode_snapshot(NULL);
+}
+
+static int advert_published_state(void *session, int *zone_out)
+{
+    int ok = 0;
+    pthread_mutex_lock(&advert_lock);
+    if (g_advert_published && (!session || g_advert_session == session)) {
+        if (zone_out) *zone_out = g_advert_zone_mode;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&advert_lock);
+    return ok;
+}
+
 static int advert_ready_for_session(void *session)
 {
     int ready;
     pthread_mutex_lock(&advert_lock);
     ready = g_advert_ready && g_advert_session == session &&
-            g_advert_displays != NULL && g_advert_features != NULL;
+            g_advert_displays != NULL && g_advert_features != NULL &&
+            g_advert_suggest_urls != NULL;
     pthread_mutex_unlock(&advert_lock);
     return ready;
 }
@@ -868,6 +1262,7 @@ static void alt_on_server_info(void *session, void *info)
     /* Production stream111 uses legacy AES and stays blocked for paired
      * media. Only the explicit QEMU build adds an authenticated alternative. */
     if (alt_wireless_blocked()) return;
+    if (!alt_user_enable_get()) return;
     if (cf_init() == 1 && env_on("ALTSCREEN_HANDLE_ALT") &&
         alt_resolve() == 1 && advert_ready_for_session(session)) {
         /* Hold the retained contract stable until BOTH extendedFeatures and
@@ -876,9 +1271,46 @@ static void alt_on_server_info(void *session, void *info)
          * /info, producing the exact partial advert this preflight prevents. */
         pthread_mutex_lock(&advert_lock);
         if (!g_advert_ready || g_advert_session != session ||
-            !g_advert_displays || !g_advert_features) {
+            !g_advert_displays || !g_advert_features || !g_advert_suggest_urls) {
             pthread_mutex_unlock(&advert_lock);
             return;
+        }
+        /* If CMD_ALT_CFG updated map_view or scale between advert_preflight()
+         * and first publication (e.g. after alt_settings_wait() timed out),
+         * rebuild displays unlocked so /info reflects the latest setting. */
+        {
+            int rebuild_try;
+            for (rebuild_try = 0; rebuild_try < 2; ++rebuild_try) {
+                int want_mv, want_sc, want_night, want_zone;
+                uint32_t want_seq;
+                void *rebuilt;
+                if (g_advert_published || disp_ok != 1) break;
+                want_mv = alt_map_view_get();
+                want_sc = alt_scale_get();
+                if (g_advert_map_view == want_mv && g_advert_scale == want_sc) break;
+                want_night = g_alt_night_mode ? 1 : 0;
+                want_zone = g_advert_zone_mode;
+                want_seq = g_advert_sequence;
+                pthread_mutex_unlock(&advert_lock);
+                rebuilt = build_displays(want_night, want_zone, want_mv, want_sc);
+                pthread_mutex_lock(&advert_lock);
+                if (!rebuilt) break;
+                if (g_advert_ready && !g_advert_published &&
+                    g_advert_session == session && g_advert_sequence == want_seq) {
+                    if (g_advert_displays && cf_rel) cf_rel(g_advert_displays);
+                    g_advert_displays = rebuilt;
+                    g_advert_map_view = want_mv;
+                    g_advert_scale = want_sc;
+                } else {
+                    if (cf_rel) cf_rel(rebuilt);
+                    break;
+                }
+            }
+            if (!g_advert_ready || g_advert_session != session ||
+                !g_advert_displays || !g_advert_features || !g_advert_suggest_urls) {
+                pthread_mutex_unlock(&advert_lock);
+                return;
+            }
         }
         /* MU1316 dio's serverCopyPropertyCallback returns its startInNightMode
          * byte for the stock top-level /info key "nightMode" (dio 0x160484-
@@ -886,26 +1318,32 @@ static void alt_on_server_info(void *session, void *info)
          * connected while the HU is already in night mode: read it before
          * replacing displays, cache it for first-IDR replay, and advertise the
          * same value in both main and cluster panel dictionaries. */
-        int nightErr = 0;
+        int32_t nightErr = 0;
         int infoNight = 0;
         void *nightKey = NULL;
         if (g_alt_night_dio_session == session) {
             infoNight = g_alt_night_mode ? 1 : 0;
-            set_i64(info, "nightMode", infoNight);      /* the top-level key too */
-            LOG_INFO(LOG_MODULE,
-                     "cluster nightMode=%d kept from dio (stock /info value is stale)", infoNight);
+            if (set_bool(info, "nightMode", infoNight) == 0)
+                LOG_INFO(LOG_MODULE,
+                         "cluster nightMode=%d kept from dio (stock /info value is stale)", infoNight);
+            else
+                LOG_WARN(LOG_MODULE,
+                         "cluster nightMode=%d kept from dio, but updating top-level /info failed", infoNight);
         } else if ((nightKey = cf_str(0, "nightMode", CFENC_UTF8)) != NULL) {
             int64_t value = cf_geti64(info, nightKey, &nightErr);
             if (!nightErr) {
                 infoNight = value ? 1 : 0;
-                g_alt_night_mode = infoNight;
+                if (g_alt_night_mode != infoNight) {
+                    g_alt_night_mode = infoNight;
+                    ++g_alt_night_seq;
+                }
                 LOG_INFO(LOG_MODULE,
                          "seeded cluster nightMode=%d from stock /info", infoNight);
             } else {
                 infoNight = g_alt_night_mode ? 1 : 0;
                 LOG_WARN(LOG_MODULE,
-                         "stock /info nightMode unavailable err=%d; retaining cached=%d",
-                         nightErr, infoNight);
+                         "stock /info nightMode unavailable err=%d%s; retaining cached=%d",
+                         (int)nightErr, ap_status(nightErr), infoNight);
             }
             if (cf_rel) cf_rel(nightKey);
         } else {
@@ -931,36 +1369,45 @@ static void alt_on_server_info(void *session, void *info)
              * the whole session. */
             void *dv;
             void *fv;
+            void *uv;
             void *fk;
             void *dk;
             void *pk;
+            void *uk;
             dv = (g_advert_ready && g_advert_session == session)
                 ? g_advert_displays : NULL;
             fv = (g_advert_ready && g_advert_session == session)
                 ? g_advert_features : NULL;
-            fk = (dv && fv) ? cf_str(0, "extendedFeatures", CFENC_UTF8) : 0;
+            uv = (g_advert_ready && g_advert_session == session)
+                ? g_advert_suggest_urls : NULL;
+            fk = (dv && fv && uv) ? cf_str(0, "extendedFeatures", CFENC_UTF8) : 0;
             dk = dv ? cf_str(0, "displays", CFENC_UTF8) : 0;
             pk = dv ? cf_str(0, "displayPanels", CFENC_UTF8) : 0;
-            if (dv && fv && fk && dk && pk) {
+            uk = uv ? cf_str(0, "altScreenSuggestUIURLs", CFENC_UTF8) : 0;
+            if (dv && fv && uv && fk && dk && pk && uk) {
                 /* Mutate the retained array only before its first publication;
                  * subsequent /info dictionaries may still retain it. Runtime
                  * night changes are carried by the generation-scoped command. */
-                if (!g_advert_published) advert_apply_night_locked(infoNight);
+                if (!g_advert_published) {
+                    advert_apply_night_locked(infoNight);
+                }
                 cf_dictset(info, fk, fv);
                 cf_dictset(info, dk, dv);
                 cf_dictset(info, pk, dv);
+                cf_dictset(info, uk, uv);
                 g_advert_published = 1;
                 LOG_INFO(LOG_MODULE,
-                         "injected atomic extendedFeatures+displays+displayPanels contract into /info=%p",
+                         "injected atomic extendedFeatures+displays+displayPanels+altScreenSuggestUIURLs contract into /info=%p",
                          info);
             } else {
                 LOG_ERROR(LOG_MODULE,
-                          "atomic /info contract skipped fv=%p dv=%p fk=%p dk=%p pk=%p",
-                          fv, dv, fk, dk, pk);
+                          "atomic /info contract skipped fv=%p dv=%p uv=%p fk=%p dk=%p pk=%p uk=%p",
+                          fv, dv, uv, fk, dk, pk, uk);
             }
             if (fk && cf_rel) cf_rel(fk);
             if (dk && cf_rel) cf_rel(dk);
             if (pk && cf_rel) cf_rel(pk);
+            if (uk && cf_rel) cf_rel(uk);
         }
         pthread_mutex_unlock(&advert_lock);
     }
@@ -991,15 +1438,15 @@ static void alt_on_server_info(void *session, void *info)
  * not used: stock 210 omits params.uuid, so iOS targets stream 110. */
 /* stock AES-CTR exports (self-contained receiver decrypts opcode-0 bodies itself, no stock ScreenStream) */
 typedef int      (*fn_aes_ctr_init_t)(void *ctx, const uint8_t *key, const uint8_t *iv);        /* AES_CTR_Init  */
-typedef int      (*fn_aes_ctr_update_t)(void *ctx, const uint8_t *src, uint32_t len, uint8_t *dst); /* AES_CTR_Update */
-typedef int      (*fn_aes_ctr_final_t)(void *ctx);                                              /* AES_CTR_Final */
+typedef int      (*fn_aes_ctr_update_t)(void *ctx, const uint8_t *src, size_t len, uint8_t *dst); /* AES_CTR_Update */
+typedef void     (*fn_aes_ctr_final_t)(void *ctx);                                              /* AES_CTR_Final */
 typedef int      (*fn_sess_sendcmd_t)(void *, void *, void *, void *); /* AirPlayReceiverSessionSendCommand(session, cmdDict{type,params}, completion, ctx) */
-typedef void     (*fn_derive_aes_t)(const uint8_t *, int, uint64_t, uint8_t *, uint8_t *);
+typedef void     (*fn_derive_aes_t)(const uint8_t *, size_t, uint64_t, uint8_t *, uint8_t *);
 typedef int      (*fn_srv_sockopen_t)(int, int, int, int, int *, int, int *);
-typedef void     (*fn_sock_setqos_t)(int, int);
+typedef int      (*fn_sock_setqos_t)(int, int);
 typedef int      (*fn_sock_accept_t)(int, int, int *, void *);
-typedef long     (*fn_cfarr_count_t)(void *);
-typedef void *   (*fn_cfarr_getidx_t)(void *, long);
+typedef int      (*fn_cfarr_count_t)(void *);
+typedef void *   (*fn_cfarr_getidx_t)(void *, int);
 
 static fn_aes_ctr_init_t    aes_ctr_init;
 static fn_aes_ctr_update_t  aes_ctr_update;
@@ -1014,7 +1461,6 @@ static void alt_kick_viewarea(uint32_t gen);
 static void alt_kick_show_ui(uint32_t gen);
 static int alt_zone_mode_get(void);
 static int  alt_show_ui_for_mode(uint32_t gen, int mode, const char *reason);
-static int  alt_send_cluster_night_mode(uint32_t gen, int night, const char *reason);
 static int  alt_request_cluster_idr(uint32_t gen, const char *reason);
 static uint32_t alt_generation_for_session(void *session);
 static void alt_command_revoke(uint32_t gen);
@@ -1044,7 +1490,9 @@ static void advert_apply_night_locked(int night)
     if (!g_advert_displays || !cf_arrcount || !cf_arridx) return;
     for (i = 0; i < cf_arrcount(g_advert_displays); ++i) {
         void *display = cf_arridx(g_advert_displays, i);
-        if (display) set_i64(display, "nightMode", night ? 1 : 0);
+        if (display && set_bool(display, "nightMode", night ? 1 : 0) != 0)
+            LOG_WARN(LOG_MODULE, "failed to apply nightMode=%d to display[%ld]",
+                     night ? 1 : 0, i);
     }
 }
 
@@ -1114,7 +1562,7 @@ typedef struct {
     int         inUse;
     uint8_t     key[16];     /* self-contained receiver: AES-CTR key ...  */
     uint8_t     iv[16];      /* ... + iv (derived in alt_setup)           */
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT
     int paired;
     uint8_t paired_key[32];
 #endif
@@ -1283,30 +1731,8 @@ static int alt_add_response_stream(void *responseParams, void *streamDesc)
  * OMX FreeBufferUnexpected crash (verified on-unit).  Wire = 128-byte screen header
  * + body, matching stock ProcessFrames (sub_2b154 reads 128 @0x2b450, body @0x2b510):
  *   hdr[0..3]=bodySize(LE), hdr[4]=opcode.  opcode 1 = unencrypted avcC config;
- *   opcode 0 = AES-CTR-encrypted AVCC access unit; 2/4/5 = ignore. */
-/* poll-then-read: the accepted socket is non-blocking, and teardown cannot close this
- * thread-local fd, so we poll with a 500ms tick and bail when *stop is set (teardown) —
- * that unblocks the pthread_join in the teardown interpose. */
-static int read_exact(int fd, uint8_t *buf, uint32_t n, volatile int *stop)
-{
-    uint32_t got = 0;
-    while (got < n) {
-        if (stop && *stop) return -1;
-        struct pollfd pfd; pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
-        int pr = poll(&pfd, 1, 60);   /* short tick so teardown stop is noticed in <=60ms
-                                       * (fast reconnect); during streaming poll returns on
-                                       * data anyway, so the idle-only tick cost is trivial */
-        if (pr == 0) continue;                            /* tick → re-check stop */
-        if (pr < 0) { if (errno == EINTR) continue; return -1; }
-        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return -1;
-        ssize_t r = read(fd, buf + got, n - got);
-        if (r > 0) { got += (uint32_t)r; continue; }
-        if (r == 0) return -1;                            /* peer closed */
-        if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        return -1;
-    }
-    return 0;
-}
+ *   opcode 0 = AES-CTR-encrypted AVCC access unit; 2/4 need no reply;
+ *   plaintext opcode 5 carries optional numeric sender diagnostics. */
 
 #define ALT_HDR_SIZE  128
 #define ALT_MAX_BODY  (4u * 1024 * 1024)
@@ -1318,7 +1744,7 @@ static uint64_t alt_pace_now_us(void)
     return (uint64_t)ts.tv_sec * UINT64_C(1000000) + (uint64_t)ts.tv_nsec / 1000;
 }
 
-static void alt_pace_report(alt_pace_trace_t *s, uint32_t generation)
+static void alt_pace_report(alt_pace_trace_t *s, uint32_t generation, alt_receiver_io_t *io)
 {
 #if !ENABLE_ALTSCREEN_PACE_TRACE
     if (!log_verbose()) { alt_pace_reset_window(s); return; }   /* only with carplay_verbose */
@@ -1328,15 +1754,19 @@ static void alt_pace_report(alt_pace_trace_t *s, uint32_t generation)
      * Arrival alone cannot distinguish a slow sender from local backpressure. */
     log_write(LOG_LEVEL_WARN, "altscreen",
         "111 pace gen=%u n=%u fwd=%u arrival_us=%llu/%llu samples=%u zero=%u "
-        "read_us=%llu/%llu work_us=%llu/%llu pts_us=%llu/%llu pts_n=%u bad=%u",
+        "read_us=%llu/%llu work_us=%llu/%llu pts_us=%llu/%llu pts_n=%u bad=%u "
+        "recv_calls=%llu poll_calls=%llu would_block=%llu bytes=%llu",
         (unsigned)generation, s->frames, s->forwarded,
         (unsigned long long)alt_pace_mean(&s->arrival), (unsigned long long)s->arrival.max,
         s->arrival.count, s->arrival.zero,
         (unsigned long long)alt_pace_mean(&s->read), (unsigned long long)s->read.max,
         (unsigned long long)alt_pace_mean(&s->work), (unsigned long long)s->work.max,
         (unsigned long long)alt_pace_mean(&s->pts), (unsigned long long)s->pts.max,
-        s->pts.count, s->pts_invalid);
+        s->pts.count, s->pts_invalid,
+        (unsigned long long)io->recv_calls, (unsigned long long)io->poll_calls,
+        (unsigned long long)io->would_block, (unsigned long long)io->bytes);
     alt_pace_reset_window(s);
+    memset(io, 0, sizeof(*io));
 }
 #endif
 
@@ -1352,14 +1782,24 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
     unsigned long nframes = 0;
     int stream_has_idr = 0;
     int renderer_wait_idr = 1;
+    unsigned invalid_au_streak = 0;
+    alt_receiver_io_t *io = NULL;
 
 #if ENABLE_LOGGING || ENABLE_ALTSCREEN_PACE_TRACE
     alt_pace_trace_t pace;
+    alt_receiver_io_t io_stats = {0};
+    alt_sender_parser_t sender_parser;
+    uint64_t sender_last_us = 0;
+    unsigned sender_seen = 0, sender_parsed = 0, sender_invalid = 0, sender_throttled = 0;
+    int sender_trace = ENABLE_ALTSCREEN_PACE_TRACE || log_verbose();
+    int sender_ready = 0;
+    if (sender_trace) io = &io_stats;
     memset(&pace, 0, sizeof(pace));
+    memset(&sender_parser, 0, sizeof(sender_parser));
 #endif
 
     int use_aes = 1;
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT
     cp_screen_crypto paired_crypto = {0,0};
     use_aes = !slot->paired;
 #endif
@@ -1370,15 +1810,13 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
     }
     aes_ready = use_aes;
 #if ENABLE_LOGGING || ENABLE_ALTSCREEN_PACE_TRACE
-    log_write(LOG_LEVEL_WARN, "altscreen", "111 pace begin gen=%u maxFPS=30; times are mean/max microseconds",
-              (unsigned)av_gen);
+    if (sender_trace) sender_ready = alt_sender_parser_init(&sender_parser, RTLD_DEFAULT) == 0;
+    log_write(LOG_LEVEL_WARN, "altscreen", "111 pace begin gen=%u maxFPS=%d; times are mean/max microseconds",
+              (unsigned)av_gen, alt_cluster_max_fps());
 #endif
 
-    /* A decoder cannot start mid-GOP. Ask for a cluster-targeted IDR. The
-     * forwarding worker owns generation-scoped retry backoff, including while
-     * this receiver waits for another phone AU. */
-    alt_request_cluster_idr(av_gen, "stream-start");
-
+    /* iOS starts stream 111 with an IDR access unit; only ask for a keyframe
+     * when a non-IDR arrives while the decoder is still waiting for one. */
 
     for (;;) {
         /* A later receiver (fast reconnect) may have claimed the single renderer
@@ -1392,7 +1830,7 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
 #if ENABLE_LOGGING || ENABLE_ALTSCREEN_PACE_TRACE
         uint64_t read_started_us = alt_pace_now_us();
 #endif
-        if (read_exact(fd, hdr, ALT_HDR_SIZE, &slot->stop) != 0) {
+        if (alt_receiver_read_exact(fd, hdr, ALT_HDR_SIZE, &slot->stop, io) != 0) {
             LOG_INFO(LOG_MODULE,
                      "alt recv: header read ended stop=%d errno=%d after %lu frames",
                      slot->stop, errno, nframes);
@@ -1410,7 +1848,7 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
             if (!nb) break;
             body = nb; bodycap = bodySize;
         }
-        if (bodySize && read_exact(fd, body, bodySize, &slot->stop) != 0) {
+        if (bodySize && alt_receiver_read_exact(fd, body, bodySize, &slot->stop, io) != 0) {
             LOG_INFO(LOG_MODULE,
                      "alt recv: body read ended opcode=%u body=%u stop=%d errno=%d after %lu frames",
                      opcode, bodySize, slot->stop, errno, nframes);
@@ -1444,7 +1882,7 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
                 break;
             }
             ls = (uint8_t)config_ls;
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT_QEMU
             if (slot->paired) cluster_capture_native(cfg,clen);
 #endif
             if (altav_enqueue_config(av_gen, cfg, clen) != 0) break;
@@ -1471,7 +1909,7 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
                 sender_pts |= (uint64_t)hdr[8 + pace_i] << (8 * pace_i);
 #endif
             int crypto_error;
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT
             if (slot->paired)
                 crypto_error=cp_screen_open(&paired_crypto,slot->paired_key,hdr,body,&bodySize,cp_pair_open);
             else
@@ -1483,28 +1921,58 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
             }
             frame_valid=alt_avcc_prepare(body,bodySize,ls,ls==4,&prepared)==0;
             is_idr=frame_valid && prepared.idr;
-            if(!frame_valid){if(!alt_qemu_capture_only())altav_note_input_loss(av_gen);renderer_wait_idr=1;alt_request_cluster_idr(av_gen,"invalid-AU");}
-            /* Re-check ownership here: the header/body read above can block in poll for
-             * up to 500 ms, during which a reconnect may have superseded us.  The control
+            if (!frame_valid) {
+                char auHex[49];
+                uint32_t hi, hn = (bodySize < 24U) ? bodySize : 24U;
+                for (hi = 0; hi < hn; ++hi)
+                    snprintf(auHex + (hi * 2), sizeof(auHex) - (hi * 2), "%02x", body[hi]);
+                auHex[hn * 2] = 0;
+                ++invalid_au_streak;
+                LOG_WARN(LOG_MODULE,
+                         "alt recv: invalid AU frame#%lu body=%u ls=%u streak=%u bytes=%s%s",
+                         nframes, bodySize, (unsigned)ls, invalid_au_streak,
+                         auHex, (bodySize > hn) ? "..." : "");
+                if (!stream_has_idr || invalid_au_streak >= 30U) {
+                    if (!alt_qemu_capture_only()) altav_note_input_loss(av_gen);
+                    renderer_wait_idr = 1;
+                }
+                alt_request_cluster_idr(av_gen, "invalid-AU");
+            } else {
+                invalid_au_streak = 0;
+            }
+            /* Re-check ownership here: the header/body read above waits for
+             * data in 60 ms ticks, during which a reconnect may supersede us. The control
              * commands below target g_alt_session and must never run for a stale stream. */
             if (!altav_is_owner(av_gen)) break;
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT_QEMU
             if (slot->paired && frame_valid && prepared.annexb)
                 cluster_capture_native(body,prepared.annexb_len);
 #endif
             if (is_idr && !stream_has_idr) {
+                int adv_zone = -1;
+                int have_adv = advert_published_state(slot->session, &adv_zone);
+                int cur_zone = alt_zone_mode_get();
                 stream_has_idr = 1;
                 LOG_INFO(LOG_MODULE,
                          "alt recv: first IDR arrived at frame#%lu (body=%u)",
                          nframes, bodySize);
                 /* A live video stream is only the canvas.  Select the Maps instrument-cluster
-                 * UI explicitly, then tell the encoder which predeclared view area is visible. */
+                 * UI explicitly and always push the current cluster nightMode once (coalesced
+                 * in command_worker) so cluster scenes like Waze cannot stay stuck in light
+                 * mode if they connected before /info appearance propagated (issue #166).
+                 * viewArea only needs a follow-up when its state changed after /info. */
                 alt_kick_show_ui(av_gen);
-                /* Never call back through the live stock session from this
-                 * receiver thread: teardown may free it after its bounded reap.
-                 * /info and dio's SetNightMode boundary keep this cache current. */
-                alt_send_cluster_night_mode(av_gen, g_alt_night_mode, "first-IDR");
-                alt_kick_viewarea(av_gen);
+                {
+                    int night_rc = alt_night_sync(av_gen, "first-IDR");
+                    if (night_rc != 0 && night_rc != kWouldBlockErr)
+                        LOG_WARN(LOG_MODULE,
+                                 "alt: first-IDR nightMode sync failed gen=%u rc=%d%s",
+                                 (unsigned)av_gen, night_rc, ap_status(night_rc));
+                }
+                if (!have_adv || cur_zone != adv_zone)
+                    alt_kick_viewarea(av_gen);
+            } else if (frame_valid && !is_idr && !stream_has_idr) {
+                alt_request_cluster_idr(av_gen, "stream-start");
             }
 
             if (!alt_qemu_capture_only() && altav_take_failure(av_gen)) {
@@ -1557,7 +2025,7 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
                     arrived_us >= read_started_us ? arrived_us - read_started_us : 0,
                     done_us >= arrived_us ? done_us - arrived_us : 0,
                     sender_pts, pace_forwarded);
-                if (pace.frames >= 300) alt_pace_report(&pace, av_gen);
+                if (pace.frames >= 300) alt_pace_report(&pace, av_gen, &io_stats);
             }
 #endif
             if ((nframes & 0xFF) == 0)
@@ -1565,11 +2033,40 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
                          "alt recv: %lu video frames received (last body=%u waitIDR=%d)",
                          nframes, bodySize, renderer_wait_idr);
         }
-        /* opcodes 2/4/5 (keepalive/misc): body already consumed → ignore */
+#if ENABLE_LOGGING || ENABLE_ALTSCREEN_PACE_TRACE
+        else if (opcode == 5 && sender_trace) {
+            uint64_t now = alt_pace_now_us();
+            ++sender_seen;
+            /* The native payload is plaintext; never advance the AES stream
+             * for telemetry. Bound diagnostic parsing/logging to at most 1 Hz.
+             * Its counters describe the phone's own reporting interval. */
+            if (!now || (sender_last_us &&
+                (now < sender_last_us || now - sender_last_us < 1000000))) {
+                ++sender_throttled;
+            } else {
+                alt_sender_sample_t sample;
+                sender_last_us = now;
+                if (sender_ready && alt_sender_parse(&sender_parser, body, bodySize, &sample) == 0) {
+                    char fields[768];
+                    alt_sender_format(&sample, fields, sizeof(fields));
+                    ++sender_parsed;
+                    log_write(LOG_LEVEL_WARN, "altscreen",
+                        "111 sender gen=%u after_au=%lu valid=0x%x %s",
+                        (unsigned)av_gen, nframes, (unsigned)sample.valid, fields);
+                } else ++sender_invalid;
+            }
+        }
+#endif
+        /* opcodes 2/4: body already consumed; stock also needs no reply. */
     }
 
 #if ENABLE_LOGGING || ENABLE_ALTSCREEN_PACE_TRACE
-    if (pace.frames) alt_pace_report(&pace, av_gen);
+    if (pace.frames) alt_pace_report(&pace, av_gen, &io_stats);
+    if (sender_trace)
+        log_write(LOG_LEVEL_WARN, "altscreen",
+            "111 sender summary gen=%u seen=%u parsed=%u invalid=%u throttled=%u available=%d",
+            (unsigned)av_gen, sender_seen, sender_parsed, sender_invalid, sender_throttled, sender_ready);
+    alt_sender_parser_close(&sender_parser);
 #endif
     if (aes_ready && aes_ctr_final) aes_ctr_final(aesctx);
     free(body);
@@ -1587,6 +2084,20 @@ static void *alt_thread_main(void *arg)
     int        ls;
     free(threadArg);
 
+#ifdef __QNX__
+    {
+        alt_receiver_set_priority_t set_priority =
+            (alt_receiver_set_priority_t)dlsym(RTLD_DEFAULT, "SetCurrentThreadPriority");
+        alt_receiver_schedule_t schedule = alt_receiver_schedule(set_priority);
+        log_write(LOG_LEVEL_WARN, "altscreen",
+            "111 receiver schedule gen=%u requested=%d rc=%d "
+            "before=%d/%d get=%d after=%d/%d get=%d",
+            (unsigned)av_gen, schedule.requested, schedule.result,
+            schedule.before_policy, schedule.before_priority, schedule.before_error,
+            schedule.after_policy, schedule.after_priority, schedule.after_error);
+    }
+#endif
+
     /* Use a finite accept tick.  Cross-thread close normally wakes QNX
      * SocketAccept, but this loop does not depend on that undocumented detail:
      * teardown's stop flag is observed within one second even if close alone
@@ -1596,9 +2107,22 @@ static void *alt_thread_main(void *arg)
         if (sock_accept(listenSock, 1, &fd, NULL) == 0 && fd >= 0) break;
     }
     if (fd < 0 || slot->stop) goto done;
-    /* Do not rely on undocumented SocketAccept flags.  read_exact() polls first,
-     * but an explicit non-blocking fd also closes the tiny poll->read race and
-     * guarantees teardown responsiveness on QNX io-pkt. */
+    {
+        int receive_buffer = -1, receive_low_water = -1;
+        socklen_t size = sizeof(receive_buffer);
+        int buffer_rc = getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receive_buffer, &size);
+        int buffer_error = buffer_rc ? errno : 0;
+        size = sizeof(receive_low_water);
+        int low_water_rc = getsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &receive_low_water, &size);
+        int low_water_error = low_water_rc ? errno : 0;
+        log_write(LOG_LEVEL_WARN, "altscreen",
+            "111 receiver socket gen=%u rcvbuf=%d get=%d errno=%d rcvlowat=%d get=%d errno=%d",
+            (unsigned)av_gen, receive_buffer, buffer_rc, buffer_error,
+            receive_low_water, low_water_rc, low_water_error);
+    }
+    /* Preserve the stock accepted-socket mode explicitly. The read helper also
+     * uses MSG_DONTWAIT per call, so cancellation never depends on a readiness
+     * observation remaining valid until the next socket operation. */
     {
         int fdFlags = fcntl(fd, F_GETFL, 0);
         if (fdFlags >= 0 && fcntl(fd, F_SETFL, fdFlags | O_NONBLOCK) != 0)
@@ -1618,10 +2142,10 @@ static void *alt_thread_main(void *arg)
     if (ls >= 0) close(ls);
 
     LOG_INFO(LOG_MODULE, "alt-screen receiver started (self-contained)");
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT
     /* The instrument scene may be empty until selected. Wait for the actual
      * stream socket, after committed SETUP, before selecting that native UI. */
-    if (slot->paired) alt_show_ui_for_mode(av_gen,alt_zone_mode_get(),"qemu-stream-connected");
+    if (slot->paired) alt_show_ui_for_mode(av_gen,alt_zone_mode_get(),"paired-stream-connected");
 #endif
     alt_recv_loop(slot, fd, av_gen);
 
@@ -1631,7 +2155,7 @@ done:
      * exit must not tear down the new owner's connection (that caused black 111 on
      * fast reconnect). */
     altav_shutdown_if_owner(av_gen);
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT
     /* No reaper may reuse this slot until threadExited is published below. */
     {
         volatile uint8_t *key_bytes = slot->paired_key;
@@ -1659,7 +2183,7 @@ static int alt_setup(void *session, void *streamDesc, void *responseParams)
 {
     altslot_t *slot;
     void  *server;
-    int    err = -6719, family, port = 0, sock = -1, started = 0;
+    int    err = kAlreadyInitializedErr, family, port = 0, sock = -1, started = 0;
     int    retiredListeners[ALT_MAX_SESSIONS];
     int    retiredCount = 0;
     int    applyQos = 0;
@@ -1713,7 +2237,7 @@ static int alt_setup(void *session, void *streamDesc, void *responseParams)
         LOG_ERROR(LOG_MODULE,
                   "alt_setup: all %d receiver slots are still retiring; refusing without blocking",
                   ALT_MAX_SESSIONS);
-        return -6728;
+        return kNoMemoryErr;
     }
     LOG_INFO(LOG_MODULE, "alt_setup: begin session=%p streamDesc=%p (OFF aes=%d fam=%d srv=%d)",
              session, streamDesc, OFF_AESKEY, OFF_FAMILY, OFF_SERVER);
@@ -1723,17 +2247,17 @@ static int alt_setup(void *session, void *streamDesc, void *responseParams)
         connID = kconn ? cf_geti64(streamDesc, kconn, NULL) : 0;
         if (kconn && cf_rel) cf_rel(kconn);
     }
-    if (!connID) { LOG_ERROR(LOG_MODULE, "alt_setup: connID missing (streamConnectionID absent)"); err = -6715; goto fail; }
+    if (!connID) { LOG_ERROR(LOG_MODULE, "alt_setup: connID missing (streamConnectionID absent)"); err = kVersionErr; goto fail; }
     LOG_INFO(LOG_MODULE, "alt_setup: connID=%llu", (unsigned long long)connID);
 
     int use_legacy = 1;
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT
     if (cp_dio_owner_is_wireless()) {
         err=cp_media_alt_claim(session,(uint64_t)connID,slot->paired_key);
         if(err)goto fail;
         slot->paired=1;
         use_legacy=0;
-        LOG_INFO(LOG_MODULE,"paired stream 111 QEMU: fresh authenticated key claimed");
+        LOG_INFO(LOG_MODULE,"paired stream 111: fresh authenticated key claimed");
     }
 #endif
     if (use_legacy) {
@@ -1756,14 +2280,15 @@ static int alt_setup(void *session, void *streamDesc, void *responseParams)
      * AirPlayReceiverSessionSetup@0x63eb0-0x63ed8 selects -6030 for type 110 and
      * -6031 for type 111. Sharing -6030 races stock 210's main listener. */
     err = srv_sockopen(family, 1 /*SOCK_STREAM*/, 6 /*IPPROTO_TCP*/, -6031, &port, -180224, &sock);
-    LOG_INFO(LOG_MODULE, "alt_setup: srv_sockopen err=%d port=%d sock=%d family=%d", err, port, sock, family);
+    LOG_INFO(LOG_MODULE, "alt_setup: srv_sockopen err=%d%s port=%d sock=%d family=%d",
+             err, ap_status(err), port, sock, family);
     if (err) goto fail;
 
     pthread_mutex_lock(&alt_lock);
     if (slot->closing || !slot->settingUp || !slot->inUse ||
         slot->session != session) {
         pthread_mutex_unlock(&alt_lock);
-        err = -6719;
+        err = kAlreadyInitializedErr;
         goto fail;
     }
     pthread_mutex_unlock(&alt_lock);
@@ -1773,21 +2298,21 @@ static int alt_setup(void *session, void *streamDesc, void *responseParams)
      * cannot leave this function before the thread is live; if thread creation
      * fails, the interpose propagates the error and the response is discarded. */
     rdesc = cf_dictm(0, 0, dict_keycb, dict_valcb);
-    if (!rdesc) { err = -6728; goto fail; }
+    if (!rdesc) { err = kNoMemoryErr; goto fail; }
     set_i64(rdesc, "type", ALT_STREAM_TYPE);
     set_i64(rdesc, "dataPort", port);
-#ifdef MHI2Q_WIRELESS_ALT_QEMU
+#ifdef CARPLAY_WIRELESS_ALT
     if (slot->paired) set_i64(rdesc,"streamConnectionID",connID);
 #endif
     /* Start the acceptor before publishing its descriptor into the response.
      * This keeps failure transactional: a pthread failure cannot leave a dead
      * type-111/dataPort entry in an otherwise-successful stock SETUP response. */
     threadArg = (altthread_arg_t *)calloc(1, sizeof(*threadArg));
-    if (!threadArg) { err = -6728; goto fail; }
+    if (!threadArg) { err = kNoMemoryErr; goto fail; }
     pthread_mutex_lock(&alt_lock);
     if (slot->closing || !slot->settingUp) {
         pthread_mutex_unlock(&alt_lock);
-        err = -6719;
+        err = kAlreadyInitializedErr;
         goto fail;
     }
     slot->generation++;
@@ -1810,9 +2335,9 @@ static int alt_setup(void *session, void *streamDesc, void *responseParams)
         slot->altSock = -1;
     }
     pthread_mutex_unlock(&alt_lock);
-    if (!started) { err = -6728; goto fail; }
+    if (!started) { err = kNoMemoryErr; goto fail; }
     if (alt_add_response_stream(responseParams, rdesc) != 0) {
-        err = -6728;
+        err = kNoMemoryErr;
         goto fail;
     }
     if (cf_rel) { cf_rel(rdesc); rdesc = NULL; }
@@ -1829,7 +2354,7 @@ static int alt_setup(void *session, void *streamDesc, void *responseParams)
     if (slot->closing || !slot->settingUp || !slot->inUse ||
         slot->session != session) {
         pthread_mutex_unlock(&alt_lock);
-        err = -6719;
+        err = kAlreadyInitializedErr;
         goto fail;
     }
     if (altav_claim(av_gen)) {
@@ -1875,7 +2400,7 @@ fail:
     pthread_mutex_unlock(&alt_lock);
     if (revokedCommandGen) alt_command_revoke(revokedCommandGen);
     if (sock >= 0) close(sock);
-    LOG_ERROR(LOG_MODULE, "alt-screen setup failed err=%d", err);
+    LOG_ERROR(LOG_MODULE, "alt-screen setup failed err=%d%s", err, ap_status(err));
     return err;
 }
 
@@ -1911,9 +2436,9 @@ static void *alt_find_111(void *request)
  * default log). */
 static void alt_log_phone_features(void *request)
 {
-    typedef unsigned long (*fn_typeof_t)(const void *);
-    typedef unsigned long (*fn_typeid_t)(void);
-    typedef int (*fn_getcstr_t)(const void *, char *, long, uint32_t);
+    typedef uint32_t (*fn_typeof_t)(const void *);
+    typedef uint32_t (*fn_typeid_t)(void);
+    typedef uint8_t (*fn_getcstr_t)(const void *, char *, int, uint32_t);
     fn_typeof_t typeOf = (fn_typeof_t)dlsym(RTLD_DEFAULT, "CFGetTypeID");
     fn_typeid_t arrayType = (fn_typeid_t)dlsym(RTLD_DEFAULT, "CFArrayGetTypeID");
     fn_typeid_t stringType = (fn_typeid_t)dlsym(RTLD_DEFAULT, "CFStringGetTypeID");
@@ -1961,8 +2486,9 @@ static void alt_on_setup_response(hook_setup_ctx_t *setup)
     int setupHas111 = 0;
 
     if (alt_enabled < 0) alt_enabled = env_on("ALTSCREEN_HANDLE_ALT") ? 1 : 0;
+    alt_settings_wait();
 
-    if (alt_enabled && ret == 0 && respOut && session && request && alt_resolve() == 1) {
+    if (alt_enabled && alt_user_enable_get() && ret == 0 && respOut && session && request && alt_resolve() == 1) {
         /* NEGOTIATION — the REAL altScreen gate (VERIFIED against iOS 26.6 AirPlaySender/CarKit disasm):
          * The feature exchange is ASYMMETRIC — the phone proposes in the control-SETUP *request* under
          * "features", but reads the NEGOTIATED set from the SETUP *response* under **"enabledFeatures"**
@@ -1998,8 +2524,8 @@ static void alt_on_setup_response(hook_setup_ctx_t *setup)
                         if (e) cf_arrapp(neg, e);
                     }
                     if (cf_arrappc) {
-                        negOk = (cf_arrappc(neg, "altScreen", -1) == 0 &&
-                                 cf_arrappc(neg, "viewAreas", -1) == 0);
+                        negOk = (cf_arrappc(neg, "altScreen", SIZE_MAX) == 0 &&
+                                 cf_arrappc(neg, "viewAreas", SIZE_MAX) == 0);
                     } else {
                         void *s = cf_str(0, "altScreen", CFENC_UTF8);
                         if (s) { cf_arrapp(neg, s); if (cf_rel) cf_rel(s); }
@@ -2153,9 +2679,6 @@ static void alt_on_teardown(void *session, void *request, int reason)
     }
 }
 
-/* MUST match the cluster display uuid advertised in build_cluster_dict() (#1b). */
-#define CLUSTER_DISPLAY_UUID "C1057E12-A0D1-4E20-B0C0-1057E12A0D10"
-
 /* ════════════════════════════════════════════════════════════════════════════
  * working zone (fullscreen / sportscreen / classicscreen) live-switch — Java-driven via the bus.
  *
@@ -2229,33 +2752,49 @@ static void zone_cmd_done(int status, void *resp, void *ctx)
     (void)resp;
     if (!gen || !alt_generation_is_current(gen)) {
         LOG_INFO(LOG_MODULE,
-                 "updateViewArea stale ack dropped: mode=%d gen=%u status=%d",
-                 mode, (unsigned)gen, status);
+                 "updateViewArea stale ack dropped: mode=%d gen=%u status=%d%s",
+                 mode, (unsigned)gen, status, ap_status(status));
         return;
     }
-    LOG_INFO(LOG_MODULE, "updateViewArea ack: mode=%d gen=%u status=%d",
-             mode, (unsigned)gen, status);
+    LOG_INFO(LOG_MODULE, "updateViewArea ack: mode=%d gen=%u status=%d%s",
+             mode, (unsigned)gen, status, ap_status(status));
     zone_send_ack(mode, status);
-    /* Maps scene options are independent of safeArea. Apply the matching URL
-     * only after this view area succeeded, and ignore a stale ACK after a rapid
-     * second View-button press. */
-    if (status == 0 && mode == alt_zone_mode_get())
-        alt_show_ui_for_mode(gen, mode, "viewArea-accepted");
+    if (status != 0 || !alt_user_enable_get() || mode != alt_zone_mode_get() ||
+        __atomic_load_n(&g_alt_shown_ui_gen, __ATOMIC_ACQUIRE) != gen)
+        return;
+
+    /* A zone that keeps the URL needs nothing more: the phone lays the card out
+     * again by itself (see the safe-area centre note at CLASSICSCREEN_SAFE_X). */
+    const char *want_url = alt_cluster_url_for_mode(mode);
+    const char *shown_url = __atomic_load_n(&g_alt_shown_ui_url, __ATOMIC_ACQUIRE);
+    if (shown_url && strcmp(want_url, shown_url))
+        (void)alt_show_ui_for_mode(gen, mode, "viewArea-ack");
+}
+
+static uint32_t alt_generation_snapshot(void *session, uint32_t *active_out)
+{
+    uint32_t active = 0;
+    uint32_t match = 0;
+    pthread_mutex_lock(&alt_lock);
+    if (g_alt_session) {
+        altslot_t *s = alt_slot_find_generation(g_alt_session,
+                                                g_alt_session_gen);
+        if (s && s->threadCreated && !s->threadExited &&
+            !s->closing && !s->stop) {
+            active = g_alt_session_gen;
+            if (!session || g_alt_session == session)
+                match = active;
+        }
+    }
+    pthread_mutex_unlock(&alt_lock);
+    if (active_out)
+        *active_out = active;
+    return match;
 }
 
 static uint32_t alt_generation_for_session(void *session)
 {
-    uint32_t gen = 0;
-    pthread_mutex_lock(&alt_lock);
-    if (g_alt_session && (!session || g_alt_session == session)) {
-        altslot_t *s = alt_slot_find_generation(g_alt_session,
-                                                g_alt_session_gen);
-        if (s && s->threadCreated && !s->threadExited &&
-            !s->closing && !s->stop)
-            gen = g_alt_session_gen;
-    }
-    pthread_mutex_unlock(&alt_lock);
-    return gen;
+    return alt_generation_snapshot(session, NULL);
 }
 
 static int alt_generation_is_current(uint32_t gen)
@@ -2296,7 +2835,7 @@ static void *alt_retain_session_for_gen(uint32_t gen)
 
 static int alt_send_locked_for_gen(uint32_t gen, void *cmd, void *completion, void *ctx)
 {
-    int rc = -6735;
+    int rc = kUnsupportedErr;
     void *sess = alt_retain_session_for_gen(gen);
     if (sess) {
         rc = sess_sendcmd(sess, cmd, completion, ctx);
@@ -2310,11 +2849,11 @@ static int alt_send_locked_for_gen(uint32_t gen, void *cmd, void *completion, vo
 /* Build and ship one of the three predeclared view-area indexes. */
 static int zone_send_mode(uint32_t gen, int mode, int dur, void *completion)
 {
-    int index, rc = -6728;
+    int index, rc = kNoMemoryErr;
     void *params = NULL, *cmd = NULL, *adj = NULL, *pk = NULL, *ak = NULL;
 
     if (!gen) gen = alt_generation_for_session(NULL);
-    if (!gen) return -6735; /* callback context and queued command use one snapshot */
+    if (!gen) return kUnsupportedErr; /* callback context and queued command use one snapshot */
 
     if (mode == ALT_ZONE_SPORTSCREEN) index = 1;
     else if (mode == ALT_ZONE_CLASSICSCREEN) index = 2;
@@ -2323,7 +2862,7 @@ static int zone_send_mode(uint32_t gen, int mode, int dur, void *completion)
         !cf_dictset || !cf_str || !cf_dictseti || !cf_arrm || !arr_cb ||
         !cf_arrappi64) {
         LOG_ERROR(LOG_MODULE, "updateViewArea: CF symbols unresolved");
-        return -6735;
+        return kUnsupportedErr;
     }
 
     params = cf_dictm(0, 0, dict_keycb, dict_valcb);
@@ -2346,9 +2885,9 @@ static int zone_send_mode(uint32_t gen, int mode, int dur, void *completion)
         rc = alt_send_async_for_gen_key(gen, cmd, completion,
                                     completion ? (void *)packed : NULL, ALT_COMMAND_VIEW_AREA);
         LOG_INFO(LOG_MODULE,
-                 "updateViewArea ship mode=%s index=%d adjacent=%s dur=%dms rc=%d",
+                 "updateViewArea ship mode=%s index=%d adjacent=%s dur=%dms rc=%d%s",
                  alt_zone_name(mode), index,
-                 mode == ALT_ZONE_FULLSCREEN ? "[]" : "[0]", dur, rc);
+                 mode == ALT_ZONE_FULLSCREEN ? "[]" : "[0]", dur, rc, ap_status(rc));
     }
 done:
     if (ak && cf_rel) cf_rel(ak);
@@ -2379,16 +2918,14 @@ static void zone_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload, ui
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
- * More MHI3-ported session commands — same {type,params}+SendCommand pattern as
+ * MHI3-ported session commands — same {type,params}+SendCommand pattern as
  * the zone switch, so factored into one shipper.  Each targets the cluster
- * (CLUSTER_DISPLAY_UUID); changeUIContext is session-global (no uuid).
+ * (CLUSTER_DISPLAY_UUID).
  *
  * NOTE: changeMapZoomLevel is a SEMANTIC command (zoomDirection int), NOT a HID
  * report — it zooms the map deterministically regardless of input focus, unlike
  * the knob (whose rotation the CarPlay UI interprets contextually).
- * RE recipes (MHI3 450, keys verified): changeMapZoomLevel{uuid,zoomDirection};
- * uiAppearanceUpdate/mapAppearanceUpdate{uuid,appearanceMode,appearanceSetting};
- * changeUIContext{url}.
+ * RE recipes (MHI3 450, keys verified): changeMapZoomLevel{uuid,zoomDirection}.
  * ════════════════════════════════════════════════════════════════════════════ */
 
 /* logging completion — confirmation for the fire-and-relay commands.  ctx = the
@@ -2397,23 +2934,19 @@ static void alt_cmd_done(int status, void *resp, void *ctx)
 {
     (void)resp;
     const char *type = ctx ? (const char *)ctx : "?";
-    LOG_INFO(LOG_MODULE, "session command '%s' ack: status=%d", type, status);
+    LOG_INFO(LOG_MODULE, "session command '%s' ack: status=%d%s", type, status, ap_status(status));
 
 }
 
-/* showUI has a stateful follow-up, so unlike logging-only completions it carries
- * the immutable transport generation in ctx. A delayed response from an old
- * HTTP client must never force a keyframe on a replacement session. */
+/* showUI carries the immutable transport generation in ctx for logging.
+ * Do not chain forceKeyFrame on completion: each keyframe request triggers
+ * ~1s of heavy refining P-frames from the phone. */
 static void alt_showui_done(int status, void *resp, void *ctx)
 {
     uint32_t gen = (uint32_t)(uintptr_t)ctx;
     (void)resp;
-    LOG_INFO(LOG_MODULE, "session command 'showUI' ack: gen=%u status=%d",
-             (unsigned)gen, status);
-    if (status == 0 && alt_generation_is_current(gen))
-        alt_request_cluster_idr(gen, "showUI-accepted");
-    else if (status == 0)
-        LOG_INFO(LOG_MODULE, "showUI stale ack dropped gen=%u", (unsigned)gen);
+    LOG_INFO(LOG_MODULE, "session command 'showUI' ack: gen=%u status=%d%s",
+             (unsigned)gen, status, ap_status(status));
 }
 
 /* new params dict (uuid preset when wantUuid); NULL if CF syms not ready. */
@@ -2431,27 +2964,28 @@ static void *alt_params_new(int wantUuid)
 }
 
 /* ship {type, params} with the logging completion; consumes (releases) params. */
-static int alt_ship(uint32_t gen, const char *type, void *params) {
+static int alt_ship_seq(uint32_t gen, const char *type, void *params, uint64_t seq) {
     if (!params)
-        return -6728;
-    int rc = -6728;
+        return kNoMemoryErr;
+    int rc = kNoMemoryErr;
     void *cmd = cf_dictm(0, 0, dict_keycb, dict_valcb), *pk = NULL;
     if (cmd) {
         if (set_str(cmd, "type", type) != 0) goto done;
         pk = cf_str(0, "params", CFENC_UTF8);
         if (!pk) goto done;
         cf_dictset(cmd, pk, params);
-        unsigned key = !strcmp(type, "showUI")                ? ALT_COMMAND_SHOW_UI
-                       : !strcmp(type, "setNightMode")        ? ALT_COMMAND_NIGHT_MODE
-                       : !strcmp(type, "mapAppearanceUpdate") ? ALT_COMMAND_MAP_APPEARANCE
-                       : !strcmp(type, "uiAppearanceUpdate")  ? ALT_COMMAND_UI_APPEARANCE
-                                                              : ALT_COMMAND_GENERIC;
+        unsigned key = !strcmp(type, "showUI")         ? ALT_COMMAND_SHOW_UI
+                       : !strcmp(type, "setNightMode") ? ALT_COMMAND_NIGHT_MODE
+                                                       : ALT_COMMAND_GENERIC;
         if (!strcmp(type, "showUI"))
-            rc = alt_send_async_for_gen_key(gen, cmd, (void *)alt_showui_done,
-                                            (void *)(uintptr_t)gen, key);
+            rc = alt_send_async_for_gen_key_seq(gen, cmd, (void *)alt_showui_done,
+                                                (void *)(uintptr_t)gen, key, seq);
         else
-            rc = alt_send_async_for_gen_key(gen, cmd, (void *)alt_cmd_done, (void *)type, key);
-        LOG_INFO(LOG_MODULE, "session cmd '%s' shipped gen=%u rc=%d", type, (unsigned)gen, rc);
+            rc = alt_send_async_for_gen_key_seq(gen, cmd, (void *)alt_cmd_done,
+                                                (void *)type, key, seq);
+        LOG_INFO(LOG_MODULE, "session cmd '%s' %s gen=%u rc=%d%s", type,
+                 rc == ALT_CMD_SUPERSEDED ? "superseded" : "shipped",
+                 (unsigned)gen, rc, ap_status(rc));
     }
 done:
     if (pk && cf_rel) cf_rel(pk);
@@ -2461,65 +2995,169 @@ done:
     return rc;
 }
 
+static int alt_ship(uint32_t gen, const char *type, void *params) {
+    return alt_ship_seq(gen, type, params, 0);
+}
+
 /* Stock 210's SetNightMode command has no display UUID, so CarKit applies it
  * to the primary screen and to secondary screens which do NOT advertise a
  * per-display nightMode.  Our cluster does advertise that key, therefore the
- * same command must be repeated with its UUID.  CarKit accepts NSNumber here
- * (it reads boolValue), so set_i64 produces the same boolean semantics without
- * depending on CFLite's private boolean singleton symbols. */
-static int alt_send_cluster_night_mode(uint32_t gen, int night, const char *reason)
+ * same command must be repeated with its UUID.  Match Apple's SDK
+ * (AirPlayReceiverSession.c) by sending a CFBoolean when resolved (set_bool
+ * falls back to set_i64 otherwise, which _carEndpoint_setNightMode accepts). */
+static int alt_send_cluster_night_mode_seq(uint32_t gen, int night, const char *reason,
+                                           uint64_t seq)
 {
     void *p = alt_params_new(1);
     int rc;
-    if (!p) return -6728;
-    if (set_i64(p, "nightMode", night ? 1 : 0) != 0) {
-        cf_rel(p);
-        return -6728;
+    if (!p) {
+        LOG_WARN(LOG_MODULE,
+                 "alt: cluster nightMode=%d build failed (params) gen=%u reason=%s seq=%llu",
+                 night ? 1 : 0, (unsigned)gen, reason ? reason : "?", (unsigned long long)seq);
+        return kNoMemoryErr;
     }
-    rc = alt_ship(gen, "setNightMode", p);
-    LOG_INFO(LOG_MODULE,
-             "alt: cluster nightMode=%d uuid=%s reason=%s rc=%d",
-             night ? 1 : 0, CLUSTER_DISPLAY_UUID,
-             reason ? reason : "?", rc);
+    if (set_bool(p, "nightMode", night ? 1 : 0) != 0) {
+        cf_rel(p);
+        LOG_WARN(LOG_MODULE,
+                 "alt: cluster nightMode=%d build failed (set_bool) gen=%u reason=%s seq=%llu",
+                 night ? 1 : 0, (unsigned)gen, reason ? reason : "?", (unsigned long long)seq);
+        return kNoMemoryErr;
+    }
+    rc = alt_ship_seq(gen, "setNightMode", p, seq);
+    if (rc == 0 || rc == ALT_CMD_SUPERSEDED)
+        LOG_INFO(LOG_MODULE,
+                 "alt: cluster nightMode=%d gen=%u uuid=%s reason=%s seq=%llu rc=%d%s",
+                 night ? 1 : 0, (unsigned)gen, CLUSTER_DISPLAY_UUID,
+                 reason ? reason : "?", (unsigned long long)seq, rc, ap_status(rc));
+    else
+        LOG_WARN(LOG_MODULE,
+                 "alt: cluster nightMode=%d gen=%u uuid=%s reason=%s seq=%llu rc=%d%s",
+                 night ? 1 : 0, (unsigned)gen, CLUSTER_DISPLAY_UUID,
+                 reason ? reason : "?", (unsigned long long)seq, rc, ap_status(rc));
     return rc;
+}
+
+/* Snapshot (nightMode, g_alt_night_seq) under advert_lock and enqueue without
+ * nesting locks.  g_alt_cmd_night_seq inside g_alt_cmd_lock rejects any stale
+ * snapshot (so a racing first-IDR can never overwrite or flash behind a newer
+ * SetNightMode).  Re-checks up to 8 times if g_alt_night_seq advanced past the
+ * submitted/watermarked sequence (e.g. concurrent /info seeding). */
+static int alt_night_sync(uint32_t gen, const char *reason)
+{
+    int rc;
+    int attempts = 0;
+    if (!gen) {
+        gen = alt_generation_for_session(NULL);
+        if (!gen)
+            return kUnsupportedErr;
+    }
+    for (;;) {
+        uint64_t seq = 0, after = 0, wm = 0;
+        int night = alt_night_mode_snapshot(&seq);
+        rc = alt_send_cluster_night_mode_seq(gen, night, reason, seq);
+        if (rc == ALT_CMD_SUPERSEDED) {
+            if (!alt_command_night_watermark(gen, &wm))
+                return kUnsupportedErr;
+            (void)alt_night_mode_snapshot(&after);
+            if (after <= wm)
+                return 0;
+        } else if (rc != 0) {
+            return rc;
+        } else {
+            (void)alt_night_mode_snapshot(&after);
+            if (after == seq)
+                return 0;
+            /* Read watermark before re-sampling seq so after <= wm is exact. */
+            if (!alt_command_night_watermark(gen, &wm))
+                return kUnsupportedErr;
+            (void)alt_night_mode_snapshot(&after);
+            if (after <= wm)
+                return 0;
+        }
+        if (++attempts >= 8) {
+            LOG_WARN(LOG_MODULE,
+                     "alt: cluster nightMode sync lag after %d attempts gen=%u reason=%s seq=%llu cur=%llu",
+                     attempts, (unsigned)gen, reason ? reason : "?",
+                     (unsigned long long)seq, (unsigned long long)after);
+            return kWouldBlockErr;
+        }
+    }
 }
 
 /* This is a proven LD_PRELOAD boundary seam: MU1316 dio_manager imports and
  * calls AirPlayReceiverSessionSetNightMode at 0x155898 with
- * (session, requestedNightMode, NULL, NULL).  Preserve stock/main-screen
- * behaviour and mirror the same state to the UUID-addressed cluster display.
- * The initial value is already seeded from stock /info; any pre-session call is
- * also retained and replayed at the first stream-111 IDR, after
- * g_alt_session becomes valid. */
-typedef int (*fn_sess_set_night_t)(void *, int, void *, void *);
-HOOK_EXPORT int AirPlayReceiverSessionSetNightMode(void *session, int night,
+ * (session, requestedNightMode, NULL, NULL).  SDK signature takes Boolean
+ * (uint8_t).  Preserve stock/main-screen behaviour and mirror the same state to
+ * the UUID-addressed cluster display.  The initial value is already seeded from
+ * stock /info; any pre-session call is also retained and replayed at the first
+ * stream-111 IDR, after g_alt_session becomes valid. */
+typedef int (*fn_sess_set_night_t)(void *, uint8_t, void *, void *);
+HOOK_EXPORT int AirPlayReceiverSessionSetNightMode(void *session, uint8_t night,
                                        void *completion, void *context)
 {
     static fn_sess_set_night_t real;
+    fn_sess_set_night_t fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
     int rc;
-    int clusterRc = -6735;
+    int clusterRc = kUnsupportedErr;
+    uint8_t night_val = night ? 1u : 0u;
+    uint32_t active_gen = 0, sess_gen = 0;
+    int committed = 0;
 
-    if (!real)
-        real = (fn_sess_set_night_t)dlsym(RTLD_NEXT,
-                                          "AirPlayReceiverSessionSetNightMode");
-    if (!real) {
+    if (!fn) {
+        fn = (fn_sess_set_night_t)dlsym(RTLD_NEXT,
+                                        "AirPlayReceiverSessionSetNightMode");
+        if (fn)
+            __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+    }
+    if (!fn) {
         LOG_ERROR(LOG_MODULE, "SetNightMode real==NULL");
-        return -6740;
+        return kBadReferenceErr;
     }
 
-    g_alt_night_mode = night ? 1 : 0;
-    g_alt_night_dio_session = session;   /* this session's /info no longer seeds it */
-    rc = real(session, night, completion, context);
-    if (env_on("ALTSCREEN_HANDLE_ALT")) {
+    if (session != NULL) {
+        sess_gen = alt_generation_snapshot(session, &active_gen);
+        pthread_mutex_lock(&advert_lock);
+        int own_session = (g_advert_session == session) ||
+                          (g_advert_session == NULL && active_gen == 0);
+        if (own_session && sess_gen == 0) {
+            /* Pre-session call: retain immediately so /info and first-IDR observe it
+             * even if stock SendCommand is not yet ready or runs concurrently. */
+            g_alt_night_mode = night_val ? 1 : 0;
+            g_alt_night_dio_session = session;
+            ++g_alt_night_seq;
+            committed = 1;
+        }
+        pthread_mutex_unlock(&advert_lock);
+    }
+    rc = fn(session, night_val, completion, context);
+    if (rc == 0 && session != NULL) {
         uint32_t gen = alt_generation_for_session(session);
-        if (gen)
-            clusterRc = alt_send_cluster_night_mode(gen, g_alt_night_mode,
-                                                    "dio-update");
+        if (gen != 0) {
+            int sync_ok = 0;
+            /* Only commit/sync if no newer session took g_advert_session; for live
+             * sessions (not yet committed), commit only after stock succeeded. */
+            pthread_mutex_lock(&advert_lock);
+            if (g_advert_session == NULL || g_advert_session == session) {
+                if (!committed) {
+                    g_alt_night_mode = night_val ? 1 : 0;
+                    g_alt_night_dio_session = session;
+                    ++g_alt_night_seq;
+                }
+                sync_ok = 1;
+            }
+            pthread_mutex_unlock(&advert_lock);
+            if (sync_ok && env_on("ALTSCREEN_HANDLE_ALT"))
+                clusterRc = alt_night_sync(gen, "dio-update");
+        }
+    } else if (rc != 0 && sess_gen != 0) {
+        LOG_WARN(LOG_MODULE,
+                 "AirPlayReceiverSessionSetNightMode stock failed night=%u stock_rc=%d%s; skipping cluster sync",
+                 (unsigned)night_val, rc, ap_status(rc));
     }
 
     LOG_INFO(LOG_MODULE,
-             "AirPlayReceiverSessionSetNightMode night=%d stock_rc=%d cluster_rc=%d",
-             g_alt_night_mode, rc, clusterRc);
+             "AirPlayReceiverSessionSetNightMode night=%u stock_rc=%d%s cluster_rc=%d%s",
+             (unsigned)night_val, rc, ap_status(rc), clusterRc, ap_status(clusterRc));
     return rc; /* a cluster-only failure must never break stock main CarPlay */
 }
 
@@ -2551,8 +3189,8 @@ static void zoom_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload, ui
     if (env_on("ALTSCREEN_ZOOM_INVERT"))
         step = -step;
     rc = alt_command_zoom(0, step);
-    LOG_INFO(LOG_MODULE, "cluster zoom step=%d scheduled rc=%d uuid=%s", step, rc,
-             CLUSTER_DISPLAY_UUID);
+    LOG_INFO(LOG_MODULE, "cluster zoom step=%d scheduled rc=%d%s uuid=%s", step, rc,
+             ap_status(rc), CLUSTER_DISPLAY_UUID);
 }
 
 /* Stock 210 AirPlayReceiverSessionForceKeyFrame sends only
@@ -2567,8 +3205,8 @@ static int alt_send_cluster_idr_raw(uint32_t gen, const char *reason)
     void *p = alt_params_new(1);
     void *cmd = NULL;
     void *pk = NULL;
-    int rc = -6728;
-    if (!p) return -6728;
+    int rc = kNoMemoryErr;
+    if (!p) return kNoMemoryErr;
     cmd = cf_dictm(0, 0, dict_keycb, dict_valcb);
     if (cmd) {
         if (set_str(cmd, "type", "forceKeyFrame") != 0) goto done;
@@ -2582,8 +3220,8 @@ done:
     if (cmd && cf_rel) cf_rel(cmd);
     if (cf_rel) cf_rel(p);
     LOG_INFO(LOG_MODULE,
-             "alt: cluster forceKeyFrame uuid=%s reason=%s rc=%d",
-             CLUSTER_DISPLAY_UUID, reason ? reason : "?", rc);
+             "alt: cluster forceKeyFrame uuid=%s reason=%s rc=%d%s",
+             CLUSTER_DISPLAY_UUID, reason ? reason : "?", rc, ap_status(rc));
     return rc;
 }
 
@@ -2604,8 +3242,8 @@ static void alt_kick_viewarea(uint32_t gen)
 {
     int mode = alt_zone_mode_get();
     int rc = zone_send_mode(gen, mode, 0, NULL);
-    LOG_INFO(LOG_MODULE, "alt: initial updateViewArea mode=%s rc=%d",
-             alt_zone_name(mode), rc);
+    LOG_INFO(LOG_MODULE, "alt: initial updateViewArea mode=%s rc=%d%s",
+             alt_zone_name(mode), rc, ap_status(rc));
 }
 
 /* Cluster scene URL (DashBoard -[DBInstrumentClusterURLHandler applySettingsForClusterURL:
@@ -2620,84 +3258,81 @@ static void alt_kick_viewarea(uint32_t gen)
  *           every one defaults to disabled(2) when the key is absent
  *         maneuverLayout=topAligned|leftAligned|rightAligned -> layoutJustification 1|2|3
  *         (any other value, e.g. "no", leaves the justification unset = 0)
- * The app-side CarPlaySupport card controller (CPSInstrumentClusterCardViewController)
+ * The CarPlaySupport card controller (CPSInstrumentClusterCardViewController)
  * draws ETA + turn card for third-party apps in ONE platter: layout 1 = centred column
- * (turn card top, ETA bottom), 2/3 = 213 px column at the left/right edge of the safe
- * area (turn card top, ETA bottom).  Apple Maps reads the same scene settings.
+ * (turn card top, ETA bottom), 2/3 = column at the left/right edge of the safe area.
+ * Apple Maps reads the same scene settings. With cards and ETA hidden, explicit
+ * topAligned adds no client insets. Auto can choose a side layout that still reserves
+ * platter width: ETA hiding targets the parent view, while the inset gate checks
+ * the child contentView, which trip updates can unhide (26.6 / 27.0 static analysis).
  * The normal protocol is app -> suggestUI{urls:[...]} -> HU chooses -> showUI{uuid,url};
  * stock 210 has no policy layer, so we choose: when the 111 stream first becomes
- * decodable, after every accepted view-area switch, and on every RGI edge from Java
- * (CMD_ALT_RGI is the runtime switch).  Same URL for every zone.
- *   RGI off -> map + cards (turn card right-aligned, ETA on), so the cluster shows
- *              guidance while our BAP/KDK path is idle;
- *   RGI on  -> /map = itemType 1 (map only): the root URL is "anyContent" and Maps keeps
+ * decodable, after an accepted view-area switch when the URL changes, and on every
+ * RGI edge from Java (CMD_ALT_RGI is the runtime switch).
+ *   Cards visible -> map + cards, ETA on; fullscreen uses the user's layout,
+ *                    compact zones use topAligned.
+ *   Hide cards when RGI is active -> /map = itemType 1 (map only), ETA off,
+ *              topAligned in every zone. The root URL is "anyContent" and Maps keeps
  *              drawing its turn card + ETA there even with showETA=no (seen 2026-09-19);
  *              maneuvers and ETA come from BAP/KDK. */
-#define ALT_CLUSTER_URL_RGI_OFF "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=rightAligned&showSpeedLimit=no"
-#define ALT_CLUSTER_URL_RGI_ON  "maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=no&showSpeedLimit=no"
+#define ALT_CLUSTER_URL_RGI_OFF_LEFT   "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=leftAligned&showSpeedLimit=no"
+#define ALT_CLUSTER_URL_RGI_OFF_CENTER "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=topAligned&showSpeedLimit=no"
+#define ALT_CLUSTER_URL_RGI_OFF_RIGHT  "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=rightAligned&showSpeedLimit=no"
+#define ALT_CLUSTER_URL_RGI_ON         "maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no"
+
+static const char *alt_cluster_url_for_mode(int mode)
+{
+    if (alt_rgi_active_get() && alt_url_mode_get() == ALT_URL_MODE_MAP_WHEN_RGI) {
+        return ALT_CLUSTER_URL_RGI_ON;
+    }
+    if (mode != ALT_ZONE_FULLSCREEN) {
+        return ALT_CLUSTER_URL_RGI_OFF_CENTER;
+    }
+    switch (alt_layout_get()) {
+    case ALT_LAYOUT_LEFT:
+        return ALT_CLUSTER_URL_RGI_OFF_LEFT;
+    case ALT_LAYOUT_CENTER:
+        return ALT_CLUSTER_URL_RGI_OFF_CENTER;
+    default:
+        return ALT_CLUSTER_URL_RGI_OFF_RIGHT;
+    }
+}
 
 static const char *alt_cluster_url(void)
 {
-    return alt_rgi_active_get() ? ALT_CLUSTER_URL_RGI_ON : ALT_CLUSTER_URL_RGI_OFF;
+    return alt_cluster_url_for_mode(alt_zone_mode_get());
 }
 
 static int alt_show_ui_for_mode(uint32_t gen, int mode, const char *reason)
 {
-    const char *url = alt_cluster_url();
+    const char *url = alt_cluster_url_for_mode(mode);
     if (!gen) gen = alt_generation_for_session(NULL);
     if (!gen) {
         LOG_INFO(LOG_MODULE,
                  "alt: showUI skipped (no committed altScreen generation) reason=%s",
                  reason ? reason : "?");
-        return -6735;
+        return kUnsupportedErr;
     }
     void *p = alt_params_new(1);                        /* uuid = cluster display */
-    if (!p) return -6728;
+    if (!p) return kNoMemoryErr;
     if (set_str(p, "url", url) != 0) {
         cf_rel(p);
-        return -6728;
+        return kNoMemoryErr;
     }
     int rc = alt_ship(gen, "showUI", p);
-    LOG_INFO(LOG_MODULE, "alt: showUI mode=%s rgi=%d reason=%s uuid=%s url=%s rc=%d",
+    if (rc == 0) {
+        __atomic_store_n(&g_alt_shown_ui_url, url, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_alt_shown_ui_gen, gen, __ATOMIC_RELEASE);
+    }
+    LOG_INFO(LOG_MODULE, "alt: showUI mode=%s rgi=%d reason=%s uuid=%s url=%s rc=%d%s",
              alt_zone_name(mode), (int)alt_rgi_active_get(),
-             reason ? reason : "?", CLUSTER_DISPLAY_UUID, url, rc);
+             reason ? reason : "?", CLUSTER_DISPLAY_UUID, url, rc, ap_status(rc));
     return rc;
 }
 
 static void alt_kick_show_ui(uint32_t gen)
 {
     alt_show_ui_for_mode(gen, alt_zone_mode_get(), "first-IDR");
-}
-
-static void appearance_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload, uint32_t len, void *ctx)
-{
-    (void)type; (void)flags; (void)ctx;
-    if (!payload || len < 3) return;                    /* [target][mode][setting] */
-    void *p = alt_params_new(1);
-    if (!p) return;
-    if (set_i64(p, "appearanceMode", (uint8_t)payload[1]) != 0 ||
-        set_i64(p, "appearanceSetting", (uint8_t)payload[2]) != 0) {
-        cf_rel(p);
-        return;
-    }
-    alt_ship(0, payload[0] ? "mapAppearanceUpdate" : "uiAppearanceUpdate", p);   /* Java → current session */
-}
-
-static void uictx_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload, uint32_t len, void *ctx)
-{
-    (void)type; (void)flags; (void)ctx;
-    if (!payload || len == 0) return;
-    void *p = alt_params_new(0);                        /* changeUIContext has no uuid */
-    if (!p) return;
-    char url[512];
-    size_t n = (len < sizeof(url) - 1) ? len : sizeof(url) - 1;
-    memcpy(url, payload, n);
-    url[n] = 0;
-    if (set_str(p, "url", url) != 0) {
-        cf_rel(p);
-        return;
-    }
-    alt_ship(0, "changeUIContext", p);   /* Java → current session */
 }
 
 /* Java's confirmed RGI presentation edge.  Cached like the zone mode so a
@@ -2711,8 +3346,115 @@ static void rgi_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload, uin
     if (active == alt_rgi_active_get()) return;
     alt_rgi_active_set(active);
     int rc = alt_show_ui_for_mode(0, alt_zone_mode_get(), "rgi-edge");
-    LOG_WARN(LOG_MODULE, "alt: RGI presentation=%d -> cluster url %s rc=%d",
-             active, alt_cluster_url(), rc);
+    LOG_WARN(LOG_MODULE, "alt: RGI presentation=%d -> cluster url %s rc=%d%s",
+             active, alt_cluster_url(), rc, ap_status(rc));
+}
+
+static void cfg_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload, uint32_t len, void *ctx)
+{
+    int en, url_mode, layout, map_view, scale;
+    int url_changed, was_received;
+    (void)type; (void)flags; (void)ctx;
+    if (!payload || len < 5) {
+        LOG_WARN(LOG_MODULE, "alt: ignoring short CMD_ALT_CFG len=%u (need >=5)", (unsigned)len);
+        return;
+    }
+    en = payload[0] ? 1 : 0;
+    url_mode = payload[1] ? 1 : 0;
+    layout = (payload[2] <= 2) ? (int)payload[2] : ALT_LAYOUT_RIGHT;
+    map_view = payload[3] ? ALT_MAP_VIEW_SYNCHRONIZED : ALT_MAP_VIEW_COMPLEMENTARY;
+    scale = (payload[4] <= ALT_SCALE_COMPACT) ? (int)payload[4] : ALT_SCALE_STANDARD;
+    url_changed = (url_mode != alt_url_mode_get()) || (layout != alt_layout_get());
+    alt_user_enable_set(en);
+    alt_url_mode_set(url_mode);
+    alt_layout_set(layout);
+    alt_map_view_set(map_view);
+    alt_scale_set(scale);
+    pthread_mutex_lock(&g_alt_cfg_lock);
+    was_received = g_alt_cfg_received;
+    __atomic_store_n(&g_alt_cfg_received, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&g_alt_cfg_cond);
+    pthread_mutex_unlock(&g_alt_cfg_lock);
+    if (was_received && url_changed && en) {
+        int rc = alt_show_ui_for_mode(0, alt_zone_mode_get(), "cfg-change");
+        (void)rc;
+        LOG_WARN(LOG_MODULE, "alt: cfg enable=%d url_mode=%d layout=%d map_view=%d scale=%d -> cluster url %s rc=%d%s",
+                 en, url_mode, layout, map_view, scale, alt_cluster_url(), rc, ap_status(rc));
+    } else {
+        LOG_INFO(LOG_MODULE, "alt: cfg enable=%d url_mode=%d layout=%d map_view=%d scale=%d%s",
+                 en, url_mode, layout, map_view, scale, was_received ? "" : " (initial bus sync)");
+    }
+}
+
+/* RTSP POST /command "suggestUI" (MHI3 libairplay 450.14.2 @ 0x5d080; CarKit
+ * _CARHandleSuggestUI).  When a navigation app on the phone (Apple Maps, Google
+ * Maps, Waze, Yandex Maps, 2GIS, etc.) activates or changes state, iOS sends
+ * {type:"suggestUI", params:{urls:[...]}} over the control channel.  Stock 210
+ * forwards unknown commands to CDIOManager, which logs -6714 kNotHandledErr and
+ * answers 422 Unprocessable Entity.
+ *
+ * Claim suggestUI before stock runs so the phone receives 200 OK, log the
+ * suggested URL list, and re-assert the cluster scene URL for the current RGI
+ * presentation when stream 111 is active (a pre-stream suggestion is satisfied
+ * by initialURL in /info and by first-IDR showUI once stream 111 starts). */
+static void alt_on_control(hook_control_ctx_t *control)
+{
+    char cmdName[64];
+    char list[384];
+    long n = 0;
+    uint32_t gen;
+
+    if (!control || control->handled || !control->command) return;
+    if (alt_wireless_blocked()) return;
+    if (alt_enabled < 0) alt_enabled = env_on("ALTSCREEN_HANDLE_ALT") ? 1 : 0;
+    if (!alt_enabled || !alt_user_enable_get()) return;
+    if (alt_syms_ok != 1) (void)alt_resolve();
+    if (!cf_getcstr) return;
+    if (cf_typeof && cf_strtype && cf_typeof(control->command) != cf_strtype()) return;
+    if (!cf_getcstr(control->command, cmdName, sizeof(cmdName), CFENC_UTF8)) return;
+    if (strcmp(cmdName, "suggestUI") != 0) return;
+
+    if (control->response_out) *control->response_out = NULL;
+    control->result = 0;
+    control->handled = 1;
+
+    list[0] = '\0';
+    if (control->params && cf_str && cf_getval && cf_arrcount && cf_arridx &&
+        (!cf_typeof || !cf_dicttype || cf_typeof(control->params) == cf_dicttype())) {
+        void *k = cf_str(0, "urls", CFENC_UTF8);
+        void *arr = k ? cf_getval((void *)control->params, k) : NULL;
+        if (k && cf_rel) cf_rel(k);
+        if (arr && (!cf_typeof || !cf_arrtype || cf_typeof(arr) == cf_arrtype())) {
+            size_t w = 0;
+            long i;
+            n = cf_arrcount(arr);
+            for (i = 0; i < n; i++) {
+                void *e = cf_arridx(arr, i);
+                char url[128];
+                int r;
+                if (!e || (cf_typeof && cf_strtype && cf_typeof(e) != cf_strtype()))
+                    continue;
+                if (!cf_getcstr(e, url, sizeof(url), CFENC_UTF8))
+                    continue;
+                r = snprintf(list + w, sizeof(list) - w, "%s%s", w ? "," : "", url);
+                if (r < 0 || (size_t)r >= sizeof(list) - w)
+                    break;
+                w += (size_t)r;
+            }
+        }
+    }
+
+    gen = alt_generation_for_session(control->session);
+    if (gen) {
+        int rc = alt_show_ui_for_mode(gen, alt_zone_mode_get(), "suggestUI");
+        LOG_WARN(LOG_MODULE,
+                 "suggestUI: phone suggests %ld urls [%s] session=%p -> showUI gen=%u url=%s rc=%d%s",
+                 n, list, control->session, (unsigned)gen, alt_cluster_url(), rc, ap_status(rc));
+    } else {
+        LOG_WARN(LOG_MODULE,
+                 "suggestUI: phone suggests %ld urls [%s] session=%p -> acked (deferred to first-IDR)",
+                 n, list, control->session);
+    }
 }
 
 static void alt_forward_failed(uint32_t gen, void *context)
@@ -2728,10 +3470,9 @@ static void altscreen_init(void)
         LOG_ERROR(LOG_MODULE, "AltScreen forwarding worker create failed; advert suppressed");
     bus_on(CMD_ALT_ZOOM, zoom_on_cmd, NULL);
     bus_on(CMD_ALT_ZONE, zone_on_cmd, NULL);
-    bus_on(CMD_ALT_APPEARANCE, appearance_on_cmd, NULL);
-    bus_on(CMD_ALT_UICTX, uictx_on_cmd, NULL);
     bus_on(CMD_ALT_RGI, rgi_on_cmd, NULL);
-    LOG_INFO(LOG_MODULE, "AltScreen injector loaded (control negotiation + self-contained stream 111; cluster ZOOM/ZONE/APPEARANCE/UICTX/RGI registered; NIGHT mirrored from stock /info + SetNightMode)");
+    bus_on(CMD_ALT_CFG, cfg_on_cmd, NULL);
+    LOG_INFO(LOG_MODULE, "AltScreen injector loaded (control negotiation + self-contained stream 111; cluster ZOOM/ZONE/RGI registered; NIGHT mirrored from stock /info + SetNightMode)");
 }
 
 static void altscreen_shutdown(void)
@@ -2740,19 +3481,22 @@ static void altscreen_shutdown(void)
     altav_shutdown();
 }
 
-/* altScreen lives entirely on the AirPlay side: it negotiates the feature in
- * the SETUP response, publishes the two-display contract in /info, and owns the
- * type-111 receiver that TearDown must stop.  It reads no iAP2 message.
+/* AltScreen selects the Maps source-rate profile in iAP2 Identify, then
+ * enables the feature in the SETUP response, publishes the two-display
+ * contract in /info, and owns the
+ * type-111 receiver that TearDown must stop.
  * AirPlayReceiverSessionSetNightMode stays interposed here — it has exactly one
  * consumer, so it needs no framework seam. */
 const hook_module_def_t altscreen_module_def = {
     .name = "altscreen",
     .priority = HOOK_PRIORITY_NORMAL,
+    .on_identify = alt_maps_profile_identify,
     .on_init = altscreen_init,
     .on_shutdown = altscreen_shutdown,
     .airplay = {
         .on_setup_response = alt_on_setup_response,
         .on_server_info = alt_on_server_info,
-        .on_teardown = alt_on_teardown
+        .on_teardown = alt_on_teardown,
+        .on_control = alt_on_control
     }
 };

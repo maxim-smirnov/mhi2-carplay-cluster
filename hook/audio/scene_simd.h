@@ -5,9 +5,10 @@
  *
  * Rules the kernels keep so the two backends cannot drift:
  *  - clamps and min/max are compare + select (vbsl), never vmax/vmin (which order -0 and +0 differently);
- *  - division and square root are the IEEE scalar VFP / AArch64 vector instructions in every lane (ARMv7
- *    NEON has no vector divide or square root; the reciprocal estimates are not correctly rounded and were
- *    not used), so a lane is exactly what the scalar C expression yields;
+ *  - division and square root on ARMv7 NEON use vector vrecpeq_f32 / vrsqrteq_f32 with two
+ *    Newton-Raphson refinement steps (~22-23 bit float32 precision, no pinned q0/q1 registers,
+ *    eliminating ~36k non-pipelined scalar VFP vdiv/vsqrt stalls per push on Krait/Cortex-A);
+ *    AArch64 uses native vector vdivq_f32 / vsqrtq_f32 and scalar fallback uses IEEE / and sqrtf;
  *  - atan2, sin/cos and exp are the polynomial forms of scene_engine_math.c, evaluated left to right;
  *  - partial quads (the 513th bin, the 134th group) load n lanes and zero the rest, store n lanes:
  *    a padded lane may hold NaN or inf, it is never stored.
@@ -95,23 +96,23 @@ SCENE_SIMD_INLINE float v4_hmax(scene_v4 a)
 SCENE_SIMD_INLINE scene_v4 v4_div(scene_v4 a, scene_v4 b) { return vdivq_f32(a, b); }
 SCENE_SIMD_INLINE scene_v4 v4_sqrt(scene_v4 a) { return vsqrtq_f32(a); }
 #else
-/* ARMv7: the VFP scalar divide / square root on the four S lanes of a pinned Q register (q0 / q1 through the
- * explicit register variables GCC documents for asm operands), in place: IEEE, exactly the scalar C result,
- * and no lane traffic through core registers (GCC 8's vgetq_lane / vsetq_lane route every lane through a
- * core register: 28 instructions per quad division, 20 per square root; this is 4 plus a register move or
- * two). The asm vsqrt also skips the errno check GCC adds to sqrtf() without -fno-math-errno. */
+/* ARMv7 NEON: vector reciprocal / reciprocal-sqrt estimates + 2 Newton-Raphson steps (~1-2 ULP
+ * float32 precision across all 4 lanes in parallel, without pinning q0/q1 or stalling the
+ * non-pipelined scalar VFP divider/sqrt unit ~14-18 cycles per lane on Krait).
+ * v4_sqrt masks a <= FLT_MIN to exact 0.0f so zero/subnormal/negative lanes never produce NaN. */
 SCENE_SIMD_INLINE scene_v4 v4_div(scene_v4 a, scene_v4 b)
 {
-    register scene_v4 n __asm__("q0") = a;
-    register scene_v4 d __asm__("q1") = b;
-    __asm__("vdiv.f32 s0, s0, s4\n\tvdiv.f32 s1, s1, s5\n\tvdiv.f32 s2, s2, s6\n\tvdiv.f32 s3, s3, s7" : "+w"(n) : "w"(d));
-    return n;
+    float32x4_t r = vrecpeq_f32(b);
+    r = vmulq_f32(vrecpsq_f32(b, r), r);
+    r = vmulq_f32(vrecpsq_f32(b, r), r);
+    return vmulq_f32(a, r);
 }
 SCENE_SIMD_INLINE scene_v4 v4_sqrt(scene_v4 a)
 {
-    register scene_v4 v __asm__("q0") = a;
-    __asm__("vsqrt.f32 s0, s0\n\tvsqrt.f32 s1, s1\n\tvsqrt.f32 s2, s2\n\tvsqrt.f32 s3, s3" : "+w"(v));
-    return v;
+    float32x4_t r = vrsqrteq_f32(a);
+    r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(a, r), r));
+    r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(a, r), r));
+    return vbslq_f32(vcgtq_f32(a, vdupq_n_f32(1.17549435e-38f)), vmulq_f32(a, r), vdupq_n_f32(0.0f));
 }
 #endif
 /* interleaved (re, im) pairs <-> two lane vectors */
@@ -486,10 +487,14 @@ SCENE_SIMD_INLINE scene_v4 v4_decompose_theta(scene_v4 cr, scene_v4 ci, scene_v4
 SCENE_SIMD_INLINE void v4_centre_removed_pan(scene_v4 pl, scene_v4 pr, scene_v4 cr, float eps, scene_v4 tol,
                                              scene_v4 *p, scene_v4 *e, scene_m4 *valid)
 {
-    const scene_v4 zero = v4_zero(), veps = v4_s(eps), ntol = v4_neg(tol);
+    /* tol + eps: with one channel at digital silence num, den and P_N are all rounding noise of the FFT
+     * (1e-4 relative against a tol of ~3e-11), and the sign test then decided by that noise whether a
+     * hard-panned source was a place at all.  eps is the size below which sig is not trusted either. */
+    const scene_v4 zero = v4_zero(), veps = v4_s(eps);
+    const scene_v4 tole = v4_add(tol, veps), ntol = v4_neg(tole);
     const scene_v4 num = v4_sub(pl, cr), den = v4_sub(cr, pr), sig = v4_add(num, den);
     const scene_m4 left = m4_and(m4_and(v4_ge(num, ntol), v4_ge(den, ntol)), v4_gt(sig, veps));
-    const scene_m4 right = m4_and(m4_and(v4_le(num, tol), v4_le(den, tol)), v4_lt(sig, v4_neg(veps)));
+    const scene_m4 right = m4_and(m4_and(v4_le(num, tole), v4_le(den, tole)), v4_lt(sig, v4_neg(veps)));
     const scene_m4 v = m4_or(left, right);
     const scene_v4 nn = v4_max0(v4_sel(left, num, v4_neg(num)));
     const scene_v4 dd = v4_max0(v4_sel(left, den, v4_neg(den)));

@@ -49,8 +49,18 @@
 /* The owner helper sets this before exec. Flags alone must not turn a wired
  * DIO into a paired receiver, or enable legacy AES streams in a wireless DIO. */
 static inline int cp_dio_owner_is_wireless(void) {
-    const char *mode = getenv("MHI2Q_DIO_OWNER_MODE");
+    const char *mode = getenv("CARPLAY_DIO_OWNER_MODE");
     return mode && !strcmp(mode, "wireless");
+}
+
+/* In wireless owner mode, core wireless features (pairing, video/media,
+ * audio/MainHigh-102, AltScreen) are enabled by default unless explicitly
+ * disabled with "=0" for isolated tests or diagnostics. Wired mode is always 0. */
+static inline int cp_wireless_feature_enabled(const char *env_name) {
+    const char *flag;
+    if (!cp_dio_owner_is_wireless()) return 0;
+    flag = env_name ? getenv(env_name) : NULL;
+    return !(flag && !strcmp(flag, "0"));
 }
 
 /* Result codes */
@@ -158,5 +168,12 @@ typedef void (*hook_transport_recv_reset_t)(void);
  * per-process resources (bus connector, cover-art worker) so the LD_PRELOAD-inheriting
  * helper processes dio fork/execs load the hook inert instead of each spawning threads. */
 int hook_process_is_dio_manager(void);
+
+/* Strict-aliasing-safe dlsym assignment for object and function pointers (C99). */
+#define HOOK_LOAD_SYM(dst, handle, name) do { \
+    void *hook_sym_tmp_ = dlsym((handle), (name)); \
+    (void)sizeof(char[sizeof(dst) == sizeof(hook_sym_tmp_) ? 1 : -1]); \
+    memcpy(&(dst), &hook_sym_tmp_, sizeof(dst)); \
+} while (0)
 
 #endif /* CARPLAY_COMMON_H */

@@ -1,0 +1,72 @@
+--- a/com/luka/carplay/connectivity/CarPlaySettingsUi.java
++++ b/com/luka/carplay/connectivity/CarPlaySettingsUi.java
+@@ -145,7 +145,7 @@
+ 
+     public static final int ALTSCREEN_OFF = 0;
+     public static final int ALTSCREEN_ON = 1;
+-    public static final int ALTSCREEN_DEFAULT = ALTSCREEN_ON;
++    public static final int ALTSCREEN_DEFAULT = ALTSCREEN_OFF;
+ 
+     public static final int ALT_URL_MAP_WHEN_RGI = 0;
+     public static final int ALT_URL_CARDS_ALWAYS = 1;
+@@ -190,7 +190,7 @@
+     public static final int DEST_SHARING_STAY_CARPLAY = 1;
+     public static final int DEST_SHARING_DEFAULT = DEST_SHARING_AUDI_NAV;
+ 
+-    public static final int WIRELESS_CARPLAY_DEFAULT = 1;
++    public static final int WIRELESS_CARPLAY_DEFAULT = 0;
+     public static final int USB_CARPLAY_DEFAULT      = 1;
+     public static final int WIFI_INTERNET_DEFAULT    = 0;
+ 
+@@ -877,9 +877,7 @@
+     public static void boot(IFrameworkAccess framework) {
+         try {
+             fw = framework;
+-            try { CarPlayPresetHandler.boot(framework); } catch (Throwable t) { Log.w(TAG, "preset boot: " + t); }
+-            try { com.luka.carplay.tone.SoundControlUi.setFramework(framework); } catch (Throwable ignored) { }
+-            try { SoundProcessingProfiles.setFramework(framework); } catch (Throwable ignored) { }
++            /* TT: no settings menu and no audio hook, so sound, presets, app links and WLAN stay stock. */
+             try {
+                 FlushValuesDict.register(NAMESPACE, KEY_UPMIX);
+                 FlushValuesDict.register(NAMESPACE, KEY_SPATIAL);
+@@ -906,18 +904,6 @@
+                 FlushValuesDict.register(NAMESPACE, KEY_KEY_HOLD);
+             } catch (Throwable t) {
+                 Log.w(TAG, "flush key not registered: " + t);
+-            }
+-            try {
+-                framework.getBundleCxt().registerService(AmplifierListener.class.getName(), new AmplifierListener() {
+-                    public void updateAmplifier(int type) {
+-                        amplifier = type;
+-                        SoundControlUi.updateAmplifier(type);
+-                        requestAudioRowsEnabledState();
+-                        Log.i(TAG, "amplifier " + type + (available() ? " (audio controls enabled)" : " (audio controls disabled)"));
+-                    }
+-                }, null);
+-            } catch (Throwable t) {
+-                Log.w(TAG, "amplifier not watched, audio controls remain disabled until detected: " + t);
+             }
+             currentLevel = read();
+             currentSpatial = readSpatial();
+@@ -937,7 +923,7 @@
+             currentWifiInternet = readBounded(KEY_WIFI_INTERNET, WIFI_INTERNET_DEFAULT, 0, 1);
+             currentCursorSpeed = readBounded(KEY_CURSOR_SPEED, CURSOR_SPEED_DEFAULT,
+                 CURSOR_SPEED_VERY_SLOW, CURSOR_SPEED_FAST);
+-            int[] keyActions = defaultKeyActions(readBounded(KEY_CONSOLE_KEYS, 1, 0, 1) != 0,
++            int[] keyActions = defaultKeyActions(readBounded(KEY_CONSOLE_KEYS, 0, 0, 1) != 0,
+                 readBounded(KEY_RADIO_KEY, 0, 0, 1) != 0);
+             for (int k = 0; k < keyActions.length; k++) {
+                 keyActions[k] = keyActionFromStored(
+@@ -970,12 +956,6 @@
+             try {
+                 if (CarPlayApp.isActive()) ConsoleKeyCarPlay.install(fw);
+             } catch (Throwable t) { Log.w(TAG, "console keys boot sync: " + t); }
+-            try {
+-                AppLinksManager.getInstance().start();
+-            } catch (Throwable t) { Log.w(TAG, "applinks boot: " + t); }
+-            try {
+-                CarPlayWlanGuard.start(framework);
+-            } catch (Throwable t) { Log.w(TAG, "wlan guard boot: " + t); }
+             CursorPad.touchpadModeChanged();
+             CursorPad.cursorSpeedChanged();
+             requestMenuEnabledStatesSync();

@@ -29,6 +29,7 @@ public class TouchpadController {
     private static final int SPEED_FAST          = 300;  /* ≥ → full sweep */
     private static final int SPEED_SLOW          = 100;  /* ≤ → full precision */
     private static final int DPAD_DEAD_ZONE      = 30;
+    private static final long IDLE_REANCHOR_MS   = 500L; /* missed lift / popup gap re-anchor */
 
     /* Key codes the TouchSink knows how to translate back to Audi Key
      * objects.  Values are intentionally not the internal getKeyId()
@@ -91,9 +92,9 @@ public class TouchpadController {
     public synchronized void onOneFinger(int tpX, int tpY) {
         long now = System.currentTimeMillis();
 
-        if (prevCount != 1) {
-            /* Entering one-finger.  Anchor without emit; reset
-             * accumulators so previous drift doesn't leak in. */
+        if (prevCount != 1 || now < lastSampleMs || (now - lastSampleMs) > IDLE_REANCHOR_MS) {
+            /* Entering one-finger (or re-anchoring after a missed lift / popup gap).
+             * Anchor without emit; reset accumulators so previous drift doesn't leak in. */
             lastTpX = tpX;
             lastTpY = tpY;
             prevCount = 1;
@@ -109,8 +110,17 @@ public class TouchpadController {
         lastTpX = tpX;
         lastTpY = tpY;
 
-        accumDx += dx;
-        accumDy += dy;
+        /* Dominant-axis lock per sample: accumulate only on whichever axis
+         * moved more in this sample so slight diagonal finger drift during
+         * a vertical swipe never builds up enough accumDx to fire a phantom
+         * horizontal event at the top or bottom of a list. */
+        int absDx = dx < 0 ? -dx : dx;
+        int absDy = dy < 0 ? -dy : dy;
+        if (absDx >= absDy) {
+            accumDx += dx;
+        } else {
+            accumDy += dy;
+        }
 
         /* DEAD_ZONE gate: suppress emits until the cumulative drift
          * since touch-down exceeds it on either axis.  Once armed,

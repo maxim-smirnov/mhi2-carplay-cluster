@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,10 +13,13 @@ import time
 
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
 AUDI = HERE.parents[3]
 SDP = AUDI / "Tools/qnx-65-sdp-docker"
 BSP = AUDI / "Tools/bsp-qemu-arm/extract"
-QEMU = AUDI / "Tools/qemu-src/build/qemu-system-arm"
+_DEFAULT_QEMU = AUDI / "Tools/qemu-src/build/qemu-system-arm"
+_LAB_QEMU = REPO / "build/mhi2q-lab/engine/qemu-9.1.0/build/qemu-system-arm"
+QEMU = Path(os.environ.get("MHI2Q_QEMU_ARM", str(_DEFAULT_QEMU if _DEFAULT_QEMU.is_file() else _LAB_QEMU)))
 OUT = HERE / "out"
 IMAGE = "qnx65-armv7-toolchain:latest"
 
@@ -61,8 +65,8 @@ def main() -> None:
     CACHE_NOP=1 /proc/boot/devb-ram ram capacity=8192 blk cache=256k
     waitfor /dev/hd0t77 8
     /proc/boot/mount -t qnx4 /dev/hd0t77 /mnt/owner
-    MHI2Q_DIO_OWNER_LOCK=/mnt/owner/owner.lock
-    MHI2Q_DIO_WIRED_PRIORITY_LOCK=/mnt/owner/priority.lock
+    CARPLAY_DIO_OWNER_LOCK=/mnt/owner/owner.lock
+    CARPLAY_DIO_WIRED_PRIORITY_LOCK=/mnt/owner/priority.lock
     display_msg "=== owner QEMU test start ==="
     /proc/boot/owner_qemu_probe
     display_msg "=== owner QEMU test returned ==="
@@ -72,6 +76,7 @@ def main() -> None:
 [type=dir] /mnt/owner
 [perms=+r,+x]
 /proc/boot/libc.so.3=/work/libc.so.3
+/proc/boot/libsocket.so.3=/opt/qnx650/target/qnx6/armle-v7/lib/libsocket.so.3
 /proc/boot/procnto-smp=/work/procnto-smp
 /proc/boot/devc-serdebug=/work/devc-serdebug
 /proc/boot/waitfor=/opt/qnx650/target/qnx6/armle-v7/bin/waitfor

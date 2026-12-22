@@ -6,16 +6,17 @@
 
 ## 🎯 What it is
 
-Before the first decoded video frame arrives, the cluster needs something on screen. The production loader is **PRISM**, a GLES2 fragment shader that draws a glass Apple silhouette whose light moves inside the material, plus the `@LuKa_dev` signature (`altscreen_render/loader/prism.frag:1-2`, `tools/loader_preview/PRISM.md:1-9`). The first decoded picture stops and joins the loader thread, and native video is then presented directly, with no transition (`altscreen_render/screen_egl_present.c:959-961`). **[code]**
+Before the first decoded video frame arrives, the cluster needs something on screen. The production loader is **PRISM**, a GLES2 fragment shader that draws a glass Apple silhouette whose light moves inside the material, plus the `@LuKa_dev` signature (`altscreen_render/loader/prism.frag:1-2`, `tools/loader_preview/PRISM.md:1-9`). After the minimum waiting interval, the presenter stops and joins the loader thread and a 700 ms camera flight reveals live video through the Apple. Steady video returns to the original direct draw. The optimized flight and its tests are described in [PRISM](../../tools/loader_preview/PRISM.md). **[code]**
 
-It replaced the earlier Apple-boot loader (white logo, 12-segment HIG spinner, SF Pro signature, art baked into `common/loader_assets.h`). That shader loader was deployed and seen live at 30 fps with a clean `VIDEO_ON` takeover **[car]**. Its files no longer exist in the tree: there is no `common/loader_assets.h` and no `common/carplay_loader.*`. See `memory/loader_shader_altscreen_port.md` for the history.
+It replaced the earlier Apple-boot loader (white logo, 12-segment HIG spinner, SF Pro signature, art baked into `common/loader_assets.h`). That shader loader was deployed and seen live at 30 fps with a clean `VIDEO_ON` takeover **[car]**. Its files no longer exist in the tree: there is no `common/loader_assets.h` and no `common/carplay_loader.*`.
 
 ## 📚 The look
 
 - An opaque black window. Only two rectangles are drawn: the logo and the signature. No shader runs over the rest of the panel (`altscreen_render/loader/prism_waiting.h:5-7`).
 - A glass Apple silhouette of constant size. Only its glass and lighting develop over time (`prism.frag:54`).
 - Curved light volumes and soft internal caustics, with no external streak, orb or separate spinner (`prism.frag:1-2`, `:24-37`).
-- The `@LuKa_dev` signature in SF Rounded Medium, 122×18 panel pixels (`altscreen_render/loader/prism_baked.h:9104-9105`, `PRISM.md:4-5`).
+- Launching `altscreen_render` with `DISABLE_SIGNATURE=1` hides the signature and centers the Apple. The launcher leaves the variable unset by default.
+- The default `@LuKa_dev` signature in SF Rounded Medium, 122×18 panel pixels (`altscreen_render/loader/prism_baked.h:9104-9105`, `PRISM.md:4-5`).
 
 The artwork stays inside the selected VC safe area. The geometry comes from `altscreen_render/loader/loader_layout.h:30-42`: **[code]**
 
@@ -57,7 +58,7 @@ flowchart TB
 | Shader | `PRISM_WAITING_GLES` in the generated `altscreen_render/loader/prism_baked.h:9339`. Its source is `altscreen_render/loader/prism.frag`. It is compiled as `loader_program` (`screen_egl_present.c:247-288`). |
 | Uniforms | `iRes`, `iTime`, `uContent`, `uSigRect`, `uMaterial`, `uSig`, set each frame in `ep_loader_frame` (`screen_egl_present.c:738-784`). |
 | Art | Two PNGs embedded in `prism_baked.h`: a 512×512 material and the signature. They are decoded from memory by a PNG-only `stb_image` (`STBI_NO_THREAD_LOCALS`, `altscreen_render/loader/prism.c:1-18`). There is no file IO at boot. |
-| Timing | The loader starts on the completed silhouette at `t = 2.7 s` (`EP_PRISM_VISIBLE_MS`, `screen_egl_present.c:808-812`). It runs at a 33.3 ms period, and at 66.7 ms while a stream is pending decode (`altscreen_render/pipeline_timing.h:6-9`, `screen_egl_present.c:830-832`). |
+| Timing | The loader starts with a visible contour and partial fill at `t = 1.05 s` (`PRISM_START_MS`). It runs at a 33.3 ms period, and at 66.7 ms while a stream is pending decode (`altscreen_render/pipeline_timing.h:6-9`, `screen_egl_present.c:830-832`). |
 | Stop | The stop request does not take `gl_lock`. If the join times out in an EGL/Adreno wedge, the renderer exits safely instead of freeing live images (`screen_egl_present.c:878-914`, `ALT_LOADER_STOP_WAIT_MS = 750`). |
 | Build | `altscreen_render/Makefile` builds `loader/prism.c` into the QNX sink and depends on the four loader headers. |
 
@@ -65,22 +66,29 @@ flowchart TB
 
 `tools/loader_preview/` holds `prism_preview.c`, the macOS preview, which uses the same loader implementation. Controls are **R** replay, **V** full/compact, **S** Sport/Classic, **G** guides, **Space** pause, and **Esc** close. Stills are captured with `--time`, `--capture`, `--frames`, `--view` and `--style`. `make bake` regenerates `prism_baked.h` from the material and signature generators (`bake_prism.py`, `prepare_material.py`, `prepare_signature.py`), which needs Python, Pillow, NumPy, SciPy and the local macOS font (`tools/loader_preview/PRISM.md:32-58`). **[code]**
 
-## 🔄 Waiting-only lifecycle
+## 🔄 Waiting and flight lifecycle
 
-The loader is a **waiting** animation, never a compositor over video. The rules as implemented and tested (2026-09-14 "PRISM cleanup" candidate): **[code]**
+The waiting shader and short flight shader have separate lifetimes. Current behavior: **[code]**
 
 - One existing managed RGBA plane 99 at 1440×542; no new plane, process, Java context or shell monitor.
 - A 30 Hz thread draws PRISM only while waiting. The shader has no video sampler, no zoom and no refraction of video.
-- Each waiting frame clears to opaque black and draws the logo and signature rectangles in one batch. Shader coverage is **2.40 %** of the panel in the full layout and **1.67 %** in compact; these are areas, not a measured GPU speed-up.
-- The first decoded picture stops and joins the thread before drawing; later pictures go straight from their native-32m EGLImage to the window, one draw and swap each, with no intermediate framebuffer, copy or queue. Only unused waiting-frame time is slept; video gets no added timer.
-- Normal decoder teardown restarts the artwork after releasing its buffers. A caught-up or temporarily quiet stream does **not** restart the loader.
-- The renderer's control loop to Java starts only after the first PRISM frame is published, so Java's first `VIDEO_OFF` means "loader ready, no video yet". Java holds the previous cluster context until that first `VIDEO_OFF` or `VIDEO_ON` ([Cluster Contexts](../cluster-and-rgi/CLUSTER_CONTEXTS.md)).
+- Each waiting frame clears to opaque black and draws the logo and signature rectangles in one batch. Shader coverage is **3.42 %** of the panel in the full layout and **2.34 %** in compact with the signature enabled; these are areas, not a measured GPU speed-up.
+- The first decoded picture joins the waiting thread and caches only the Apple and signature once in a 256×256 crop at native pixel density. A 700 ms single-pass shader combines this cache, the logo mask and the current native video image. Then subsequent video uses the original direct draw, with no extra pass or video copy. A held, client-owned OMX picture lets a static map complete the animation; newer pictures can replace it.
+- Decoder teardown joins the video presenter and stops the loader without another draw. The last RGBA swap remains until Java restores the stock map, so disconnect cannot flash PRISM. The next decoder start synchronously posts a fresh PRISM frame. A caught-up or temporarily quiet stream does **not** restart the loader.
+- `LOADER_READY` (0x83) confirms a freshly posted waiting frame for the current decode generation; `VIDEO_ON` confirms video. `VIDEO_OFF` invalidates readiness and never starts PRISM. Java gates plane 99 takeover on these explicit readiness events, and clears readiness on lifecycle stop. Native renderer and Java must be updated together. ([Cluster Contexts](../cluster-and-rgi/CLUSTER_CONTEXTS.md)).
+
+- Every status packet echoes the 24-bit `CMD_READINESS` request epoch in bytes 1..3. Module start clears readiness and queues a new epoch before publishing the target context; stop rejects all replies. The epoch check and readiness/video update share the lifecycle lock. A new control peer invalidates the old state and receives the current request. The native loop samples state after receiving a request, including when a surviving stream stays ON. No extra waiting timer or packet size change is required.
 
 The video path around it keeps per-picture external-image rebinding, `glFinish` before buffer recycling, the 750 ms stop watchdog, the 1000 ms input deadline (`ALT_INPUT_WAIT_MS`, `pipeline_timing.h:8`), receipt-time diagnostics and no output-age dropping ([AltScreen Frame Rate](ALTSCREEN_FRAME_RATE.md)).
 
-Cold boot on 2026-09-16 still showed about 1.5 s of black: `Screen/EGL open` took **1349 ms** and the first OMX start **755 ms**, and Java had selected ctx 81 before the renderer connected. The renderer-ready wait removes the empty-plane selection without adding a minimum loader duration; the visible duration after the next reboot is **[open]**. **[car]**
+Cold boot on 2026-09-16 still showed about 1.5 s of black: `Screen/EGL open` took **1349 ms** and the first OMX start **755 ms**, and Java had selected ctx 81 before the renderer connected. The readiness check prevents Java from selecting an empty plane. The current presenter also holds the waiting image for at least 1000 ms per incoming stream. The September capture predates that behavior. **[car]**
 
 Sources: `ALTSCREEN_PRISM_WAITING_2026_09_14`, `ALTSCREEN_VC_NAV_STATUSBAR`
+
+Surface readiness is separate from [stock Navigation initialization](../cluster-and-rgi/NAV_INITIALIZING_SCREEN.md).
+The renderer-ready wait avoids selecting an empty CarPlay plane; it does not
+clear the stock NAVSD INITIALIZING screen. The earlier NAVSD workaround was
+removed after the owner's cold-boot test.
 
 ## ⏱️ Renderer start cost
 
@@ -110,7 +118,7 @@ Sources: `ALTSCREEN_LATENCY_AUDIT_2026_09_14`, `ALTSCREEN_PRISM_WAITING_2026_09_
 
 ## 🏠 No main-screen startup loader
 
-The HU cursor and main-screen startup overlay experiment was removed on 2026-09-14. Stock `libairplay.so` owns main stream 110 and displayable 59; HU context 78 is again `{16, 59}`; the hook does not interpose main-video config/render or publish an extra HU readiness protocol, and stock `TMDeviceControl` owns the Smartphone Integration identity and selected menu item. The MMI touchpad now drives CarPlay's native trackpad focus mode (the DPAD `TouchpadController` was removed on 2026-09-23; see [Architecture](../reference/ARCHITECTURE.md#mmi-touchpad)); touchscreen and console selection/rotation use stock DSI paths; there is no pointer plane, pointer transport or synthetic click. The supervisor starts only `maneuver_render` and `altscreen_render`; the card installer removes the old HU renderer executable on upgrade. That removal was verified locally, not on a physical HU at the time. **[code]**
+The September 2026 main-screen startup animation was removed. Stock CarPlay still presents the main video, and the supervisor starts the maneuver and AltScreen renderers. Today the native cursor overlay draws a ring above the central CarPlay screen. In Cursor mode one finger moves the ring, pressing the knob clicks, and touching and sliding two fingers drags. D-pad mode provides directional navigation. [MMI touch cursor](../reference/MMI_TOUCH_CURSOR.md)
 
 Sources: `CARPLAY_STARTUP_LOADER_PLAN`
 
@@ -118,15 +126,15 @@ Sources: `CARPLAY_STARTUP_LOADER_PLAN`
 
 Offline checks: `make -C tools/loader_preview check check-bake` and `make -C altscreen_render hostcheck` (syntax-only against stub headers, `altscreen_render/Makefile:60-67`). The Docker ARM build via `scripts/build_renderers.sh` asserts `emutls = 0` (`scripts/build_renderers.sh:95-100`). **[code]**
 
-Before the old shader was deleted, the production waiting artwork matched the original PRISM at stream-mix zero within **1/255 per channel** across four VC layouts and six phases. `test_prism_waiting.c` compares full-panel and bounded draws, the six artwork uniforms, black safe-area margins and opaque output. `altscreen_present_test.c` runs the real presenter against GL/Screen stubs: loader stop/join before video, no waiting redraw after the first frame, one draw per picture, external-image refresh, GPU completion before post, swap-failure reporting and reconnect, under ASan/UBSan. The ARM build is only a link/ABI check; Adreno 320 timing needs the car.
+Before the old shader was deleted, the production waiting artwork matched the original PRISM at stream-mix zero within **1/255 per channel** across four VC layouts and six phases. `test_prism_waiting.c` compares full-panel and bounded draws, the eight artwork uniforms, black safe-area margins and opaque output. `altscreen_present_test.c` runs the real presenter against GL/Screen stubs: loader stop/join before video, no waiting redraw after the first frame, one draw per picture, external-image refresh, GPU completion before post, swap-failure reporting and reconnect, under ASan/UBSan. The ARM build is only a link/ABI check; Adreno 320 timing needs the car.
 
-`PRISM.md` itself says that Adreno performance, Screen pacing and reconnect behaviour still need HU testing (`tools/loader_preview/PRISM.md:69`). The on-unit look and pacing of PRISM are therefore **[open]**. See `memory/graphics_root_egl_trap.md`, `memory/qnx_tls_emutls_trap.md`, and [Video Pipeline](VIDEO_PIPELINE.md) for the delivery path the loader hands over to.
+The September cold-boot measurement above includes the first PRISM waiting frame on the vehicle. Host tests cover the newer transition into live video. Measuring its frame pacing on the Adreno 320 and checking it across a physical reconnect still require a vehicle run. [PRISM test scope](../../tools/loader_preview/PRISM.md) · [Video pipeline](VIDEO_PIPELINE.md)
 
 ---
 
 ## 📌 Related
 
-`altscreen_render` is a persistent renderer. `carplay_monitor.sh` starts or adopts it, restarts it only when it is missing, and leaves it alive across ordinary `dio_manager` exits. Java never spawns or kills it (`deploy/smartphone_integrator/README.md:72-89`). See [Reconnect and Lifecycle](RECONNECT_AND_LIFECYCLE.md) and [AltScreen and Video overview](README.md); for the HMI start order that decides what appears first see [HMI Startup and Identity](../connect-and-usb/HMI_STARTUP_AND_IDENTITY.md), and for the renderer log audit [Production Audits](../build-and-deploy/PRODUCTION_AUDITS.md).
+`altscreen_render` is a persistent renderer. `carplay_monitor.sh` starts or adopts it, restarts it only when it is missing, and leaves it alive across ordinary `dio_manager` exits. Java never spawns or kills it (`deploy/smartphone_integrator/README.md:72-89`). See [Reconnect and Lifecycle](RECONNECT_AND_LIFECYCLE.md) and [AltScreen and Video overview](README.md); for the HMI start order that decides what appears first see [HMI Startup and Identity](../connect-and-usb/HMI_STARTUP_AND_IDENTITY.md), and for the renderer log audit [Production Audits](../build-and-deploy/archive/PRODUCTION_AUDITS.md).
 
 ## 📚 Sources
 
@@ -136,4 +144,4 @@ Merged originals were removed from the tree after this note absorbed them; they 
 - `ALTSCREEN_LATENCY_AUDIT_2026_09_14` — the removed compositor, the 30 s black report, superseded candidates.
 - `CARPLAY_STARTUP_LOADER_PLAN` — removal of the HU main-screen overlay and cursor.
 - `ALTSCREEN_VC_NAV_STATUSBAR` — renderer-ready ordering and cold-boot timings.
-- `tools/loader_preview/PRISM.md`, `memory/loader_shader_altscreen_port.md`.
+- [PRISM waiting screen and transition](../../tools/loader_preview/PRISM.md).

@@ -68,7 +68,7 @@ in this workspace reports **320.17.1**, so its addresses are not 280 addresses.
 
 The decisive receiver handlers and HTTP completion ordering were also
 decompiled from this exact local 280 build. Excerpts:
-[output/airplay280_pairing](../../wireless/output/airplay280_pairing).
+output/airplay280_pairing (`wireless/output/airplay280_pairing`; local generated artifact).
 For the iOS endpoint requirement, see
 [ios_wireless_session_gates.md](IOS_WIRELESS_SESSION_GATES.md).
 
@@ -135,7 +135,7 @@ configured code is **`3939`**. This is corroborated on the phone side:
 - iOS 27 `_coreUtilsPairing_PerformSetup`, VA `0x25104E40C`, passes the same
   string at `0x25104E4D8` when `requirePIN` is false. CFString
   `0x275B009A0` resolves to `"3939"` at `0x2511BAE5D` in the extracted cache.
-  See [ios27_pair_setup.c](../../wireless/output/airplay280_pairing/ios27_pair_setup.c).
+  See ios27_pair_setup.c (`wireless/output/airplay280_pairing/ios27_pair_setup.c`; local generated artifact).
 
 This identifies the no-PIN protocol mode, not a Bluetooth PIN, a chip secret,
 or evidence that every AirPlay pairing mode uses that code.
@@ -223,8 +223,8 @@ at `0x24F343A84`; its pairing-peer CU identifier getter is `0x25109C0F4`.
 **Integration defect corrected 2026-09-29:** the vendored codec still calls
 StartSession field 4 `public_key`, but [daemon/src/control.rs](../../wireless/daemon/src/control.rs)
 now binds it to the active receiver's pairing identifier over IPC operation 5.
-The obsolete `MHI2Q_CP_PUBLIC_KEY` setting is rejected; optional
-`MHI2Q_CP_PAIRING_ID` pins the expected identifier. The old requirement for
+The obsolete `CP_PUBLIC_KEY` setting is rejected; optional
+`CP_PAIRING_ID` pins the expected identifier. The old requirement for
 64 hexadecimal characters was incorrect. Any published `pk` remains a separate
 value. A 64-hex identifier is not inherently invalid if it really is the stored
 pairing identifier; hex length is not the validation contract.

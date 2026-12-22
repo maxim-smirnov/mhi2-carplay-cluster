@@ -1,0 +1,27 @@
+--- a/com/luka/carplay/rgd/BAPBridge.java
++++ b/com/luka/carplay/rgd/BAPBridge.java
+@@ -698,6 +698,8 @@
+ 
+     public boolean engageTakeover() {
+         if (!initialized) return false;
++        /* TT: Audi navigation keeps the tile until a CarPlay route starts (onStart). */
++        if (com.luka.carplay.tt.TtKdk.tileAreaIfActive() != null) return true;
+         try {
+             takeoverEngaged = true;
+             if (csRef == null) initClusterAccess();
+@@ -1008,8 +1010,14 @@
+              * This path also runs when navigation ends within a session, so without
+              * this guard the gate would reopen mid-session and stock nav RG could reappear on
+              * the cluster.  disengageTakeover() (on real disconnect) is the only reopen. */
+-            if (!takeoverEngaged)
++            if (!takeoverEngaged) {
++                /* The next CarPlay route has to stop an Audi route started in between. */
++                nativeStopAttempted = false;
++                nativeStopWasRouteAbsent = false;
++                nativeAbortIssued = false;
++                nativeStopLogState = -1;
+                 com.luka.carplay.core.AltScreenNavStatusGate.setRouteGuidanceBlocked(false);
++            }
+ 
+             /* The cluster RG-state override is always dropped above: forceClusterRouteInfoState
+              * restores the value the DSI last reported, so a native route that really is

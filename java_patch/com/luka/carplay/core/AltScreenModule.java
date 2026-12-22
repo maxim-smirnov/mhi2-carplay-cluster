@@ -38,15 +38,18 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
     private static final String TAG = "AltScreen";
 
     public static final int TERMINAL_CLUSTER  = 1;    /* LVDS2 */
-    /* The two CarPlay cluster contexts; composition is defined in DisplayManagerMIB2High. */
-    public static final int CTX_CLUSTER       = 80;   /* nav active: {98 maneuver, 101/102 backing, 99 map} */
-    public static final int CTX_CLUSTER_MAP   = 81;   /* no nav: {99 map} only (no backing box, no maneuver) */
-    public static final int CTX_STOCK_CLUSTER = 74;
+    /* The three CarPlay cluster contexts; composition is defined in DisplayManagerMIB2High. */
+    public static final int CTX_CLUSTER               = 80;   /* nav active + CarPlay map: {98 maneuver, 101/102 backing, 99 map} */
+    public static final int CTX_CLUSTER_MAP           = 81;   /* no nav + CarPlay map: {99 map} only (no backing box, no maneuver) */
+    public static final int CTX_CLUSTER_STOCK_MAP_NAV = 82;   /* nav active + stock map: {98 maneuver, 101/102 backing, 33 stock map} */
+    public static final int CTX_STOCK_CLUSTER         = 74;
     private static final int CTX_BOUNCE       = 72;   /* kombi map — never ours; forces a real ctx change */
     private static final int BOUNCE_SLEEP_MS  = 180;  /* preContextSwitchHook settle (proven driver) */
     private static final long CONTEXT_RECONCILE_MS = 250L;
-    private static final int CLUSTER_FPS      = 30;   /* cluster encoder rate; MOST/encoder may cap below this */
+    private static final int CLUSTER_FPS      = 30;   /* MOST cluster encoder rate (unused on direct-LVDS FPK) */
     private static final int KOMBI_TYPE_G24   = 4;
+    private static final int SYSCONST_KOMBI_VARIANT = 541;
+    private static final int KOMBI_KDK_VIA_DISPLAYABLES = 2; /* A5/B9 FPK: direct LVDS2, stock never calls setUpdateRate */
     public static final int VIEWAREA_FULLSCREEN = 0;
     public static final int VIEWAREA_SMALLSCREEN = 1;
     private static final int VIEWAREA_SPORTSCREEN = 1;
@@ -71,6 +74,12 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
     /* true while the cluster is on OUR context (set AFTER the physical switch completes). */
     private static volatile boolean clusterActive = false;
     private static volatile boolean platformSupported = true;
+    /* Stock CombiMapController only calls DisplayManager.setUpdateRate() on non-FPK (MOST)
+     * clusters (sysConst(541) != 2). On FPK/LVDS2 (displaymanager.json: Display 4 -> LVDS2),
+     * DisplayManager.setUpdateRate() blindly wakes unused videoencoderservice (CASIMostEncoder),
+     * which loops isoTX2/Venc1 open/close ~20x/s and triggers Qualcomm videoCore VCD_HWTimeoutHandler
+     * deadlock when altscreen_render opens Vdec2. Default true preserves MOST + unit tests. */
+    private static volatile boolean useMostEncoderRate = true;
     private boolean enabled;
 
     /**
@@ -89,7 +98,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
      * even if the bus is momentarily reconnecting.
      */
     public static boolean consumeSteeringWheelScale(int steps) {
-        if (!isConnected()) return false;
+        if (!isClusterMapActive()) return false;
 
         if (steps != 0) {
             if (steps > 127) steps = 127;
@@ -101,12 +110,24 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         return true;
     }
 
-    /* true from start() (BEFORE any switch) until stop() — i.e. we intend to own the cluster this whole
-     * session.  The switchToTargetContext View-pin reads THIS, not clusterActive: pinning on the
+    /** True while CarPlay's map stream (plane 99, ctx 80/81) is intended for the cluster. */
+    public static boolean isClusterMapActive() {
+        return platformSupported
+            && com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled()
+            && (connected || videoAvailable);
+    }
+
+    /* true from start() (BEFORE any switch) until stop() whenever CarPlay owns a cluster context
+     * (ctx 80/81 when Maps on Cluster is On, or ctx 82 when Maps on Cluster is Off and RGI is active).
+     * The switchToTargetContext View-pin reads THIS, not clusterActive: pinning on the
      * applied state leaves a ~180ms window during the first switch where a View press could steal
      * terminal 1 to the stock map (worker then thinks it still owns ctx → stuck).  Intent-based pin
      * closes that window from t0. */
-    public static boolean isConnected() { return platformSupported && (connected || videoAvailable); }
+    public static boolean isConnected() {
+        return platformSupported
+            && (connected || videoAvailable)
+            && (com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled() || navActive);
+    }
 
     /** DisplayManagerMIB2High uses this to distinguish our serialized 72/80/81/74
      * writes from stock screen-controller requests while CarPlay owns terminal 1. */
@@ -118,6 +139,12 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         try { return fw != null && fw.framework() != null
             && fw.framework().getKombiType() != KOMBI_TYPE_G24; }
         catch (Throwable t) { return true; }  /* only an explicit G24 value disables the feature */
+    }
+
+    static boolean isFpkDirectLvds(FrameworkRef fw) {
+        try { return fw != null && fw.framework() != null
+            && fw.framework().getSysConst(SYSCONST_KOMBI_VARIANT) == KOMBI_KDK_VIA_DISPLAYABLES; }
+        catch (Throwable t) { return false; }
     }
 
     /* desiredCtx = target published by start()/stop(); currentCtx = what the worker last applied.
@@ -134,12 +161,14 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
      * stream is already decoding; without this fallback the module remains on
      * stock ctx 74 while displayable 99 renders invisibly. */
     private static volatile boolean videoAvailable = false;
-    /* Independent of videoAvailable: VIDEO_OFF still has a posted PRISM frame.
-     * The native control loop starts only after av_sink_open posts that frame.
-     * Keep the existing context until then, rather than selecting an empty 99
-     * during cold Screen/EGL initialization. Guarded by LOCK. */
+    /* A ready surface belongs to a specific lifecycle request. Guarded by LOCK. */
     private static boolean rendererReady;
+    private static int rendererEpoch;
     private static volatile boolean navActive = false;
+    /* "Hidden" far-route option: our overlay is closed on purpose while the turn is far. Keep the
+     * hook's RGI state on, so the Maps cluster URL follows the Map Cards setting instead of
+     * flipping to the cards-visible one for the gap. */
+    private static volatile boolean farHold = false;
     private static boolean navHidePending;
     private static volatile boolean acceptVideoFallback = false;
     private static int lifecycleGeneration;
@@ -189,7 +218,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
      *  SteeringWheelInputModule already gates this callback to the confirmed
      *  VC map tab. Route-info is meaningful only with an active RGI snapshot. */
     public static void onSteeringWheelOkPressed() {
-        if (!isConnected() || !isNavActive()) {
+        if (!isConnected() || !isRouteInfoActive()) {
             return;
         }
         InfoModeListener listener = infoModeListener;
@@ -282,6 +311,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
 
     public void onFrame(int type, int flags, byte[] payload, int len) {
         if (type == CarplayBus.EVT_HELLO) {
+            com.luka.carplay.connectivity.CarPlaySettingsUi.sendAltConfigToHook();
             sendViewAreaMode("hook-hello");
             synchronized (LOCK) { sendRgiStateLocked(); }
         } else if (type == CarplayBus.CMD_ALT_ZONE_ACK && payload != null && len >= 5) {
@@ -291,27 +321,36 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
                        | ((payload[3] & 0xff) << 16)
                        | ((payload[4] & 0xff) << 24);
             Log.i(TAG, "viewArea ack mode=" + viewAreaName(mode)
-                + " status=" + status);
+                + " status=" + status + ApStatus.suffix(status));
         }
     }
 
+    private static int mapOverlaySeq;
+
     /** Recompute desiredCtx from connected/navActive and wake the worker. Caller must NOT hold LOCK. */
     private static void republish() {
-        boolean ownCluster;
+        boolean ownClusterMap;
         boolean rgi;
         boolean rgiQueued;
+        int overlaySeq;
         synchronized (LOCK) {
-            ownCluster = connected || videoAvailable;
-            desiredCtx = !ownCluster ? CTX_STOCK_CLUSTER : (navActive ? CTX_CLUSTER : CTX_CLUSTER_MAP);
-            rgi = ownCluster && navActive;
+            boolean sessionActive = connected || videoAvailable;
+            ownClusterMap = com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled()
+                && sessionActive;
+            if (!sessionActive) {
+                desiredCtx = CTX_STOCK_CLUSTER;
+            } else if (ownClusterMap) {
+                desiredCtx = navActive ? CTX_CLUSTER : CTX_CLUSTER_MAP;
+            } else {
+                desiredCtx = navActive ? CTX_CLUSTER_STOCK_MAP_NAV : CTX_STOCK_CLUSTER;
+            }
+            rgi = ownClusterMap && (navActive || farHold);
             rgiQueued = sendRgiStateLocked();
+            overlaySeq = ++mapOverlaySeq;
             LOCK.notifyAll();
         }
+        AltScreenNavStatusGate.setMapOverlayBlocked(ownClusterMap, overlaySeq);
         Log.i(TAG, "rgi send active=" + rgi + " reason=republish queued=" + rgiQueued);
-        /* Stock Navigation can publish NAVSD INITIALIZING while its map is loading.
-         * That state masks the independent CarPlay cluster plane, so keep it gated
-         * for exactly the same lifetime as our physical context ownership. */
-        AltScreenNavStatusGate.setAltScreenActive(ownCluster);
     }
 
     /** Mirror the confirmed RGI presentation to the hook, which selects the Maps cluster URL
@@ -322,41 +361,90 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
      *  at module-start and on the hook's hello, like the view-area mode, because a
      *  respawned hook starts at "off" and a session may end without stop(). */
     private static boolean sendRgiStateLocked() {
-        boolean rgi = (connected || videoAvailable) && navActive;
+        boolean rgi = com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled()
+            && com.luka.carplay.connectivity.CarPlaySettingsUi.isRgiEnabled()
+            && (connected || videoAvailable) && (navActive || farHold);
         return CarplayBus.getInstance().sendBinary(CarplayBus.CMD_ALT_RGI,
             new byte[] { (byte) (rgi ? 1 : 0) });
     }
 
-    /** Data-plane fallback for transient/incorrect TMDev lifecycle events. */
-    public static void setVideoAvailable(boolean available) {
+    /** Called under LOCK before publishing a new plane-99 target. No socket IO. */
+    private static void beginRendererSessionLocked() {
+        rendererEpoch = (rendererEpoch % 0xFFFFFF) + 1;
+        rendererReady = false;
+        videoAvailable = false;
+        AltscreenControlServer.requestRendererState(rendererEpoch);
+    }
+
+    /** Validate and publish together: stop() cannot fall between the epoch check
+     * and the readiness write. Token zero is an unrequested/legacy snapshot. */
+    static void applyRendererState(int epoch, boolean ready, boolean video) {
         synchronized (LOCK) {
-            if (!platformSupported) return;
-            if (available && !connected && !acceptVideoFallback) {
-                return;
-            }
-            if (videoAvailable == available) return;
-            videoAvailable = available;
+            if (!connected || epoch == 0 || epoch != rendererEpoch) return;
+            rendererReady = ready;
+            videoAvailable = platformSupported && video;
+            LOCK.notifyAll();
         }
-        Log.i(TAG, "videoAvailable=" + available + " connected=" + connected);
         republish();
     }
 
-    /** Surface readiness from the current renderer control peer, not stream activity. */
-    static void setRendererReady(boolean ready) {
+    /** Current control peer disappeared/replaced. Its reader is serialized with
+     * replacement in AltCtl; keep the epoch so the new peer can answer it. */
+    static void invalidateRendererState() {
         synchronized (LOCK) {
-            if (rendererReady == ready) return;
-            rendererReady = ready;
+            rendererReady = false;
+            videoAvailable = false;
             LOCK.notifyAll();
         }
-        Log.i(TAG, "rendererReady=" + ready);
+        republish();
     }
 
+    private static int navHideGeneration;
+    private static final long NAV_HIDE_TIMEOUT_MS = 1500L;
+
     /** Navigation owns the context; VC alone controls KDK opacity. On route end,
-     * retain the composition until VC withdraws visibility, without a guessed timer. */
+     * retain the composition until VC withdraws visibility, with a bounded fallback
+     * so a missing FctID 44 callback never wedges ctx 80/82 or CMD_ALT_RGI=1. */
     public static void setNavActive(boolean active) {
+        final int hideGen;
+        boolean scheduleFallback = false;
         synchronized (LOCK) {
             navHidePending = !active && navActive && ClusterLayerController.isKdkVisible();
             navActive = active || navHidePending;
+            hideGen = ++navHideGeneration;
+            scheduleFallback = navHidePending;
+        }
+        republish();
+        if (scheduleFallback) {
+            Thread fallback = new Thread(new Runnable() {
+                public void run() {
+                    try { Thread.sleep(NAV_HIDE_TIMEOUT_MS); }
+                    catch (InterruptedException e) { return; }
+                    boolean release = false;
+                    synchronized (LOCK) {
+                        if (navHidePending && navHideGeneration == hideGen) {
+                            navHidePending = false;
+                            navActive = false;
+                            release = true;
+                        }
+                    }
+                    if (release) {
+                        Log.w(TAG, "navHidePending timed out (" + NAV_HIDE_TIMEOUT_MS + "ms) -> releasing nav context");
+                        republish();
+                    }
+                }
+            }, "carplay-nav-hide-fallback");
+            fallback.setDaemon(true);
+            try { fallback.start(); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** "Hidden" far-route option: set before the overlay closes and cleared after it has reopened
+     *  (or the route ended), so the hook never sees a gap in the RGI state. */
+    public static void setFarHold(boolean hold) {
+        synchronized (LOCK) {
+            if (farHold == hold) return;
+            farHold = hold;
         }
         republish();
     }
@@ -377,6 +465,16 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
 
     public static boolean isNavActive() { return navActive; }
 
+    /** Route info (status text, roller toggle) is live: guidance is active, or the Hidden option
+     *  holds the overlay closed on purpose. */
+    public static boolean isRouteInfoActive() { return navActive || farHold; }
+
+    /** Re-evaluate cluster ownership after a settings change. */
+    public static void onSettingsChanged() {
+        republish();
+        com.luka.carplay.cluster.ClusterLayerController.reapply();
+    }
+
     public String name() { return "altscreen"; }
 
     public boolean start(FrameworkRef fw) {
@@ -388,6 +486,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
             return true;
         }
         platformSupported = true;
+        useMostEncoderRate = !isFpkDirectLvds(fw);
         enabled = true;
 
         IDisplayManager d = null;
@@ -413,23 +512,26 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         bus.on(CarplayBus.CMD_ALT_ZONE_ACK, this);
         sendViewAreaMode("module-start");
 
+        boolean startOwnClusterMap;
+        int startOverlaySeq;
         /* Publish the new session target before a new worker can observe currentCtx=-1. */
         synchronized (LOCK) {
             /* A replaced DisplayManager invalidates the cached currentCtx — reset so the worker
              * re-applies the desired ctx to the new one.  (In practice the same object each session.) */
             if (dm != d) { dm = d; currentCtx = -1; }
             connected = true;
+            beginRendererSessionLocked();
             navActive = false;
+            farHold = false;
             navHidePending = false;
             clusterActive = false;
             acceptVideoFallback = true;
             lifecycleGeneration++;
-            desiredCtx = CTX_CLUSTER_MAP;
+            startOwnClusterMap = com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled();
+            desiredCtx = startOwnClusterMap ? CTX_CLUSTER_MAP : CTX_STOCK_CLUSTER;
             sendRgiStateLocked();   /* navActive is false here: reset the hook's URL state */
+            startOverlaySeq = ++mapOverlaySeq;
         }
-        /* Do not wait for the stock Navigation service.  Publish ownership now;
-         * prepareCombiBAPService() applies it synchronously if the service arrives later. */
-        AltScreenNavStatusGate.setAltScreenActive(true);
         synchronized (LOCK) {
             /* Create the single persistent worker once; recreate only if it never started or died.
              * Assign the field ONLY after start() succeeds so a throw leaves worker==null for retry. */
@@ -441,7 +543,9 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
             }
             LOCK.notifyAll();
         }
-        Log.i(TAG, "ready (DisplayManager acquired, ctx 81 pending renderer frame)");
+        AltScreenNavStatusGate.setMapOverlayBlocked(startOwnClusterMap, startOverlaySeq);
+        Log.i(TAG, "ready (DisplayManager acquired, ctx 81 pending renderer frame, mostRate="
+            + useMostEncoderRate + ")");
         return true;
     }
 
@@ -454,10 +558,13 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         final int generation;
         synchronized (LOCK) {
             connected = false;
+            videoAvailable = false;
+            rendererReady = false; /* a reconnect must wait for freshly posted content */
             navActive = false;
+            farHold = false;
             navHidePending = false;
             clusterActive = false;
-            acceptVideoFallback = true;
+            acceptVideoFallback = false;
             generation = ++lifecycleGeneration;
         }
         republish();
@@ -490,27 +597,36 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
      * Switch worker — the single serialized DM writer.
      * ============================================================ */
 
+    private static boolean needsPlane99Renderer(int ctx) {
+        return ctx == CTX_CLUSTER || ctx == CTX_CLUSTER_MAP;
+    }
+
+    private static boolean isCarPlayClusterCtx(int ctx) {
+        return ctx == CTX_CLUSTER || ctx == CTX_CLUSTER_MAP || ctx == CTX_CLUSTER_STOCK_MAP_NAV;
+    }
+
     private void switchLoop() {
         contextWriterThread = Thread.currentThread();
         while (true) {
             refreshClusterStyleFromStock("context-reconcile");
             int target; IDisplayManager d; boolean reconcileOnly = false;
             synchronized (LOCK) {
-                /* Readiness gates only physical takeover. Ownership, input pinning
-                 * and the stock NAVSD bypass remain active from session start.
+                /* Readiness gates only physical takeover of plane 99 (ctx 80/81). Ownership,
+                 * input pinning and the stock NAVSD bypass remain active from session start.
+                 * ctx 82 uses stock map 33 + maneuver 98 and does not depend on plane 99.
                  * A stop must still restore stock if the renderer never came up. */
-                while (dm == null || (isConnected() && !rendererReady)) {
+                while (dm == null || (needsPlane99Renderer(desiredCtx) && !rendererReady)) {
                     try { LOCK.wait(); } catch (InterruptedException e) { /* persistent worker */ }
                 }
                 if (desiredCtx == currentCtx) {
                     try {
-                        if (desiredCtx == CTX_CLUSTER || desiredCtx == CTX_CLUSTER_MAP)
+                        if (isCarPlayClusterCtx(desiredCtx))
                             LOCK.wait(CONTEXT_RECONCILE_MS);
                         else
                             LOCK.wait();
                     } catch (InterruptedException e) { /* persistent worker */ }
                     if (dm == null || desiredCtx != currentCtx) continue;
-                    if (desiredCtx != CTX_CLUSTER && desiredCtx != CTX_CLUSTER_MAP) continue;
+                    if (!isCarPlayClusterCtx(desiredCtx)) continue;
                     reconcileOnly = true;
                 }
                 target = desiredCtx; d = dm;
@@ -552,18 +668,14 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
             if (ctx != CTX_STOCK_CLUSTER) {
                 int from;
                 synchronized (LOCK) { from = currentCtx; }
-                /* Bounce ONLY when the MOST encoder was off — i.e. we're coming from stock (74) or an
-                 * unknown state (-1, after a DM replace / prior error).  switchContext short-circuits
-                 * preContextSwitchHook + encoder re-point unless the ctx really changes, so the first
-                 * grab of the cluster needs a real change via a throwaway ctx (72) + settle.
-                 *
-                 * Between our OWN contexts (80<->81) the encoder is already running on the cluster and
+                boolean needPlane99 = needsPlane99Renderer(ctx);
+                /* Bounce ONLY when the MOST encoder was off or changing map producer —
+                 * Between our plane-99 contexts (80<->81) the encoder is already running on the cluster and
                  * both share plane 99 — a direct switchContext just recomposes the extra planes (98/101/
-                 * 102), no re-point needed.  Skipping the bounce there removes the visible ~180ms flash
-                 * through stock kombi-map (72) on every nav on/off.
-                 * If the driver turns out to need the bounce even for 80<->81 (encoder judder),
-                 * widen this back to "always bounce". */
-                boolean encoderRunning = (from == CTX_CLUSTER || from == CTX_CLUSTER_MAP);
+                 * 102), no re-point needed.  Likewise between stock 74 and 82 both share stock map 33. */
+                boolean encoderRunning = needPlane99
+                    ? (from == CTX_CLUSTER || from == CTX_CLUSTER_MAP)
+                    : (from == CTX_STOCK_CLUSTER || from == CTX_CLUSTER_STOCK_MAP_NAV);
                 if (!encoderRunning) {
                     int bounce = (ctx != CTX_BOUNCE) ? CTX_BOUNCE : CTX_STOCK_CLUSTER;
                     d.switchContext(bounce, TERMINAL_CLUSTER, null);
@@ -572,7 +684,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
                     /* Coalesce: if the desired target or the DM changed during the settle, abandon THIS
                      * switch (cluster is on the bounce ctx) and let the loop apply the latest desired. */
                     synchronized (LOCK) {
-                        if (dm != d || desiredCtx != ctx || !rendererReady) {
+                        if (dm != d || desiredCtx != ctx || (needPlane99 && !rendererReady)) {
                             currentCtx = -1;
                             clusterActive = false;
                             Log.i(TAG, "switch(" + ctx + ") superseded during bounce → " + desiredCtx);
@@ -583,29 +695,32 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
                 d.switchContext(ctx, TERMINAL_CLUSTER, null);
                 boolean stillValid;
                 synchronized (LOCK) {
-                    stillValid = (dm == d && desiredCtx == ctx && rendererReady);
+                    stillValid = (dm == d && desiredCtx == ctx && (!needPlane99 || rendererReady));
                     currentCtx = stillValid ? ctx : -1;
                     clusterActive = stillValid;
                     if (!stillValid)
                         Log.i(TAG, "switch(" + ctx + ") superseded at write → " + desiredCtx);
                 }
                 if (stillValid) {
-                    d.setUpdateRate(TERMINAL_CLUSTER, CLUSTER_FPS);
+                    if (useMostEncoderRate) {
+                        d.setUpdateRate(TERMINAL_CLUSTER, CLUSTER_FPS);
+                    }
                     com.luka.carplay.cluster.ClusterLayerController.reapply();
                 }
             } else {
-                /* Preserve the stop-before-switch ordering, but never leave terminal 1
-                 * parked at 0 FPS. On this A5/MHI2Q the stock
-                 * KOMBI_KDK_VIA_DISPLAYABLES branch bypasses CombiMapController's
-                 * optional 10/1/0 updateFrameRate() path, so 10 is not an authoritative
-                 * restore value here. Return the terminal to the same full 30 Hz rate
-                 * used by the live cluster encoder; stock may change it later if it has
-                 * an applicable producer. */
-                d.setUpdateRate(TERMINAL_CLUSTER, 0);
-                try {
+                /* Only non-FPK (MOST) clusters drive videoencoderservice via setUpdateRate().
+                 * On direct-LVDS FPK (sysConst(541) == 2), DisplayManager.switchContext alone
+                 * switches the hardware planes and setUpdateRate() must stay untouched so the
+                 * unused MOST encoder never wakes and storms videoCore/isoTX2. */
+                if (useMostEncoderRate) {
+                    d.setUpdateRate(TERMINAL_CLUSTER, 0);
+                    try {
+                        d.switchContext(CTX_STOCK_CLUSTER, TERMINAL_CLUSTER, null);
+                    } finally {
+                        d.setUpdateRate(TERMINAL_CLUSTER, CLUSTER_FPS);
+                    }
+                } else {
                     d.switchContext(CTX_STOCK_CLUSTER, TERMINAL_CLUSTER, null);
-                } finally {
-                    d.setUpdateRate(TERMINAL_CLUSTER, CLUSTER_FPS);
                 }
                 synchronized (LOCK) {
                     if (dm == d) currentCtx = (desiredCtx == ctx) ? ctx : -1;

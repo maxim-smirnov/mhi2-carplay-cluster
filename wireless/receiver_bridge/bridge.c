@@ -7,13 +7,20 @@
  * discovery still require validation before deployment.
  */
 #include "protocol.h"
+#include "si_guard.h"
+#include "semantic_delivery.h"
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+#include "now_playing.h"
+#endif
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +28,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include "listener_policy.h"
+#include "bridge_build.h"
+#include "dio_symbols.h"
 
 #define BRIDGE_PORT 57343
 #if defined(MHI2Q_BRIDGE_STOCK_QEMU) || defined(MHI2Q_BRIDGE_STOCK210)
@@ -41,37 +51,59 @@
 #define MHI2Q_BRIDGE_DISPLAY_MODE 0
 #endif
 
-extern void *mhi2q_probe_manager(void);
-extern void *mhi2q_probe_airplay_server(void);
-extern unsigned int mhi2q_probe_airplay_bonjour_port(void);
-extern unsigned int mhi2q_probe_airplay_bonjour_successes(void);
-extern void mhi2q_probe_record_airplay_bonjour(unsigned int port);
-extern void mhi2q_probe_record_airplay_server(void *server);
+extern void *probe_manager(void);
+extern void *probe_airplay_server(void);
+extern unsigned int probe_airplay_bonjour_port(void);
+extern unsigned int probe_airplay_bonjour_successes(void);
+extern void probe_record_airplay_bonjour(unsigned int port);
+extern void probe_record_airplay_server(void *server);
 extern char *__progname;
 #ifdef MHI2Q_BRIDGE_PROPERTY_HANDOFF
-extern unsigned int mhi2q_property_handoff_ready(void);
-extern unsigned int mhi2q_property_handoff_quiesce(void);
-extern unsigned int mhi2q_property_handoff_is_quiesced(void);
+extern unsigned int property_handoff_ready(void);
+extern unsigned int property_handoff_quiesce(void);
+extern unsigned int property_handoff_is_quiesced(void);
 #endif
 #ifdef MHI2Q_BRIDGE_QEMU_PROPERTY_RACE
-extern unsigned int mhi2q_property_handoff_qemu_inflight(void);
-extern void mhi2q_property_handoff_qemu_arm(unsigned int armed);
+extern unsigned int property_handoff_qemu_inflight(void);
+extern void property_handoff_qemu_arm(unsigned int armed);
 #endif
 
 static pthread_mutex_t bridge_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t active_generation;
 static int active;
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+static struct cp_semantic_delivery semantic_delivery;
+#endif
 static int event_posted;
+static int event_is_posted(void) { return __sync_val_compare_and_swap(&event_posted,0,0); }
 static int server_stopped;
 static void *retained_server;
+/* START waits for native callbacks under bridge_lock. Server publication
+ * must use an independent lock or cold START blocks its own creation. */
+static pthread_mutex_t server_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t start_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile unsigned int listener_started;
 static char advertised_pairing_id[MHI2Q_RBR_ID_MAX + 1];
 static pthread_mutex_t identity_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* True whenever this process must not act as a wireless receiver bridge. */
 static int wired_owner(void)
 {
-    const char *mode = getenv("MHI2Q_DIO_OWNER_MODE");
-    return mode && strcmp(mode, "wired") == 0;
+    return !bridge_owner_active();
+}
+
+MHI2Q_BRIDGE_EXPORT int bind(int fd,const struct sockaddr *address,socklen_t length)
+{
+    typedef int (*bind_fn)(int,const struct sockaddr *,socklen_t);
+    bind_fn real=(bind_fn)dlsym(RTLD_NEXT,"bind");
+    if(!real){errno=ENOSYS;return -1;}
+#ifdef MHI2Q_BRIDGE_STOCK210
+    struct si_binding b=si_environment();
+    int enabled=b.enabled&&b.valid&&!wired_owner()&&probe_manager()&&
+        __progname&&!strcmp(__progname,"dio_manager");
+    if(prepare_airplay_listener(fd,address,length,enabled))return -1;
+#endif
+    return real(fd,address,length);
 }
 
 static int hook_ready(void)
@@ -120,13 +152,13 @@ static int bonjour_has_pairing_identity(const void *txt_record, uint16_t length)
 static void record_pairing_identity(const void *txt_record, uint16_t length)
 {
     char identity[MHI2Q_RBR_ID_MAX + 1] = {0};
-    (void)mhi2q_rbr_copy_pairing_id(txt_record, length, identity);
+    (void)rbr_copy_pairing_id(txt_record, length, identity);
     pthread_mutex_lock(&identity_lock);
     memcpy(advertised_pairing_id, identity, sizeof(identity));
     pthread_mutex_unlock(&identity_lock);
 }
 
-int AirPlayReceiverServerCreate(void *out_server)
+MHI2Q_BRIDGE_EXPORT int AirPlayReceiverServerCreate(void *out_server)
 {
     typedef int (*create_fn)(void *);
     typedef void *(*retain_fn)(void *);
@@ -137,20 +169,23 @@ int AirPlayReceiverServerCreate(void *out_server)
         return -1;
     status = real(out_server);
     if (status == 0 && !wired_owner() && out_server && *(void **)out_server && retain &&
-        mhi2q_probe_manager() &&
+        probe_manager() &&
         __progname && strcmp(__progname, "dio_manager") == 0) {
-        pthread_mutex_lock(&bridge_lock);
-        if (!retained_server) {
+        pthread_mutex_lock(&server_lock);
+        if (!retained_server && probe_manager()) {
             retained_server = retain(*(void **)out_server);
-            mhi2q_probe_record_airplay_server(retained_server);
+            probe_record_airplay_server(retained_server);
         }
-        pthread_mutex_unlock(&bridge_lock);
+        pthread_mutex_unlock(&server_lock);
     }
+#ifdef MHI2Q_BRIDGE_UNIFIED_HOOK
+    if (!wired_owner())
+#endif
     bridge_log("AirPlayReceiverServerCreate status", status);
     return status;
 }
 
-int DNSServiceRegister(void **out_ref, uint32_t flags, uint32_t interface_index,
+MHI2Q_BRIDGE_EXPORT int DNSServiceRegister(void **out_ref, uint32_t flags, uint32_t interface_index,
                        const char *name, const char *regtype,
                        const char *domain, const char *host, uint16_t port,
                        uint16_t txt_length, const void *txt_record,
@@ -165,7 +200,7 @@ int DNSServiceRegister(void **out_ref, uint32_t flags, uint32_t interface_index,
         return -1;
     status = real(out_ref, flags, interface_index, name, regtype, domain,
                   host, port, txt_length, txt_record, callback, context);
-    if (status == 0 && mhi2q_probe_manager() && __progname &&
+    if (status == 0 && probe_manager() && __progname &&
         strcmp(__progname, "dio_manager") == 0 &&
         regtype && strcmp(regtype, "_airplay._tcp.") == 0
 #ifndef MHI2Q_BRIDGE_STOCK_QEMU
@@ -173,7 +208,7 @@ int DNSServiceRegister(void **out_ref, uint32_t flags, uint32_t interface_index,
 #endif
         ) {
         record_pairing_identity(txt_record, txt_length);
-        mhi2q_probe_record_airplay_bonjour(ntohs(port));
+        probe_record_airplay_bonjour(ntohs(port));
         bridge_log("DNSServiceRegister status", status);
     }
     return status;
@@ -309,7 +344,7 @@ static int probe_info(void)
     static const char request[] =
         "GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     uint8_t reply[8192];
-    struct timeval timeout = { 1, 0 };
+    struct timeval timeout = { 3, 0 };
     size_t used = 0;
     size_t index;
     int fd = connect_airplay();
@@ -348,7 +383,7 @@ static int control_server(const char *command)
     control_fn control = (control_fn)
         dlsym(RTLD_DEFAULT, "AirPlayReceiverServerControl");
     release_fn release = (release_fn)dlsym(RTLD_DEFAULT, "CFRelease");
-    void *server = mhi2q_probe_airplay_server();
+    void *server = probe_airplay_server();
     void *command_string;
     int result;
     if (!server || !make_string || !control || !release)
@@ -384,7 +419,7 @@ static int stop_server_if_idle(void)
     typedef int (*stop_fn)(void *);
     stop_fn stop;
 #endif
-    void *server = mhi2q_probe_airplay_server();
+    void *server = probe_airplay_server();
     if (!server)
         return 0;
 #ifdef MHI2Q_BRIDGE_STOCK210
@@ -397,22 +432,24 @@ static int stop_server_if_idle(void)
 }
 #endif
 
-/* Called under bridge_lock, after the guarded manager capture. The stock
- * dimension routine selects from dio's own three-entry display table. */
+/* A short independent posting lock serializes SI init/setup with early
+ * CPRX START. Never hold it while waiting for receiver callbacks. */
 static int post_first_start(void *manager)
 {
     uintptr_t address = (uintptr_t)manager;
+    const struct dio_symbols *syms = dio_symbols();
     uint32_t dimensions[2] = { 0, 0 };
-    if (!manager || event_posted || MHI2Q_BRIDGE_DISPLAY_MODE > 2 ||
-        if_nametoindex(MHI2Q_BRIDGE_INTERFACE_NAME) == 0 ||
-        *(uintptr_t *)(address + 0x168u) != 0)
-        return -1;
+    int result=-1;
+    pthread_mutex_lock(&start_lock);
+    if (!syms || !manager || probe_manager()!=manager || MHI2Q_BRIDGE_DISPLAY_MODE > 2 ||
+        if_nametoindex(MHI2Q_BRIDGE_INTERFACE_NAME) == 0) goto done;
+    if(event_is_posted()) { result=0; goto done; }
+    if(*(uintptr_t *)(address + 0x168u) != 0) goto done;
     if (*(uint32_t *)(address + 0x224u) == 0 ||
         *(uint32_t *)(address + 0x228u) == 0) {
-        ((void (*)(uint32_t *, unsigned int))0x001675a4u)(
+        ((void (*)(uint32_t *, unsigned int))(uintptr_t)syms->display_dims_fn)(
             dimensions, MHI2Q_BRIDGE_DISPLAY_MODE);
-        if (dimensions[0] == 0 || dimensions[1] == 0)
-            return -1;
+        if (dimensions[0] == 0 || dimensions[1] == 0) goto done;
         *(uint32_t *)(address + 0x224u) = dimensions[0];
         *(uint32_t *)(address + 0x228u) = dimensions[1];
         *(uint32_t *)(address + 0x22cu) = dimensions[0];
@@ -420,28 +457,32 @@ static int post_first_start(void *manager)
         bridge_log("stock display width", (int)dimensions[0]);
         bridge_log("stock display height", (int)dimensions[1]);
     }
-    event_posted = 1;
-    bridge_log("posting first StartAirPlay", 1);
-    ((void (*)(void *, int))0x00157460u)(manager, 0);
-    return 0;
+    if (__sync_bool_compare_and_swap(&event_posted, 0, 1)) {
+        bridge_log("posting first StartAirPlay", 1);
+        ((void (*)(void *, int))(uintptr_t)syms->start_airplay_fn)(manager, 0);
+    }
+    result=0;
+done:
+    pthread_mutex_unlock(&start_lock);
+    return result;
 }
 
 static uint8_t bridge_start(uint32_t generation)
 {
-    unsigned int previous_bonjour = mhi2q_probe_airplay_bonjour_successes();
-    void *manager = mhi2q_probe_manager();
+    unsigned int previous_bonjour = probe_airplay_bonjour_successes();
+    void *manager = probe_manager();
     int need_fresh_bonjour = 0;
     int attempt;
 #ifdef MHI2Q_BRIDGE_PROPERTY_HANDOFF
-    if (mhi2q_property_handoff_is_quiesced())
+    if (property_handoff_is_quiesced())
         return MHI2Q_RBR_NOT_READY;
 #endif
     if (active) {
 #ifdef MHI2Q_BRIDGE_PROPERTY_HANDOFF
-        if (!mhi2q_property_handoff_ready())
+        if (!property_handoff_ready())
             return MHI2Q_RBR_NOT_READY;
 #endif
-        if (!hook_ready() || mhi2q_probe_airplay_bonjour_port() != AIRPLAY_PORT ||
+        if (!hook_ready() || probe_airplay_bonjour_port() != AIRPLAY_PORT ||
             !probe_info()) {
             active = 0;
             server_stopped = 1;
@@ -451,31 +492,43 @@ static uint8_t bridge_start(uint32_t generation)
     }
     if (!manager)
         return MHI2Q_RBR_NOT_READY;
-    if (mhi2q_probe_airplay_server()) {
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+    extern int si_transport_initialized(void *);
+    if(si_environment().enabled && !si_transport_initialized(manager))
+        return MHI2Q_RBR_NOT_READY;
+#endif
+    if (probe_airplay_server()) {
         if (server_stopped) {
             need_fresh_bonjour = 1;
             if (control_server("startServer") != 0)
                 return MHI2Q_RBR_NOT_READY;
             server_stopped = 0;
-        } else if (!event_posted && !probe_info()) {
+        } else if (!event_is_posted() && !probe_info()) {
             need_fresh_bonjour = 1;
             if (control_server("startServer") != 0)
                 return MHI2Q_RBR_NOT_READY;
         }
     } else {
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+        /* HMI startService owns the first start for an SI child: it sets
+         * dimensions, physical size, HID and initial resource modes first.
+         * A bootstrap readiness probe must not race that native operation. */
+        if (si_environment().enabled)
+            return MHI2Q_RBR_NOT_READY;
+#endif
         need_fresh_bonjour = 1;
-        if (!event_posted && post_first_start(manager) != 0)
+        if (!event_is_posted() && post_first_start(manager) != 0)
             return MHI2Q_RBR_NOT_READY;
     }
     for (attempt = 0; attempt < 60; ++attempt) {
-        if (mhi2q_probe_manager() != manager)
+        if (probe_manager() != manager)
             return MHI2Q_RBR_NOT_READY;
         if (
 #ifdef MHI2Q_BRIDGE_PROPERTY_HANDOFF
-            mhi2q_property_handoff_ready() &&
+            property_handoff_ready() &&
 #endif
-            hook_ready() && mhi2q_probe_airplay_bonjour_port() == AIRPLAY_PORT &&
-            mhi2q_probe_airplay_bonjour_successes() >
+            hook_ready() && probe_airplay_bonjour_port() == AIRPLAY_PORT &&
+            probe_airplay_bonjour_successes() >
                 (need_fresh_bonjour ? previous_bonjour : 0) &&
             probe_info()) {
             bridge_log("AirPlay /info ready on port", AIRPLAY_PORT);
@@ -504,7 +557,7 @@ static uint8_t bridge_stop(uint32_t generation)
         if (stopped < 0) return MHI2Q_RBR_NOT_READY;
     }
 #endif
-    if (!mhi2q_probe_manager())
+    if (!probe_manager())
         return MHI2Q_RBR_NOT_READY;
 #ifndef MHI2Q_BRIDGE_PROPERTY_HANDOFF
     if (control_server("stopServer") != 0)
@@ -539,7 +592,7 @@ static uint8_t bridge_quiesce(void)
         }
         if (stopped < 0) return MHI2Q_RBR_NOT_READY;
     }
-    if (!mhi2q_property_handoff_quiesce())
+    if (!property_handoff_quiesce())
         return MHI2Q_RBR_NOT_READY;
     fd = connect_airplay();
     if (fd >= 0) close(fd);
@@ -566,12 +619,14 @@ static uint8_t bridge_wired_drain(void)
 {
 #ifdef MHI2Q_BRIDGE_PROPERTY_HANDOFF
 #ifndef MHI2Q_BRIDGE_QEMU_UNGUARDED_DRAIN
-    const char *lock_path = getenv("MHI2Q_DIO_WIRED_PRIORITY_LOCK");
+    const char *lock_path = getenv("CARPLAY_DIO_WIRED_PRIORITY_LOCK");
     struct flock lock;
     int lock_fd;
     int held;
     if (!lock_path || !*lock_path)
-        lock_path = "/mnt/persist/.mhi2q_dio_wired_priority.lock";
+        lock_path = (access("/ramdisk/var/run", W_OK) == 0)
+            ? "/ramdisk/var/run/.carplay_dio_wired_priority.lock"
+            : "/mnt/persist/.carplay_dio_wired_priority.lock";
     lock_fd = open(lock_path, O_RDWR);
     if (lock_fd < 0)
         return MHI2Q_RBR_NOT_READY;
@@ -584,11 +639,11 @@ static uint8_t bridge_wired_drain(void)
     if (!held)
         return MHI2Q_RBR_NOT_READY;
 #endif
-    if (!mhi2q_probe_manager() || !mhi2q_probe_airplay_server())
+    if (!probe_manager() || !probe_airplay_server())
         return MHI2Q_RBR_NOT_READY;
     bridge_log("wired drain begin", 1);
 #ifdef MHI2Q_BRIDGE_STOCK210
-    if (hook_control(mhi2q_probe_airplay_server(),3) != 0)
+    if (hook_control(probe_airplay_server(),3) != 0)
 #else
     if (control_server("sessionDied") != 0)
 #endif
@@ -598,6 +653,22 @@ static uint8_t bridge_wired_drain(void)
 #else
     return MHI2Q_RBR_NOT_READY;
 #endif
+}
+
+/* Returns 1 when all `length` bytes are read, 0 on clean EOF before byte 0, or -1 on error/partial EOF. */
+static int read_request_start(int fd, uint8_t *bytes, size_t length)
+{
+    size_t used = 0;
+    while (used < length) {
+        ssize_t step = read(fd, bytes + used, length - used);
+        if (step < 0 && errno == EINTR) continue;
+        if (step == 0 && used == 0)
+            return 0;
+        if (step <= 0)
+            return -1;
+        used += (size_t)step;
+    }
+    return 1;
 }
 
 static int read_full(int fd, uint8_t *bytes, size_t length)
@@ -615,9 +686,14 @@ static int read_full(int fd, uint8_t *bytes, size_t length)
 
 static int write_full(int fd, const uint8_t *bytes, size_t length)
 {
+#ifdef __QNX__
+    const int send_flags = 0; /* QNX 6.5 io-pkt may return ENOSYS for MSG_NOSIGNAL; SIGPIPE is blocked in serve_loop */
+#else
+    const int send_flags = MSG_NOSIGNAL;
+#endif
     size_t used = 0;
     while (used < length) {
-        ssize_t n = write(fd, bytes + used, length - used);
+        ssize_t n = send(fd, bytes + used, length - used, send_flags);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
         used += (size_t)n;
@@ -653,19 +729,60 @@ static uint8_t bridge_identity(uint32_t generation, char id[MHI2Q_RBR_ID_MAX + 1
     return MHI2Q_RBR_OK;
 }
 
-static void serve_client(int fd)
+/* Returns 1 if the socket stays synchronized for persistent reuse, 0 on clean EOF, -1 to close. */
+static int serve_client(int fd)
 {
     uint8_t request[MHI2Q_RBR_REQUEST_SIZE];
     uint8_t response[MHI2Q_RBR_RESPONSE_SIZE];
     char identity[MHI2Q_RBR_ID_MAX + 1] = {0};
-    mhi2q_rbr_request decoded;
+    rbr_request decoded;
     uint8_t status = MHI2Q_RBR_BAD_REQUEST;
-    struct timeval timeout = { 7, 0 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    if (read_full(fd, request, sizeof(request)) == 0 &&
-        mhi2q_rbr_decode_request(request, &decoded) == 0) {
+    uint8_t context[16] = {0};
+    unsigned version = 0;
+    int observation=-1;
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+    uint8_t metadata[8192];size_t metadata_length=0;
+    int iap2_length=0;uint32_t iap2_ack=0;
+#endif
+    int start_state = read_request_start(fd, request, sizeof(request));
+    if (start_state <= 0) return start_state;
+    int envelope = 0;
+    version=request[4];
+    if (version==3) {
+        envelope=read_full(fd,context,sizeof(context));
+        request[4]=MHI2Q_RBR_VERSION;
+    }
+    if (!envelope && rbr_decode_request(request, &decoded) == 0 &&
+        si_authorize(si_environment(),(uint32_t)getppid(),version,
+                           decoded.operation,decoded.generation,context)) {
         if (decoded.airplay_port == AIRPLAY_PORT) {
+            if(decoded.operation==MHI2Q_RBR_NOW_PLAYING || decoded.operation==MHI2Q_RBR_IAP2) {
+                /* No legacy/unbound metadata writes. Parse the complete
+                 * bounded body before taking the control lock. */
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+                uint8_t size[2];
+                struct si_binding b=si_environment();
+                if(version!=3||!b.enabled||!b.valid||read_full(fd,size,2))goto respond;
+                metadata_length=(size_t)size[0]|((size_t)size[1]<<8);
+                if(!metadata_length||metadata_length>sizeof(metadata)||
+                   (decoded.operation==MHI2Q_RBR_NOW_PLAYING&&metadata_length>4096)||read_full(fd,metadata,metadata_length))goto respond;
+                if(!si_authorize(si_environment(),(uint32_t)getppid(),version,
+                     decoded.operation,decoded.generation,context))goto respond;
+#else
+                goto respond;
+#endif
+            }
+            if(decoded.operation==MHI2Q_RBR_IAP2_POLL) {
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+                uint8_t ack[4];struct si_binding b=si_environment();
+                if(version!=3||!b.enabled||!b.valid||read_full(fd,ack,sizeof(ack)))goto respond;
+                iap2_ack=cp_semantic_u32(ack);
+                if(!si_authorize(si_environment(),(uint32_t)getppid(),version,
+                     decoded.operation,decoded.generation,context))goto respond;
+#else
+                goto respond;
+#endif
+            }
             if (decoded.operation == MHI2Q_RBR_WIRED_DRAIN) {
                 /* sessionDied dispatches synchronously on the SDK HTTP
                  * queue; do not hold bridge_lock across its callbacks. */
@@ -679,29 +796,93 @@ static void serve_client(int fd)
                     status = bridge_stop(decoded.generation);
                 else if (decoded.operation == MHI2Q_RBR_IDENTITY)
                     status = bridge_identity(decoded.generation, identity);
+                else if(decoded.operation==MHI2Q_RBR_NOW_PLAYING) {
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+                    if(active && active_generation==decoded.generation && metadata_length) {
+                        int result=now_playing_submit(metadata,metadata_length);
+                        if(result>0) {
+                            /* Deliver 0x5001 to hook modules (coverart artwork-ID binding, audio NowPlaying). */
+                            int (*receive)(unsigned,const uint8_t *,size_t)=dlsym(RTLD_DEFAULT,"wireless_iap2_receive");
+                            if(receive)(void)receive(1,metadata,metadata_length);
+                        }
+                        status=result<0?MHI2Q_RBR_BAD_REQUEST:result?MHI2Q_RBR_OK:MHI2Q_RBR_NOT_READY;
+                    }
+#endif
+                }
+                else if(decoded.operation==MHI2Q_RBR_IAP2 || decoded.operation==MHI2Q_RBR_IAP2_POLL) {
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+                    struct si_binding binding=si_environment();
+                    if(version==3&&binding.valid&&binding.enabled&&active&&active_generation==decoded.generation) {
+                        if(decoded.operation==MHI2Q_RBR_IAP2&&metadata_length>5) {
+                            int (*receive)(unsigned,const uint8_t *,size_t)=dlsym(RTLD_DEFAULT,"wireless_iap2_receive");
+                            int result=cp_semantic_input(&semantic_delivery,metadata,metadata_length,receive);
+                            status=result>0?MHI2Q_RBR_OK:result<0?MHI2Q_RBR_BAD_REQUEST:MHI2Q_RBR_NOT_READY;
+                        } else if(decoded.operation==MHI2Q_RBR_IAP2_POLL) {
+                            int (*outgoing)(uint8_t *,size_t)=dlsym(RTLD_DEFAULT,"wireless_iap2_outgoing");
+                            iap2_length=cp_semantic_output(&semantic_delivery,iap2_ack,outgoing);
+                            status=iap2_length>=0&&iap2_length<=512?MHI2Q_RBR_OK:MHI2Q_RBR_NOT_READY;
+                        }
+                    }
+#endif
+                }
+                else if (decoded.operation==MHI2Q_RBR_STATUS || decoded.operation==MHI2Q_RBR_HEALTH) {
+#ifdef MHI2Q_BRIDGE_STOCK210
+                    if(active && active_generation==decoded.generation) {
+                        observation=hook_control(probe_airplay_server(),
+                            decoded.operation==MHI2Q_RBR_STATUS?4:5);
+                        status=observation>=0 && observation<=7 ? MHI2Q_RBR_OK:MHI2Q_RBR_NOT_READY;
+                    }
+#else
+                    status=MHI2Q_RBR_NOT_READY;
+#endif
+                }
                 else
                     status = bridge_quiesce();
                 pthread_mutex_unlock(&bridge_lock);
             }
         }
     }
-    mhi2q_rbr_encode_response(response, status);
-    if (write_full(fd, response, sizeof(response)) == 0 &&
-        status == MHI2Q_RBR_OK && identity[0]) {
+respond:
+    rbr_encode_response(response, status);
+    if(write_full(fd,response,sizeof(response))!=0)return -1;
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+    if(status==MHI2Q_RBR_OK&&decoded.operation==MHI2Q_RBR_IAP2_POLL) {
+        uint8_t header[6];
+        for(unsigned i=0;i<4;++i)header[i]=(uint8_t)(semantic_delivery.output_sequence>>(8*i));
+        header[4]=(uint8_t)iap2_length;header[5]=(uint8_t)(iap2_length>>8);
+        if(write_full(fd,header,sizeof(header))!=0)return -1;
+        if(iap2_length>0 && write_full(fd,semantic_delivery.output,(size_t)iap2_length)!=0)return -1;
+    }
+#endif
+    if(status==MHI2Q_RBR_OK && observation>=0) {
+        uint8_t state[4]={(uint8_t)observation,0,0,0};
+        if(write_full(fd,state,sizeof(state))!=0)return -1;
+    }
+    if (status == MHI2Q_RBR_OK && identity[0]) {
         size_t n = strlen(identity);
         uint8_t size[2] = {(uint8_t)n, (uint8_t)(n >> 8)};
-        if (write_full(fd, size, sizeof(size)) == 0)
-            (void)write_full(fd, (const uint8_t *)identity, n);
+        if (write_full(fd, size, sizeof(size)) != 0 ||
+            write_full(fd, (const uint8_t *)identity, n) != 0)
+            return -1;
     }
+    return status == MHI2Q_RBR_OK ? 1 : -1;
 }
 
 static void *serve_loop(void *ignored)
 {
+    enum { MAX_BRIDGE_CLIENTS = 8 };
     struct sockaddr_in address;
     int listener;
     int one = 1;
     int flags;
+    int clients[MAX_BRIDGE_CLIENTS];
+    sigset_t pipe_set;
     (void)ignored;
+    for (int i = 0; i < MAX_BRIDGE_CLIENTS; ++i)
+        clients[i] = -1;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_set, NULL);
     listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0)
         return NULL;
@@ -717,23 +898,78 @@ static void *serve_loop(void *ignored)
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(BRIDGE_PORT);
     if (bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 ||
-        listen(listener, 2) != 0) {
+        listen(listener, 8) != 0) {
         bridge_log("listen errno", errno);
         close(listener);
         return NULL;
     }
     bridge_log("listening", BRIDGE_PORT);
     for (;;) {
-        int client = accept(listener, NULL, NULL);
-        if (client >= 0) {
-            int client_flags = fcntl(client, F_GETFD);
-            if (client_flags >= 0 &&
-                fcntl(client, F_SETFD, client_flags | FD_CLOEXEC) == 0)
-                serve_client(client);
-            close(client);
-        } else if (errno != EINTR) {
-            break;
+        /* Only this SI-bound wireless process exits. After parent death its
+         * immutable CPRX admission can never authorize another media start;
+         * the kernel must release its owner lock before the new SI spawns. */
+        if(si_parent_ended(si_environment(),(uint32_t)getppid())) {
+            bridge_log("SI parent ended; exiting own orphan receiver",70);
+            _exit(70);
         }
+        if (listener >= FD_SETSIZE)
+            break;
+        fd_set reads;FD_ZERO(&reads);FD_SET(listener,&reads);
+        int max_fd = listener;
+        for (int i = 0; i < MAX_BRIDGE_CLIENTS; ++i) {
+            if (clients[i] >= 0 && clients[i] < FD_SETSIZE) {
+                FD_SET(clients[i], &reads);
+                if (clients[i] > max_fd) max_fd = clients[i];
+            }
+        }
+        struct timeval tick={1,0};
+        int ready=select(max_fd+1,&reads,NULL,NULL,&tick);
+        if(!ready || (ready<0 && errno==EINTR))continue;
+        if(ready<0)break;
+        for (int i = 0; i < MAX_BRIDGE_CLIENTS; ++i) {
+            if (clients[i] >= 0 && FD_ISSET(clients[i], &reads)) {
+                if (serve_client(clients[i]) <= 0) {
+                    close(clients[i]);
+                    clients[i] = -1;
+                }
+            }
+        }
+        if (FD_ISSET(listener, &reads)) {
+            int client = accept(listener, NULL, NULL);
+            if (client >= 0) {
+                int client_flags = fcntl(client, F_GETFD);
+                if (client_flags < 0 ||
+                    fcntl(client, F_SETFD, client_flags | FD_CLOEXEC) != 0) {
+                    close(client);
+                    continue;
+                }
+                struct timeval timeout = { 7, 0 };
+                int nodelay = 1;
+                (void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+                (void)setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+                (void)setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                if (client >= FD_SETSIZE) {
+                    (void)serve_client(client);
+                    close(client);
+                    continue;
+                }
+                int slot = -1;
+                for (int i = 0; i < MAX_BRIDGE_CLIENTS; ++i) {
+                    if (clients[i] < 0) { slot = i; break; }
+                }
+                if (slot < 0) {
+                    close(clients[0]);
+                    memmove(&clients[0], &clients[1], sizeof(int) * (MAX_BRIDGE_CLIENTS - 1));
+                    slot = MAX_BRIDGE_CLIENTS - 1;
+                }
+                clients[slot] = client;
+            } else if (errno != EINTR) {
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < MAX_BRIDGE_CLIENTS; ++i) {
+        if (clients[i] >= 0) close(clients[i]);
     }
     close(listener);
     return NULL;
@@ -750,18 +986,18 @@ static void *prestart_loop(void *ignored)
     sleep(8);
 #endif
     for (attempt = 0; attempt < 30; ++attempt) {
-        void *manager = mhi2q_probe_manager();
+        void *manager = probe_manager();
         if (!manager)
             return NULL;
         if (if_nametoindex(MHI2Q_BRIDGE_INTERFACE_NAME) != 0) {
             pthread_mutex_lock(&bridge_lock);
-            if (!event_posted && !mhi2q_probe_airplay_server() &&
+            if (!event_is_posted() && !probe_airplay_server() &&
                 post_first_start(manager) == 0) {
                 pthread_mutex_unlock(&bridge_lock);
                 bridge_log("prestarted stock receiver", 1);
 #ifdef MHI2Q_BRIDGE_QEMU_ACTIVE_SESSION
                 for (attempt = 0; attempt < 60; ++attempt) {
-                    if (mhi2q_property_handoff_ready()) {
+                    if (property_handoff_ready()) {
                         int fd = connect_airplay();
                         if (fd >= 0) {
                             int marker;
@@ -781,7 +1017,7 @@ static void *prestart_loop(void *ignored)
                 return NULL;
             }
             pthread_mutex_unlock(&bridge_lock);
-            if (event_posted || mhi2q_probe_airplay_server())
+            if (event_is_posted() || probe_airplay_server())
                 return NULL;
         }
         sleep(1);
@@ -875,15 +1111,15 @@ static void *selftest_loop(void *ignored)
         struct property_race_state race = {0};
         pthread_t racer;
         int started;
-        mhi2q_property_handoff_qemu_arm(1);
+        property_handoff_qemu_arm(1);
         started = pthread_create(&racer, NULL, property_race_loop, &race) == 0;
         for (attempt = 0; started && attempt < 200; ++attempt) {
-            if (mhi2q_property_handoff_qemu_inflight())
+            if (property_handoff_qemu_inflight())
                 break;
             usleep(1000);
         }
         bridge_log("QEMU property race callback active",
-                   (int)mhi2q_property_handoff_qemu_inflight());
+                   (int)property_handoff_qemu_inflight());
 #ifdef MHI2Q_BRIDGE_QEMU_QUIESCE
         status = selftest_request(MHI2Q_RBR_QUIESCE, 2, AIRPLAY_PORT);
         bridge_log("QEMU property race QUIESCE", status);
@@ -895,7 +1131,7 @@ static void *selftest_loop(void *ignored)
 #endif
 #ifdef MHI2Q_BRIDGE_QEMU_FORCE_BUSY_TEARDOWN
         if (status == MHI2Q_RBR_BUSY) {
-            void *manager = mhi2q_probe_manager();
+            void *manager = probe_manager();
             if (manager) {
                 bridge_log("QEMU forcing teardown after BUSY", 1);
                 ((void (*)(void *))0x00154ad8u)(manager);
@@ -903,7 +1139,7 @@ static void *selftest_loop(void *ignored)
         }
 #endif
         __sync_lock_test_and_set(&race.stop, 1);
-        mhi2q_property_handoff_qemu_arm(0);
+        property_handoff_qemu_arm(0);
         if (started)
             pthread_join(racer, NULL);
 #ifndef MHI2Q_BRIDGE_QEMU_QUIESCE
@@ -915,7 +1151,7 @@ static void *selftest_loop(void *ignored)
 #endif
 #ifdef MHI2Q_BRIDGE_QEMU_TEARDOWN
         if (status == MHI2Q_RBR_OK) {
-            void *manager = mhi2q_probe_manager();
+            void *manager = probe_manager();
             if (manager) {
                 bridge_log("QEMU invoking stock thread teardown", 1);
                 ((void (*)(void *))0x00154ad8u)(manager);
@@ -929,7 +1165,7 @@ static void *selftest_loop(void *ignored)
     bridge_log("STOP generation 2", selftest_request(MHI2Q_RBR_STOP, 2, AIRPLAY_PORT));
 #ifdef MHI2Q_BRIDGE_QEMU_TEARDOWN
     {
-        void *manager = mhi2q_probe_manager();
+        void *manager = probe_manager();
         if (manager) {
             bridge_log("QEMU invoking stock thread teardown", 1);
             ((void (*)(void *))0x00154ad8u)(manager);
@@ -941,8 +1177,15 @@ static void *selftest_loop(void *ignored)
 }
 #endif
 
-void mhi2q_bridge_on_manager(void *manager)
+void bridge_on_manager(void *manager)
 {
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+    extern int si_transport_install(void *);
+    if(si_transport_install(manager)<0) {
+        bridge_log("SI transport guard rejected",1);
+        _exit(78);
+    }
+#endif
     pthread_t worker;
     (void)manager;
     /* SI's wired child carries the same preload chain. Its AirPlay lifecycle
@@ -958,6 +1201,9 @@ void mhi2q_bridge_on_manager(void *manager)
         return;
     }
 #ifdef MHI2Q_BRIDGE_PRESTART
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+    if(!si_environment().enabled)
+#endif
     if (pthread_create(&worker, NULL, prestart_loop, NULL) == 0)
         pthread_detach(worker);
 #endif
@@ -967,20 +1213,26 @@ void mhi2q_bridge_on_manager(void *manager)
 #endif
 }
 
-void mhi2q_bridge_on_manager_release(void *manager)
+void bridge_on_manager_release(void *manager)
 {
     typedef void (*release_fn)(void *);
     release_fn release = (release_fn)dlsym(RTLD_DEFAULT, "CFRelease");
+    void *server;
     (void)manager;
     pthread_mutex_lock(&bridge_lock);
+    pthread_mutex_lock(&start_lock);
+    pthread_mutex_lock(&server_lock);
     active = 0;
     server_stopped = 0;
-    event_posted = 0;
-    mhi2q_probe_record_airplay_server(NULL);
-    if (retained_server && release) {
-        release(retained_server);
+    __sync_lock_test_and_set(&event_posted, 0);
+    probe_record_airplay_server(NULL);
+    server = retained_server;
+    retained_server = NULL;
+    pthread_mutex_unlock(&server_lock);
+    pthread_mutex_unlock(&start_lock);
+    pthread_mutex_unlock(&bridge_lock);
+    if (server && release) {
+        release(server);
         bridge_log("retained server released", 1);
     }
-    retained_server = NULL;
-    pthread_mutex_unlock(&bridge_lock);
 }

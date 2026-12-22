@@ -210,10 +210,30 @@ public class PartialPopupManagerEvoHigh extends AbstractPartialPopupManager impl
     }
 
     protected int doShowPopup(IPartialPopupControllerEvo popup, int style) {
+        if (popup != null
+            && popup.getID() == com.luka.carplay.core.CarPlayFuelSearch.FUEL_WARNING_POPUP_ID
+            && com.luka.carplay.core.CarPlayFuelSearch.suppressNativeOffer()) {
+            return 2;
+        }
         // Also cover stock queue replay after a fullscreen popup, which bypasses
-        // public showPopup(). Never suppress another popup or the right OPS.
+        // public showPopup() and ParkingPartialPopupHandler.showPopup(). Never
+        // suppress another popup or the right OPS.
+        boolean hideStatusLine = this.keepCarPlayStatusLineHidden();
+        if (!hideStatusLine
+            && popup.getID() == PdcSmallStageGuard.PURE_OPS_POPUP_ID
+            && this.terminal != null
+            && this.terminal.getTerminalID() == PdcSmallStageGuard.MAIN_TERMINAL
+            && this.currentConnectedScreen != null
+            && this.currentConnectedScreen.getID() == PdcSmallStageGuard.TERMINAL_MODE_SCREEN_ID
+            && this.framework != null) {
+            PdcSmallStageGuard.showRequested(PdcSmallStageGuard.PURE_OPS_POPUP_ID, this.framework.getHMIService());
+            hideStatusLine = this.keepCarPlayStatusLineHidden();
+        }
+        if (popup.getID() == PdcSmallStageGuard.PURE_OPS_POPUP_ID) {
+            PdcSmallStageGuard.opsPopupShowing(popup, hideStatusLine);
+        }
         if ((popup.getID() == 62 || popup.getID() == PdcSmallStageGuard.PURE_OPS_POPUP_ID)
-            && this.keepCarPlayStatusLineHidden()) {
+            && hideStatusLine) {
             if (popup.getID() == 62) return 2;
             this.hideFooter();
         }
@@ -221,6 +241,10 @@ public class PartialPopupManagerEvoHigh extends AbstractPartialPopupManager impl
     }
 
     public int showPopup(int i) {
+        if (i == com.luka.carplay.core.CarPlayFuelSearch.FUEL_WARNING_POPUP_ID
+            && com.luka.carplay.core.CarPlayFuelSearch.suppressNativeOffer()) {
+            return 2;
+        }
         if ((i == 62 || i == PdcSmallStageGuard.PURE_OPS_POPUP_ID)
             && this.keepCarPlayStatusLineHidden()) {
             this.hideFooter();

@@ -46,7 +46,7 @@ endif
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(TARGET): $(SRC) pipeline_timing.h sink.h loader/prism_baked.h loader/prism.h loader/prism_waiting.h loader/loader_layout.h | $(BUILD_DIR)
+$(TARGET): $(SRC) pipeline_timing.h sink.h h264_sps.h screen_egl_present.h loader/prism_baked.h loader/prism.h loader/prism_waiting.h loader/prism_transition.h loader/loader_layout.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SRC) -o $@ $(LDFLAGS)
 
 $(TESTBIN): test_feed.c frame_io.c | $(BUILD_DIR)
@@ -57,12 +57,13 @@ test: $(TESTBIN)
 
 # Offline C/type-check of the QNX OMX sink against stub screen.h + OMX shims
 # (the real screen/OMX libs are BSP-only).  Host compiler, syntax only.
+HOST_CC ?= cc
 hostcheck:
-	$(CC) -fsyntax-only -std=gnu99 -Wall -D__QNX__ -DPLATFORM_QNX \
+	$(HOST_CC) -fsyntax-only -std=gnu99 -Wall -D__QNX__ -DPLATFORM_QNX \
 	      -Ihostcheck -I$(OMX_INC) -I$(COMMON_INC) -I. sink_omx_qnx.c
-	$(CC) -fsyntax-only -std=gnu99 -Wall -D__QNX__ -DPLATFORM_QNX \
+	$(HOST_CC) -fsyntax-only -std=gnu99 -Wall -D__QNX__ -DPLATFORM_QNX \
 	      -Ihostcheck -I$(COMMON_INC) -I. screen_egl_present.c
-	$(CC) -fsyntax-only -std=gnu99 -Wall -D__QNX__ -DPLATFORM_QNX \
+	$(HOST_CC) -fsyntax-only -std=gnu99 -Wall -D__QNX__ -DPLATFORM_QNX \
 	      -Ihostcheck -I$(COMMON_INC) $(COMMON_INC)/cluster_surface.c
 	# The Docker QNX build remains the authoritative Screen/OMX ABI link check.
 

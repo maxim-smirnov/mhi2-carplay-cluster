@@ -42,79 +42,84 @@
 #define SPA_DEFAULT_BIT   44u
 #define SPA_FMT_5_1       ((uint64_t)1 << SPA_DEFAULT_BIT)
 
-/* User-facing audio policy. Values are strict booleans:
+/* User-facing audio policy. Values are plain booleans:
  * 1/true/yes/on and 0/false/no/off (case-insensitive). */
 #define SPA_AUDIO_ENV                 "AUDIO_SPATIAL"
 #define SPA_AUDIO_ATMOS_ENV           "AUDIO_SPATIAL_ATMOS"
 #define SPA_AUDIO_ATMOS_MODE_ENV      "AUDIO_SPATIAL_ATMOS_MODE"
-/* Default-on recovery for a buffered stream which is the first media stream
- * after connection. Set AUDIO_COLD_CONNECT=0 only as a rollback switch. */
-#define SPA_AUDIO_COLD_CONNECT_ENV     "AUDIO_COLD_CONNECT"
+/* Optional override for native 5.1.2 small-height bass management (<450 Hz
+ * LR4 fold of TopL/TopR into L/R for upgraded J525 external_512 amp).
+ * Defaults to 1 in 8ch Atmos passthrough mode, 0 on stock 5.1/internal amps. */
+#define SPA_AUDIO_HEIGHT_BASS_MGMT_ENV "AUDIO_HEIGHT_BASS_MGMT"
+/* Upmix amplifier calibration profile:
+ *   - stock_51  (default): stock J525 Bank 1 / Bose / B&O Adv (bleed_cancel=0.15,
+ *                          bleed-aware cabin guard and centre vocal).
+ *   - clear_512: patched J525 5.1.2 firmware (clean diagonal L/R/C/Rear matrix,
+ *                hardware Bus_LFE preserved, constant-power centre vocal, soft
+ *                Normal rear floor, and native 8ch TFL/TFR height synthesis). */
+#define SPA_AUDIO_UPMIX_PROFILE_ENV      "AUDIO_UPMIX_PROFILE"
+/* Low-level debug override for bleed_cancel (0/off or numeric 0.0..0.5).
+ * Deployment scripts select the profile via AUDIO_UPMIX_PROFILE instead. */
+#define SPA_AUDIO_UPMIX_BLEED_CANCEL_ENV "AUDIO_UPMIX_BLEED_CANCEL"
+/* Installer hardware policy, independent of user-selected audio features.
+ * Only a verified external amplifier may enable sample processing. */
+#define SPA_AUDIO_EXTERNAL_AMP_ENV    "AUDIO_EXTERNAL_AMP"
+/* Installer: 0 when deva-ctrl-qc.so could not be patched (no micropython, or a
+ * library the patcher does not know).  The 24 kHz voice and 48 kHz navigation
+ * formats exist only in the patched driver, so they are then not advertised.
+ * Absent = patched: every install before this flag patched or refused. */
+#define SPA_AUDIO_DEVA_PATCHED_ENV    "AUDIO_DEVA_PATCHED"
+/* Optional microphone capture gain in dB for mic2_dio (-6..+12 dB, default 0 =
+ * bit-exact bypass) with C1 soft-knee clipping protection above -2.5 dBFS. */
+#define SPA_AUDIO_MIC_GAIN_DB_ENV     "AUDIO_MIC_GAIN_DB"
 
-/* Optional stereo-to-5.1 ambience renderer.  This is deliberately independent
- * of the transport policy above: setting it must never advertise or enable a
- * buffered stream by itself.  The code default is off; deployment policy may
- * opt in explicitly.
+/* Stereo-to-5.1 SCENE ambience renderer (stereo_upmix.h SPA_STEREO_UPMIX_SCENE,
+ * spec §18 item 6).  Always armed on both buffered type-103 and realtime
+ * type-100 media when 6-channel audio is enabled; user-facing bypass and level
+ * selection (OFF / NORMAL / INTENSE) are controlled live from the MMI "CarPlay
+ * UpMix" menu (CMD_UPMIX / CMD_AUDIO_CFG).
  *
- * AUDIO_STEREO_UPMIX: off | on.  ON selects the scene renderer (the
- * AUDIO_SCENE_* knobs below); OFF is the bypass and always wins.
- * AUDIO_STEREO_LFE: off | assist (code default off). `assist` selects only
- * Cabin-Aware LFE V2: a phase-safe 60-Hz LR4 sub-band, the mask net's
- * bass/drum level steering, paired front headroom and a recovered-J525-matrix
- * limiter. */
-#define SPA_AUDIO_STEREO_UPMIX_ENV    "AUDIO_STEREO_UPMIX"
-#define SPA_AUDIO_STEREO_LFE_ENV      "AUDIO_STEREO_LFE"
-/* Upmix of the stock realtime (type-100) media PCM, e.g. Spotify, which
- * never gets buffered type 103.  on/off, default off. */
-#define SPA_AUDIO_REALTIME_UPMIX_ENV       "AUDIO_REALTIME_UPMIX"
-/* AUDIO_STEREO_LFE_GAIN: assist level in dB re4096 (-24..+12; 0=default).
- * Corrected BANK1 also feeds the sub from other channels; this is NOT the
- * whole subwoofer level. */
-#define SPA_AUDIO_STEREO_LFE_GAIN_ENV "AUDIO_STEREO_LFE_GAIN"
-/* Scene renderer (stereo_upmix.h SPA_STEREO_UPMIX_SCENE, spec §18 item 6).
- * AUDIO_STEREO_UPMIX=on selects it; off/unset is the safety bypass.  The
- * knobs are the engine's
- * SceneConfig fields in engine units, unset = the variant J default, read
- * once at start like AUDIO_STEREO_*.  Ranges in stereo_upmix.h.
- * AUDIO_SCENE_MASK_BLOB: the fine mask net's weights (scene_mask.h
- * 'SMSKNET1', port/export_masknet_weights.py), read once at init; the net
- * runs on the scene mask worker (scene_mask_worker.h: SCHED_RR 17,
- * rows one control late, never blocking).  It also steers the LFE V2 assist
- * (bass/drum posteriors).  Unset = spatial only (no instrument transfer, no
- * duck); set but unreadable, rejected, or a worker that cannot start = no
- * upmix at all (plain stereo), logged once. */
+ * Calibrated fixed parameters baked into the runtime:
+ *   - LFE assist (SPA_STEREO_UPMIX_LFE_Q15_DEFAULT = 11585): a 65 Hz low-pass
+ *     time-aligned with the front, a 72 Hz front-door woofer relief (-2.9 dB),
+ *     mask-net bass/drum steering, paired
+ *     front headroom and J525 cabin-matrix guard.
+ *   - Scene engine variant J defaults (alpha=0.7, inst_alpha=0.9, inst_gamma=1,
+ *     inst_gamma_lo=1.5 below 700 Hz, duck_depth=0.25, side_lp_hz=7000,
+ *     rear_delay_ms=0, sigma_min=0.08, bleed_cancel=0.15, wide_pair_alpha=0.35)
+ *     plus midband front anchor front_keep_db=1.5 dB (4.5 dB on Intense).
+ *   - AUDIO_SCENE_MASK_BLOB: path to the unified mask/vocal model weights
+ *     (scene_masknet_v2.bin, 'SCNSPLT2' 348,684 B with embedded 'SMSKNET1'
+ *     32,544 B trunk at offset 36, or standalone 'SMSKNET1'), read once at
+ *     init and executed on the dedicated SCHED_RR 17 scene_mask_worker thread
+ *     (unset/unreadable = spatial only).
+ *   - Buffered-stream Apple SoundCheck loudness metadata enabled (fallback off,
+ *     peak limiter off).
+ * All sample processing below requires AUDIO_EXTERNAL_AMP=1. Internal and
+ * unknown amplifiers retain only the 48 kHz announcement / 24 kHz duplex upgrades.
+ *   - Voice/navigation announcement gain (ann3_dio_ann + ann4_dio_voice) fixed
+ *     at +5.0 dB (14568 in Q13) to match iOS -18.5 LUFS speech to the -13.5 LUFS
+ *     SoundCheck media target, with a C1 soft-knee limiter above -2.5 dBFS. */
 #define SPA_AUDIO_SCENE_MASK_BLOB_ENV      "AUDIO_SCENE_MASK_BLOB"      /* path, default none */
-#define SPA_AUDIO_SCENE_ALPHA_ENV          "AUDIO_SCENE_ALPHA"          /* 0..1, default 0.7 */
-#define SPA_AUDIO_SCENE_INST_ALPHA_ENV     "AUDIO_SCENE_INST_ALPHA"     /* 0..1, default 0.9 */
-#define SPA_AUDIO_SCENE_INST_GAMMA_ENV     "AUDIO_SCENE_INST_GAMMA"     /* 0.1..4, default 1 */
-#define SPA_AUDIO_SCENE_DUCK_DEPTH_ENV     "AUDIO_SCENE_DUCK_DEPTH"     /* 0..1, default 0.25 */
-#define SPA_AUDIO_SCENE_REAR_DELAY_MS_ENV  "AUDIO_SCENE_REAR_DELAY_MS"  /* -50..50, default 0 */
-#define SPA_AUDIO_SCENE_SIGMA_MIN_ENV      "AUDIO_SCENE_SIGMA_MIN"      /* 0.01..1, default 0.08 */
-#define SPA_AUDIO_SCENE_SIDE_LP_HZ_ENV     "AUDIO_SCENE_SIDE_LP_HZ"     /* 0 = off or 1000..24000, default 7000 */
-#define SPA_AUDIO_SCENE_BLEED_CANCEL_ENV   "AUDIO_SCENE_BLEED_CANCEL"   /* 0..0.5, default 0 */
-#define SPA_AUDIO_SCENE_FRONT_KEEP_DB_ENV  "AUDIO_SCENE_FRONT_KEEP_DB"  /* 0 = off or 0.5..12, default 0 */
+#define SPA_AUDIO_SCENE_VOC_BLOB_ENV       "AUDIO_SCENE_VOC_BLOB"       /* path of the vocal net (scene_voc.h), default none = net c's vocal row */
 
-/* Buffered-stream loudness policy.  Apple's/Pioneer's SoundCheck metadata is
- * enabled by default.  The local RMS substitute and sample-peak limiter are
- * explicit laboratory/safety options, not replacements for that metadata. */
-#define SPA_AUDIO_SOUNDCHECK_ENV          "AUDIO_SOUNDCHECK"
-#define SPA_AUDIO_SOUNDCHECK_FALLBACK_ENV "AUDIO_SOUNDCHECK_FALLBACK"
-#define SPA_AUDIO_SOUNDCHECK_LIMITER_ENV  "AUDIO_SOUNDCHECK_LIMITER"
+#define SPA_VOICE_GAIN_DB_DEFAULT         5.0
+#define SPA_VOICE_GAIN_Q13_UNITY          8192u
+#define SPA_VOICE_GAIN_Q13_DEFAULT        14568u /* +5.0 dB in Q13 */
+#define SPA_VOICE_GAIN_Q13_MAX            32593u /* +12.0 dB in Q13 */
 
 /* ---- type-103 buffered-media negotiation probe (AUDIO.md §26, docs/audio/BUFFERED_AUDIO_PATH.md) -----
  * iOS 27 reaches multichannel over CarPlay through a SECOND, buffered stream, not the realtime one.
  * Two accessory-controlled prerequisites, both metadata:
  *   1. /info `audioFormats` gains an entry {type:103, audioType:"media",
- *      audioOutputFormats:0x400000, audioOutputFormatsExtended:[65]}. The legacy value is the single
- *      AAC-LC/44.1 compatibility bit required by iOS's buffered-engine repackager; advertising the
- *      broader 0x1440800 transport-family mask makes wired iOS retain both PCM and AAC families and
- *      reject the whole CarPlay audio-format object before either stream is set up. The extended
- *      canonical policy selects 65 (APAC/5.1) or 66 (APAC/5.1.2). An explicit secondary index 23
- *      adds AAC-LC/48k/stereo; iOS may switch between the two codecs inside the same buffered
- *      session. APAP field 2 announces the per-packet format index, but a changed inline magic
- *      cookie remains the decoder authority; successful decoded geometry/layout selects PCM processing. Legacy
- *      debug variables retain the older AAC/DD+ probe indices only when no AUDIO_SPATIAL controls
- *      are present.
+ *      audioOutputFormats:0x400000, audioOutputFormatsExtended:[65,23]} (or [66,23] with Atmos).
+ *      The legacy value is the single AAC-LC/44.1 compatibility bit required by iOS's buffered-engine
+ *      repackager; advertising the broader 0x1440800 transport-family mask makes wired iOS retain both
+ *      PCM and AAC families and reject the whole CarPlay audio-format object before either stream is
+ *      set up. The extended canonical policy selects 65 (APAC/5.1) or 66 (APAC/5.1.2) paired with
+ *      secondary index 23 (AAC-LC/48k/stereo); iOS switches between the two codecs inside the same
+ *      buffered session. APAP field 2 announces the per-packet format index, but a changed inline magic
+ *      cookie remains the decoder authority; successful decoded geometry/layout selects PCM processing.
  *   2. the control-SETUP response's `enabledFeatures` gains the token "mainBuffered", without which
  *      AirPlaySender never sets SupportsBufferedAudio and never opens `bufferStream`.
  * The hook supplies SETUP, control methods and APAP receive/decrypt, then loads the optional APAC
@@ -122,7 +127,6 @@
  * exact-profile fingerprinted and uses the existing RTSP connection, so controlPort/6033 is not
  * needed. Policy variables must be exported before AirTunesServer_EnsureCreated so the dispatcher
  * is installed before the first control connection. */
-#define SPA_103_EXTRA_INDEX_ENV "SPATIAL_103_EXTRA_INDEX"
 #define SPA_103_MODE_INFO       1u  /* advertise the type-103 /info descriptor only */
 #define SPA_103_MODE_FEATURE    2u  /* negotiate mainBuffered only (when proposed) */
 #define SPA_103_MODE_BOTH       (SPA_103_MODE_INFO | SPA_103_MODE_FEATURE)
@@ -187,12 +191,39 @@ static inline int spa_type103_audio_buffer_size_for_offer(int64_t selectedIndex,
  * the hook may inspect files, initialise logging or create a writer thread. */
 extern const hook_module_def_t audio_module_def;
 
-/* MMI "CarPlay UpMix" level, enum spa_upmix_level (stereo_upmix.h).  Java owns it
- * (UpmixSetting.java) and writes SPA_UPMIX_LEVEL_FILE at HMI boot and on a change;
- * spa_upmix_level_reload() reads it (1 = read), CMD_UPMIX sets it live. */
-#define SPA_UPMIX_LEVEL_FILE "/tmp/carplay_upmix_level"   /* UpmixSetting.TMP_FILE */
+/* MMI "CarPlay settings" / "Sound processing" audio controls:
+ *   - UpMix level (enum spa_upmix_level, stereo_upmix.h): CMD_UPMIX
+ *   - Spatial Audio enable (0=off/2.0, 1=on 5.1 or 5.1.2): CMD_SPATIAL
+ *   - ML Height toggles (height20, height51 for clear_512 8ch): CMD_AUDIO_CFG
+ * Java owns persistence and replays sticky commands over CarplayBus on connect + live. */
+#define SPA_BUS_FMT_NONE   0u
+#define SPA_BUS_FMT_2_0    1u
+#define SPA_BUS_FMT_5_1    2u
+#define SPA_BUS_FMT_5_1_2  3u
+
 extern volatile int spa_upmix_level;
+extern volatile int spa_spatial_enable;
+extern volatile int spa_height_20;
+extern volatile int spa_height_51;
+extern volatile int spa_height_bm_512; /* -1 = env default, 0 = off, 1 = on (<450 Hz -> L/R) */
+/* Default on for discrete media on the patched 8-channel amplifier only. */
+extern volatile int spa_centre_mgmt_51;
+extern volatile int spa_centre_mgmt_512;
+extern volatile int spa_trim_c_20;     /* dB (-6..+6, default 0) */
+extern volatile int spa_trim_r_20;     /* dB (-6..+6, default 0) */
+extern volatile int spa_trim_c_51;     /* dB (-6..+6, default 0) */
+extern volatile int spa_trim_r_51;     /* dB (-6..+6, default 0) */
+extern volatile int spa_trim_c_512;    /* dB (-6..+6, default 0) */
+extern volatile int spa_trim_r_512;    /* dB (-6..+6, default 0) */
+void spa_settings_mark_received(int bit);
+void spa_audio_format_set_notifier(void (*cb)(uint8_t fmt));
+void spa_audio_on_hmi_ack(int dsiAudioType);
+void spa_audio_set_hmi_ack_ready_fn(int (*fn)(void));
+int spa_settings_reload(void);
 int spa_upmix_level_reload(void);
+int spa_spatial_reload(void);
+/* Installer hardware policy (AUDIO_EXTERNAL_AMP): 0 = all sample processing bypassed. */
+int spa_audio_external_amp(void);
 extern const hook_module_def_t upmix_level_module_def;
 
 /* ---- the decoded type-103 PCM6 rail ----------------------------------------------------------
@@ -204,13 +235,13 @@ extern const hook_module_def_t upmix_level_module_def;
  * of its own samples, and the instant it is false stock type-100 behaviour
  * resumes unchanged. That fallback is the whole safety story of this path.
  *
- * spa_buffered_pcm6_read() writes exactly `frames` * 6 interleaved S16 samples
+ * spa_buffered_pcm6_read() writes exactly `frames` * 6 interleaved S32_LE samples
  * and returns `frames`, or writes nothing and returns zero.  A decoded prefix
  * followed by a synthesized zero tail is forbidden: the caller can use its
  * realtime fallback for the whole indivisible QSA period.  Both calls are safe
  * from any thread. */
 int spa_buffered_pcm6_active(void);
-size_t spa_buffered_pcm6_read(int16_t *out, size_t frames);
+size_t spa_buffered_pcm6_read(int32_t *out, size_t frames);
 
 /* Generic rail used by the sink: 6 channels for 5.1 and for Atmos
  * downmix/drop, 8 only for explicit passthrough. The read is all-or-zero and
@@ -218,14 +249,14 @@ size_t spa_buffered_pcm6_read(int16_t *out, size_t frames);
  * the active stream. */
 int spa_buffered_pcm_active(void);
 unsigned spa_buffered_pcm_channels(void);
-size_t spa_buffered_pcm_read(int16_t *out, size_t frames, unsigned channels);
+size_t spa_buffered_pcm_read(int32_t *out, size_t frames, unsigned channels);
 
 /* Transactional sink API. `peek` copies one whole period without consuming it;
  * `commit` advances only the prefix QSA accepted and releases the unwritten
  * tail. There may be only one outstanding peek; the QSA bridge serializes it
  * with its existing ioLock. The immediate `read` above remains for callers
  * which do not need device-acceptance tracking. */
-size_t spa_buffered_pcm_peek(int16_t *out, size_t frames, unsigned channels);
+size_t spa_buffered_pcm_peek(int32_t *out, size_t frames, unsigned channels);
 size_t spa_buffered_pcm_commit(size_t accepted_frames, unsigned channels);
 
 #endif /* AUDIO_HOOK_H */

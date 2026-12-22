@@ -19,7 +19,11 @@
 package com.luka.carplay.core;
 
 import com.luka.carplay.bus.CarplayBus;
+import com.luka.carplay.connectivity.CarPlayBtProfileGuard;
+import com.luka.carplay.connectivity.CarPlaySettingsUi;
 import com.luka.carplay.framework.Log;
+import com.luka.carplay.input.ConsoleKeyCarPlay;
+import com.luka.carplay.input.CursorPad;
 import com.luka.carplay.pdc.PdcSmallStageGuard;
 
 import de.audi.app.terminalmode.IContext;
@@ -29,15 +33,20 @@ public final class CarPlayApp {
     private static final String TAG = "App";
     public static final String BUILD_ID = "@BUILD_ID@";
 
+    private static final VehicleDataModule vehicleData = new VehicleDataModule();
     /* Modules, in start order. */
     private static final Module[] MODULES = new Module[] {
-        new AltScreenModule(), new RgdModule(), new SteeringWheelInputModule(), new VehicleDataModule()
+        new AltScreenModule(), new RgdModule(), new SteeringWheelInputModule(), vehicleData,
+        new DestinationSharingModule()
     };
 
     private static final Object lock = new Object();
     private static final Object lifecycleLock = new Object();
     private static final boolean[] started = new boolean[MODULES.length];
     private static volatile boolean active = false;
+    private static volatile boolean activeWireless = false;
+    private static volatile boolean activeEstablished = false;
+    private static volatile String activeWirelessAddress = null;
     private static volatile FrameworkRef fwRef;
     private static Thread retryThread;
     private static int retryGeneration;
@@ -46,9 +55,14 @@ public final class CarPlayApp {
     private static int lifecycleGeneration;
     private static int lifecycleAppliedGeneration;
     private static IContext desiredContext;
+    private static Object desiredDeviceId;
     private static final int RGD_MODULE_INDEX = 1;
+    /* Stock AbstractTerminalModeConfiguration: sysConst(464) == 1 means RHD. */
+    private static final int SYSCONST_RIGHT_HAND_DRIVE = 464;
 
     private CarPlayApp() {}
+
+    public static boolean cursorVehicleMoving() { return vehicleData.moving(); }
 
     /** Current HMI framework access, or null before activate / after deactivate. */
     public static IFrameworkAccess framework() {
@@ -56,10 +70,42 @@ public final class CarPlayApp {
         return r != null ? r.framework() : null;
     }
 
+    /** Active TerminalMode device from DeviceManager, or null when unavailable. */
+    public static de.audi.app.terminalmode.device.TMDevice activeDevice() {
+        FrameworkRef r = fwRef;
+        de.audi.app.terminalmode.device.IDeviceManager dm = r != null ? r.deviceManager() : null;
+        return dm != null ? dm.getActiveDevice() : null;
+    }
+
+    /** True when the MMI reports a right-hand-drive vehicle (stock sysConst 464).
+     *  Used only as the traffic-side fallback when a CarPlay app omits TLV 0x08. */
+    public static boolean isVehicleRightHandDrive() {
+        IFrameworkAccess fw = framework();
+        if (fw == null) return false;
+        try {
+            return fw.getSysConst(SYSCONST_RIGHT_HAND_DRIVE) == 1;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /** True while a CarPlay device is connected (onActivate..onDeactivate).
      *  REPLACE mode gates roller/key capture on this (whole-session takeover),
      *  not on cluster-tab focus. */
     public static boolean isActive() { return active; }
+
+    /** True only when a Wireless CarPlay session has actually reached ConnectionState.ACTIVE.
+     *  Used by CarPlayBtProfileGuard so wired USB CarPlay never tears down another phone's BT
+     *  profiles and wireless ACTIVATING never drops the Blue SDK ACL anchor prematurely. */
+    public static boolean isWirelessEstablished() {
+        return active && activeWireless && activeEstablished;
+    }
+
+    /** Device address (raw bt: or SI MD5 uniqueId) of the currently established wireless CarPlay
+     *  session, or null when inactive / wired / still ACTIVATING. */
+    public static String activeWirelessDeviceAddress() {
+        return isWirelessEstablished() ? activeWirelessAddress : null;
+    }
 
     /** Bring the transport up ALWAYS-ON, independent of any CarPlay session.
      *  Called from the patched TerminalModeBapCombi.init() (component start / boot),
@@ -69,48 +115,127 @@ public final class CarPlayApp {
     public static void startTransport(Object context) {
         CarplayBus.getInstance().start();            /* idempotent */
         AltscreenControlServer.start();              /* always-on :19832 — altscreen_render reports video on/off */
+        try { CarPlayFuelSearch.ensureStarted(); } catch (Throwable t) { Log.w(TAG, "carplay fuel search: " + t); }
         if (context instanceof IContext) {
             synchronized (lock) {
                 if (fwRef == null) fwRef = new FrameworkRef((IContext) context);
                 ensureLifecycleWorkerLocked();
             }
             /* the class itself may fail to link on an odd firmware: guard at the call */
-            try { UpmixSetting.boot(fwRef.framework()); } catch (Throwable t) { Log.w(TAG, "upmix level: " + t); }
+            try { CarPlaySettingsUi.boot(fwRef.framework()); } catch (Throwable t) { Log.w(TAG, "carplay settings: " + t); }
+            try { CarPlayBtProfileGuard.start(fwRef.framework()); } catch (Throwable t) { Log.w(TAG, "carplay bt guard: " + t); }
         }
         Log.i(TAG, "transport up (bus always-on) build=" + BUILD_ID);
     }
 
     public static void onActivate(Object context) {
+        onActivate(context, null, null, false, true);
+    }
+
+    /** Activate or update a CarPlay session with device identity and transport state.
+     *  A different deviceId (Phone A -> Phone B or Wireless <-> Wired handover, where stock
+     *  DeviceManager skips TMDevice.INVALID) forces a full lifecycle restart so modules,
+     *  BT guard, and telephony state reset cleanly. */
+    public static void onActivate(Object context, Object deviceId, String deviceAddress,
+                                  boolean wireless, boolean established) {
         if (!(context instanceof IContext)) {
             Log.e(TAG, "context is not IContext: " + context);
             return;
         }
         Log.refreshLevel();
+        boolean triggerBtGuardActivate = false;
+        boolean triggerBtGuardDeactivate = false;
+        boolean triggerFuelSession = false;
         synchronized (lock) {
             ensureLifecycleWorkerLocked();
-            /* ACTIVATING may be repeated for the same TMDevice.  Publishing the
-             * same desired edge twice must not restart modules that are already
-             * converging on the worker/retry path. */
-            if (active && desiredContext == context) return;
-            active = true;                           /* visible to stock HMI immediately */
-            desiredContext = (IContext) context;
-            serviceChangeGeneration++;
-            lifecycleGeneration++;
-            lock.notifyAll();
+            boolean deviceSwitched = active && deviceId != null && desiredDeviceId != null
+                && !deviceId.equals(desiredDeviceId);
+            if (active && desiredContext == context && !deviceSwitched) {
+                boolean wasWirelessEst = activeWireless && activeEstablished;
+                activeWireless = wireless;
+                activeWirelessAddress = wireless ? deviceAddress : null;
+                if (established) activeEstablished = true;
+                boolean nowWirelessEst = activeWireless && activeEstablished;
+                if (!wasWirelessEst && nowWirelessEst) triggerBtGuardActivate = true;
+                else if (wasWirelessEst && !nowWirelessEst) triggerBtGuardDeactivate = true;
+            } else {
+                boolean wasWirelessEst = active && activeWireless && activeEstablished;
+                if (!active || deviceSwitched) triggerFuelSession = true;
+                active = true;                           /* visible to stock HMI immediately */
+                desiredContext = (IContext) context;
+                desiredDeviceId = deviceId;
+                activeWireless = wireless;
+                activeWirelessAddress = wireless ? deviceAddress : null;
+                activeEstablished = established;
+                serviceChangeGeneration++;
+                lifecycleGeneration++;
+                lock.notifyAll();
+                if (wasWirelessEst && !(wireless && established)) {
+                    triggerBtGuardDeactivate = true;
+                }
+            }
+        }
+        if (triggerFuelSession) {
+            try { CarPlayFuelSearch.session(true); }
+            catch (Throwable t) { Log.w(TAG, "fuel search session: " + t); }
+            try { com.luka.carplay.tone.SoundProcessingProfiles.onCarPlayConnected(true); }
+            catch (Throwable t) { Log.w(TAG, "sound profiles activate: " + t); }
+            try { CarPlayAudioFocusPolicy.syncCurrentFocusToSoundProfiles(); }
+            catch (Throwable t) { Log.w(TAG, "sound profiles focus sync: " + t); }
+        }
+        if (triggerBtGuardActivate) {
+            notifyBtGuardAsync(true);
+        } else if (triggerBtGuardDeactivate) {
+            notifyBtGuardAsync(false);
         }
     }
 
+    private static void notifyBtGuardAsync(final boolean activated) {
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    if (activated) CarPlayBtProfileGuard.onCarPlayActivated();
+                    else CarPlayBtProfileGuard.onCarPlayDeactivated();
+                } catch (Throwable x) {
+                    Log.w(TAG, "bt profile guard notify: " + x);
+                }
+            }
+        }, "carplay-bt-guard");
+        t.setDaemon(true);
+        try { t.start(); } catch (Throwable ignored) { }
+    }
+
     private static int publishDeactivate() {
+        int gen;
+        boolean wasActive;
         synchronized (lock) {
             ensureLifecycleWorkerLocked();
             if (!active && desiredContext == null) return lifecycleGeneration;
+            wasActive = active;
             active = false;                          /* release stock HMI immediately */
             desiredContext = null;
+            desiredDeviceId = null;
+            activeWireless = false;
+            activeWirelessAddress = null;
+            activeEstablished = false;
             serviceChangeGeneration++;
             lifecycleGeneration++;
+            gen = lifecycleGeneration;
             lock.notifyAll();
-            return lifecycleGeneration;
         }
+        /* Hide/release cursor visual outside lock without destroying CursorPad.current,
+         * so a transient TMDevice INVALID -> ACTIVE bounce does not kill touchpad input. */
+        if (wasActive) {
+            try { com.luka.carplay.tone.SoundProcessingProfiles.onCarPlayConnected(false); }
+            catch (Throwable t) { Log.w(TAG, "sound profiles deactivate: " + t); }
+            try { CarPlayFuelSearch.session(false); }
+            catch (Throwable t) { Log.w(TAG, "fuel search session clear: " + t); }
+            try { CursorPad.hideOnDeactivate(); }
+            catch (Throwable t) { Log.w(TAG, "cursor hide on deactivate: " + t); }
+            try { com.luka.carplay.input.TouchpadController.getInstance().onTouchEnd(); }
+            catch (Throwable t) { Log.w(TAG, "touchpad reset on deactivate: " + t); }
+        }
+        return gen;
     }
 
     public static void onDeactivate() { publishDeactivate(); }
@@ -189,12 +314,22 @@ public final class CarPlayApp {
 
                 if (!wantActive) {
                     Log.i(TAG, "onDeactivate async apply generation=" + generation);
+                    try { CursorPad.disconnect(); }
+                    catch (Throwable t) { Log.w(TAG, "cursor disconnect: " + t); }
+                    try { ConsoleKeyCarPlay.uninstall(framework()); }
+                    catch (Throwable t) { Log.w(TAG, "console keys uninstall: " + t); }
+                    try { ConsoleKeyCarPlay.resetScreenOwnership(); }
+                    catch (Throwable t) { Log.w(TAG, "screen owner reset on deactivate: " + t); }
                     // Disconnect need not produce another HMI/parking callback.
                     // Restore the OPS screen and APS drawer on the lifecycle
                     // worker, outside the hot device callback/state lock.
                     try { PdcSmallStageGuard.carPlayDisconnected(); }
                     catch (Throwable t) { Log.w(TAG, "OPS presentation cleanup: " + t); }
                     stopModules();
+                    try { CarPlayBtProfileGuard.onCarPlayDeactivated(); }
+                    catch (Throwable t) { Log.w(TAG, "bt profile guard deactivate: " + t); }
+                    try { CarPlaySettingsUi.onCarPlaySessionChanged(null, false); }
+                    catch (Throwable t) { Log.w(TAG, "applinks deactivate: " + t); }
                     return;
                 }
 
@@ -206,6 +341,19 @@ public final class CarPlayApp {
 
                 Log.i(TAG, "onActivate async apply generation=" + generation
                     + " build=" + BUILD_ID);
+                if (isWirelessEstablished()) {
+                    try { CarPlayBtProfileGuard.onCarPlayActivated(); }
+                    catch (Throwable t) { Log.w(TAG, "bt profile guard activate: " + t); }
+                } else {
+                    try { CarPlayBtProfileGuard.onCarPlayDeactivated(); }
+                    catch (Throwable t) { Log.w(TAG, "bt profile guard deactivate: " + t); }
+                }
+                try {
+                    ConsoleKeyCarPlay.install(next.framework());
+                } catch (Throwable t) { Log.w(TAG, "console keys install: " + t); }
+                try {
+                    CarPlaySettingsUi.onCarPlaySessionChanged(activeDevice(), true);
+                } catch (Throwable t) { Log.w(TAG, "applinks activate: " + t); }
                 CarplayBus.getInstance().start();        /* idempotent; off stock lifecycle thread */
                 stopModules();
                 if (!lifecycleCurrent(generation, true, context)) return;
@@ -334,10 +482,18 @@ public final class CarPlayApp {
          * Holding both in the old order made cold boot an ABBA deadlock. */
         boolean allUp = true;
         for (int i = 0; i < MODULES.length; i++) {
+            boolean altScreenReady;
             synchronized (lock) {
                 if (!active || expectedLifecycleGeneration != lifecycleGeneration
                         || fwRef != fw) return false;
                 if (started[i]) continue;
+                altScreenReady = started[0];
+            }
+            if (i == RGD_MODULE_INDEX && !altScreenReady) {
+                /* RGI must not consume/replay a snapshot before altScreen has reset
+                 * navActive and physically owns ctx 81. */
+                allUp = false;
+                continue;
             }
             boolean ok;
             try { ok = MODULES[i].start(fw); }
@@ -359,10 +515,7 @@ public final class CarPlayApp {
             if (ok) {
                 Log.i(TAG, "started " + MODULES[i].name());
             } else {
-                /* MODULES is an ordered dependency chain: RGI must not consume/replay a
-                 * snapshot before altScreen has reset navActive and physically owns ctx 81. */
                 allUp = false;
-                break;
             }
         }
         if (allUp) Log.i(TAG, "all modules started (" + MODULES.length + ")");

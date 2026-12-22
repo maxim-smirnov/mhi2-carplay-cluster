@@ -30,14 +30,32 @@
 #endif
 #include <string.h>
 #include <unistd.h>
+#include "bridge_build.h"
+#define CARPLAY_DIO_SYMBOLS_IMPL
+#include "dio_symbols.h"
+#ifdef MHI2Q_BRIDGE_STOCK210
+#include <errno.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <devctl.h>
+#include <sys/procfs.h>
+#endif
+#ifdef MHI2Q_STOCK210_LIFECYCLE_QEMU
+#include <sys/wait.h>
+#endif
 
-#define MANAGER_NEW_RETURN ((uintptr_t)0x00171c48u)
-#define NEXT_NEW_RETURN    ((uintptr_t)0x00171c6cu)
-#define DIO_MANAGER_VPTR   ((uintptr_t)0x001a4848u)
-#define DIO_MANAGER_DTOR   ((uintptr_t)0x0015b314u)
 #define PENDING_SLOTS      8
 
 static volatile unsigned int capture_enabled;
+#ifdef MHI2Q_BRIDGE_UNIFIED_HOOK
+/* No ELF constructor in libcarplay_hook.so: the image guard runs on the
+ * first interposed call, and only for a wireless owner. */
+static unsigned int capture_guard(void);
+#define CAPTURE_ENABLED() capture_guard()
+#else
+#define CAPTURE_ENABLED() capture_enabled
+#endif
 static volatile uintptr_t captured_manager;
 extern char *__progname;
 
@@ -69,10 +87,17 @@ typedef char video_omx_arm32_prefix[(sizeof(void *) == 4 && sizeof(struct video_
 struct video_omx_component_prefix {
     uint32_t size, version;
     void *private_data, *app_data;
-    void *methods[12];
+    void *methods[9];
+    uint32_t (*use_buffer)(void *, void **, uint32_t, void *, uint32_t, uint8_t *);
+    void *allocate_buffer;
+    uint32_t (*free_buffer)(void *, uint32_t, void *);
     uint32_t (*empty)(void *, void *);
+    uint32_t (*fill)(void *, void *);
 };
 typedef char video_omx_empty_slot[(offsetof(struct video_omx_component_prefix, empty) == 64) ? 1 : -1];
+typedef char video_omx_fill_slot[(offsetof(struct video_omx_component_prefix, fill) == 68) ? 1 : -1];
+typedef char video_omx_use_slot[(offsetof(struct video_omx_component_prefix, use_buffer) == 52) ? 1 : -1];
+typedef char video_omx_free_slot[(offsetof(struct video_omx_component_prefix, free_buffer) == 60) ? 1 : -1];
 static uint32_t (*video_omx_get_handle)(void **, char *, void *, void *);
 static uint32_t (*video_omx_empty)(void *, void *);
 static pthread_once_t video_omx_once = PTHREAD_ONCE_INIT;
@@ -81,10 +106,40 @@ static void *video_capture_handle;
 static unsigned video_capture_records;
 static size_t video_capture_bytes;
 static uint32_t video_omx_empty_tap(void *, void *);
+#ifdef MHI2Q_CAPTURE_INPUT_ONLY_OMX_QEMU
+/* The pinned base image has a fake OMX decoder. Its black output loop emits
+ * callbacks after Idle/Loaded acknowledgements, leaving renderer commands
+ * referencing freed buffers on native disconnect. This protocol-only profile
+ * captures genuine AVC input and independently decodes it on the host: do not
+ * fabricate decoded output or claim QNX hardware decode/presentation. */
+static unsigned video_capture_sessions;
+static int video_omx_fake_backend;
+#include "native_fake_omx.h"
+static uint32_t video_omx_sink_fill(void *handle, void *header)
+{
+    (void)handle; (void)header;
+    return 0;
+}
+uint32_t OMX_FreeHandle(void *handle)
+{
+    static uint32_t (*next)(void *);
+    if (!next) next = (uint32_t (*)(void *))dlsym(RTLD_NEXT, "OMX_FreeHandle");
+    if (!next) return 0x80001001u;
+    /* COMXVideoDecoder has stopped its input worker before FreeHandle. */
+    pthread_mutex_lock(&video_capture_lock);
+    if (handle == video_capture_handle) video_capture_handle = NULL;
+    pthread_mutex_unlock(&video_capture_lock);
+    return next(handle);
+}
+#endif
 
 static void video_omx_resolve(void)
 {
     video_omx_get_handle = (uint32_t (*)(void **, char *, void *, void *))dlsym(RTLD_NEXT, "OMX_GetHandle");
+#ifdef MHI2Q_CAPTURE_INPUT_ONLY_OMX_QEMU
+    const int *marker = dlsym(RTLD_DEFAULT, "__libomx_stub_present");
+    video_omx_fake_backend = marker && *marker == 1;
+#endif
 }
 
 static int video_capture_write(const char *data, size_t length)
@@ -138,7 +193,7 @@ static void video_capture_record(const char *marker, const uint8_t *data, uint32
 
 /* Called only by the explicitly compiled QEMU paired-111 receiver after
  * authentication and whole-AU validation/conversion. No production export. */
-void mhi2q_probe_alt_video(const void *data, uint32_t length)
+void probe_alt_video(const void *data, uint32_t length)
 {
     static unsigned records;
     static size_t bytes;
@@ -152,6 +207,9 @@ uint32_t OMX_GetHandle(void **handle, char *name, void *context, void *callbacks
     uint32_t result;
     pthread_once(&video_omx_once, video_omx_resolve);
     if (!video_omx_get_handle) return 0x80001001u;
+#ifdef MHI2Q_CAPTURE_INPUT_ONLY_OMX_QEMU
+    if (!video_omx_fake_backend) return 0x80001001u;
+#endif
     result = video_omx_get_handle(handle, name, context, callbacks);
     if (!result && handle && *handle && name && !strcmp(name, "OMX.qcom.video.decoder.avc")) {
         pthread_mutex_lock(&video_capture_lock);
@@ -161,6 +219,29 @@ uint32_t OMX_GetHandle(void **handle, char *name, void *context, void *callbacks
              * per-instance slot, not an ELF symbol. Preserve its real method.
              */
             if (component->size >= sizeof(*component) && component->size <= 256 && component->empty) {
+#ifdef MHI2Q_CAPTURE_INPUT_ONLY_OMX_QEMU
+                /* At most four sequential sessions, 32 records/2 MiB each.
+                 * A new run's serial snapshot starts at record 1; global
+                 * capture remains bounded across repeated native reconnects. */
+                component->fill = video_omx_sink_fill;
+                if (!component->use_buffer || !component->free_buffer) {
+                    pthread_mutex_unlock(&video_capture_lock);
+                    return 0x80001001u;
+                }
+                video_omx_use_buffer = component->use_buffer;
+                video_omx_free_buffer = component->free_buffer;
+                component->use_buffer = video_omx_use_buffer_tap;
+                component->free_buffer = video_omx_free_buffer_tap;
+                if (video_capture_sessions >= 4) {
+                    fprintf(stderr, "[native-omx-qemu] input capture session bound reached\n");
+                    pthread_mutex_unlock(&video_capture_lock);
+                    return result;
+                }
+                ++video_capture_sessions;
+                video_capture_records = 0;
+                video_capture_bytes = 0;
+                fprintf(stderr, "[native-omx-qemu] input-only fake OMX session=%u\n", video_capture_sessions);
+#endif
                 video_omx_empty = component->empty;
                 video_capture_handle = *handle;
                 component->empty = video_omx_empty_tap;
@@ -393,15 +474,16 @@ static void native_ui_after_record(void *connection, void *message, int result)
     pthread_detach(thread);
 }
 #endif
-static int trace_http_handle(void *connection, void *message, void *context)
+int lab_http_request(void *connection,void *message,int *result)
 {
-    static const char marker[] = "[http-delegate-qemu] route-called\n";
-    (void)write(2, marker, sizeof(marker) - 1);
 #ifdef MHI2Q_CAPTURE_SOFTWARE_MFI_QEMU
-    int result;
-    if (sap_request(connection, message, &result)) return result;
+    return sap_request(connection,message,result);
+#else
+    (void)connection;(void)message;(void)result;return 0;
 #endif
-    int stock_result = stock_http_handle(connection, message, context);
+}
+void lab_http_done(void *connection,void *message,int stock_result)
+{
 #ifdef MHI2Q_CAPTURE_VIDEO_MEMORY_QEMU
     if (!stock_result && message && sap_word(message, 8224) == 6) {
         const char *method = (const char *)(uintptr_t)sap_word(message, 8220);
@@ -414,6 +496,15 @@ static int trace_http_handle(void *connection, void *message, void *context)
 #ifdef MHI2Q_CAPTURE_NATIVE_UI_QEMU
     native_ui_after_record(connection, message, stock_result);
 #endif
+}
+static int trace_http_handle(void *connection, void *message, void *context)
+{
+    static const char marker[] = "[http-delegate-qemu] route-called\n";
+    int result;
+    (void)write(2, marker, sizeof(marker) - 1);
+    if(lab_http_request(connection,message,&result))return result;
+    int stock_result=stock_http_handle(connection,message,context);
+    lab_http_done(connection,message,stock_result);
     return stock_result;
 }
 
@@ -439,6 +530,12 @@ int HTTPServerCreate(void **out_server, const void *delegate)
     /* This preload must precede libcarplay_hook. Let its guarded Create see
      * the original stock delegate, then wrap the copied request slot only. */
     int result = next(out_server, delegate);
+    const char *lab_http=getenv("MHI2Q_HTTP210_LAB");
+    if(lab_http && !strcmp(lab_http,"1")) {
+        static const char marker[]="[native-mfi-sap-qemu] module router preserved; lab callbacks composed\n";
+        (void)write(2,marker,sizeof(marker)-1);
+        return result;
+    }
     if (!result && out_server && *out_server && delegate &&
         dladdr((void *)slots[9], &owner) && owner.dli_fbase &&
         slots[9] - (uintptr_t)owner.dli_fbase == 0x302e0u) {
@@ -740,6 +837,120 @@ int AirPlayReceiverSessionScreen_ProcessFrames(void *session, void *socket,
 #endif
 
 #ifdef MHI2Q_CAPTURE_SCREEN_AUDIO_QEMU
+int AirPlayReceiverSessionSetup(void *session,void *request,void **response)
+{
+    typedef int (*fn)(void *,void *,void **);
+    fn real=(fn)dlsym(RTLD_NEXT,"AirPlayReceiverSessionSetup");
+    void *(*str)(void *,const char *,unsigned)=dlsym(RTLD_NEXT,"CFStringCreateWithCString");
+    void *(*get)(const void *,const void *)=dlsym(RTLD_NEXT,"CFDictionaryGetValue");
+    int (*count)(const void *)=dlsym(RTLD_NEXT,"CFArrayGetCount");
+    void *(*at)(const void *,int)=dlsym(RTLD_NEXT,"CFArrayGetValueAtIndex");
+    int64_t (*number)(const void *,const void *,int *)=dlsym(RTLD_NEXT,"CFDictionaryGetInt64");
+    void (*release)(const void *)=dlsym(RTLD_NEXT,"CFRelease");
+    if(str&&get&&count&&at&&number&&release){
+        const char *names[]={"streams","type","audioFormat","framesPerPacket"};void *keys[4];
+        for(unsigned j=0;j<4;++j)keys[j]=str(NULL,names[j],0x08000100);
+        void *streams=get(request,keys[0]);int n=streams?count(streams):0;
+        for(int i=0;i<n && i<8;++i){void *entry=at(streams,i);
+            fprintf(stderr,"[audio-qemu] SETUP stream type=%lld format=%llx fpp=%lld\n",
+                (long long)number(entry,keys[1],NULL),(unsigned long long)number(entry,keys[2],NULL),
+                (long long)number(entry,keys[3],NULL));
+            if(number(entry,keys[1],NULL)==103) {
+                const char *fields[]={"isMedia","packetFormatAPAP","spf","audioFormatIndex","audioFormat","ct"};
+                for(unsigned k=0;k<6;++k) {
+                    void *key=str(NULL,fields[k],0x08000100);int err=0;
+                    long long value=number(entry,key,&err);
+                    fprintf(stderr,"[audio-qemu] buffered %s present=%d int_error=%d value=%lld\n",fields[k],get(entry,key)!=NULL,err,value);
+                    release(key);
+                }
+            }
+        }
+        for(unsigned j=0;j<4;++j)release(keys[j]);
+    }
+    int result=real?real(session,request,response):-1;
+    if(!result&&response&&*response&&str&&get&&count&&at&&number&&release){
+        const char *names[]={"streams","type","dataPort","controlPort","audioBufferSize","audioLatency"};void *keys[6];
+        for(unsigned j=0;j<6;++j)keys[j]=str(NULL,names[j],0x08000100);
+        void *streams=get(*response,keys[0]);int n=streams?count(streams):0;
+        for(int i=0;i<n&&i<8;++i){void *entry=at(streams,i);
+#ifdef MHI2Q_VPHONE_AUDIO_PERIPHERAL
+            if(number(entry,keys[1],NULL)==102){
+                extern unsigned mhi2q_audio_peripheral_control_port(void);
+                int (*set)(void *,const void *,int64_t)=dlsym(RTLD_NEXT,"CFDictionarySetInt64");
+                unsigned port=mhi2q_audio_peripheral_control_port();
+                if(!set||!port)abort();
+                set(entry,keys[3],port);
+            }
+#endif
+            fprintf(stderr,"[audio-qemu] SETUP response type=%lld dataPort=%lld controlPort=%lld buffer=%lld latency=%lld\n",
+                (long long)number(entry,keys[1],NULL),(long long)number(entry,keys[2],NULL),
+                (long long)number(entry,keys[3],NULL),(long long)number(entry,keys[4],NULL),
+                (long long)number(entry,keys[5],NULL));}
+        for(unsigned j=0;j<6;++j)release(keys[j]);
+    }
+    return result;
+}
+static FILE *audio_xml_file;
+FILE *fopen(const char *path,const char *mode)
+{
+    typedef FILE *(*fn)(const char *,const char *);
+    fn real=(fn)dlsym(RTLD_NEXT,"fopen");
+    FILE *file=real?real(path,mode):NULL;
+    int saved=errno;
+    if(path && strstr(path,"cinemo")) {
+        audio_xml_file=file;
+        fprintf(stderr,"[audio-qemu] fopen path=%s mode=%s opened=%d errno=%d\n",path,mode,file!=NULL,saved);
+    }
+    errno=saved;return file;
+}
+int fseek(FILE *file,long offset,int origin)
+{
+    typedef int (*fn)(FILE *,long,int);fn real=(fn)dlsym(RTLD_NEXT,"fseek");
+    int result=real?real(file,offset,origin):-1,saved=errno;
+    if(file==audio_xml_file)fprintf(stderr,"[audio-qemu] XML fseek offset=%ld origin=%d result=%d errno=%d\n",offset,origin,result,saved);
+    errno=saved;return result;
+}
+long ftell(FILE *file)
+{
+    typedef long (*fn)(FILE *);fn real=(fn)dlsym(RTLD_NEXT,"ftell");
+    long result=real?real(file):-1;int saved=errno;
+    if(file==audio_xml_file)fprintf(stderr,"[audio-qemu] XML ftell=%ld errno=%d\n",result,saved);
+    errno=saved;return result;
+}
+size_t fread(void *buffer,size_t size,size_t count,FILE *file)
+{
+    typedef size_t (*fn)(void *,size_t,size_t,FILE *);fn real=(fn)dlsym(RTLD_NEXT,"fread");
+    size_t result=real?real(buffer,size,count,file):0;int saved=errno;
+    if(file==audio_xml_file)fprintf(stderr,"[audio-qemu] XML fread size=%u count=%u result=%u errno=%d\n",(unsigned)size,(unsigned)count,(unsigned)result,saved);
+    errno=saved;return result;
+}
+/* Diagnostic boundary only: observe the real SDK used by this DIO process,
+ * without substituting its codec or class registry. */
+int CinemoCreateAudioCodec(void **codec)
+{
+    typedef int (*fn)(void **);
+    fn real=(fn)dlsym(RTLD_NEXT,"CinemoCreateAudioCodec");
+    int result=real?real(codec):-1;
+    fprintf(stderr,"[audio-qemu] CinemoCreateAudioCodec result=%d handle=%d\n",result,codec&&*codec!=NULL);
+    return result;
+}
+int ICinemoAudioCodec_Initialize(void *codec,void *context,void *callback,const void *input,const void *output)
+{
+    typedef int (*fn)(void *,void *,void *,const void *,const void *);
+    fn real=(fn)dlsym(RTLD_NEXT,"ICinemoAudioCodec_Initialize");
+    int result=real?real(codec,context,callback,input,output):-1;
+    fprintf(stderr,"[audio-qemu] ICinemoAudioCodec_Initialize result=%d\n",result);
+    return result;
+}
+int ICinemoConfig_SetPluginDirectory(void *config,const char *path)
+{
+    typedef int (*fn)(void *,const char *);
+    fn real=(fn)dlsym(RTLD_NEXT,"ICinemoConfig_SetPluginDirectory");
+    fprintf(stderr,"[audio-qemu] plugin directory entering path=%s\n",path?path:"(null)");
+    int result=real?real(config,path):-1;
+    fprintf(stderr,"[audio-qemu] plugin directory result=%d\n",result);
+    return result;
+}
 /* This call follows successful main-audio RTP authentication and jitter
  * insertion in the 280 receiver. Log only its result, never packet bytes. */
 int RTPJitterBufferPutBusyNode(void *context, void *node)
@@ -801,14 +1012,14 @@ static volatile unsigned int capture_error;
 static volatile unsigned int airplay_bonjour_port;
 static volatile unsigned int airplay_bonjour_successes;
 static volatile uintptr_t observed_airplay_server;
-unsigned int mhi2q_probe_airplay_bonjour_port(void);
-unsigned int mhi2q_probe_airplay_bonjour_successes(void);
-void *mhi2q_probe_airplay_server(void);
-void mhi2q_probe_record_airplay_bonjour(unsigned int port);
-void mhi2q_probe_record_airplay_server(void *server);
+unsigned int probe_airplay_bonjour_port(void);
+unsigned int probe_airplay_bonjour_successes(void);
+void *probe_airplay_server(void);
+void probe_record_airplay_bonjour(unsigned int port);
+void probe_record_airplay_server(void *server);
 #ifdef MHI2Q_CAPTURE_BRIDGE
-extern void mhi2q_bridge_on_manager(void *manager);
-extern void mhi2q_bridge_on_manager_release(void *manager);
+extern void bridge_on_manager(void *manager);
+extern void bridge_on_manager_release(void *manager);
 #endif
 static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
 static PendingManager pending[PENDING_SLOTS];
@@ -830,6 +1041,16 @@ static void trace_segv(int signo, siginfo_t *info, void *context)
         r[9], r[10], r[12]);
     if (length > 0 && (size_t)length < sizeof(line))
         (void)write(2, line, (size_t)length);
+    /* Failure-only lab diagnostics; never executed by shipping hooks. */
+    for(unsigned k=0;k<2;++k) {
+        uintptr_t address=k?r[14]:r[15];Dl_info owner={0};
+        if(dladdr((void *)address,&owner)) {
+            length=snprintf(line,sizeof(line),"[dio-crash-qemu] %s module=%s base=%p offset=%x symbol=%s\n",
+                k?"lr":"pc",owner.dli_fname?owner.dli_fname:"?",owner.dli_fbase,
+                (unsigned)(address-(uintptr_t)owner.dli_fbase),owner.dli_sname?owner.dli_sname:"?");
+            if(length>0 && (size_t)length<sizeof(line))(void)write(2,line,(size_t)length);
+        }
+    }
     /* At this fault the preceding load from r5+0x0c succeeded. Keep this
      * diagnostic QEMU-only and read only the same live object and stack. */
     if ((uintptr_t)info->si_addr == 4 && r[8] == 0 && r[5] && r[13]) {
@@ -872,11 +1093,11 @@ static void trace_segv(int signo, siginfo_t *info, void *context)
 #ifdef MHI2Q_CAPTURE_UNICODE_DTOR_QEMU
 /* QEMU-only trace for the libutil destructor reached during screen-session
  * shutdown. The entry is imported by stock dio_manager through its PLT. */
-void mhi2q_trace_unicode8_d1(void *object)
+void *mhi2q_trace_unicode8_d1(void *object)
     __asm__("_ZN4util14UnicodeString8D1Ev");
-void mhi2q_trace_unicode8_d1(void *object)
+void *mhi2q_trace_unicode8_d1(void *object)
 {
-    typedef void (*destructor_fn)(void *);
+    typedef void *(*destructor_fn)(void *);
     static destructor_fn real;
     char line[160];
     int length;
@@ -889,7 +1110,7 @@ void mhi2q_trace_unicode8_d1(void *object)
         object, __builtin_return_address(0), flags, backing);
     if (length > 0 && (size_t)length < sizeof(line))
         (void)write(2, line, (size_t)length);
-    if (real) real(object);
+    return real ? real(object) : object;
 }
 #endif
 
@@ -1003,7 +1224,7 @@ int DNSServiceRegister(void **out_ref, uint32_t flags, uint32_t interface_index,
                   host, port, txt_length, txt_record, callback, context);
     log_hid_result("DNSServiceRegister status", status);
     if (status == 0 && regtype && strcmp(regtype, "_airplay._tcp.") == 0) {
-        mhi2q_probe_record_airplay_bonjour(ntohs(port));
+        probe_record_airplay_bonjour(ntohs(port));
     }
     return status;
 }
@@ -1063,6 +1284,7 @@ int setsockopt(int fd, int level, int option, const void *value, socklen_t lengt
     return status;
 }
 
+#ifndef MHI2Q_STOCK210_LIFECYCLE_QEMU
 extern const uint8_t mhi2q_mdnsd_blob[];
 extern const uint8_t mhi2q_mdnsd_blob_end[];
 static void stage_factory_mdnsd(void)
@@ -1101,6 +1323,7 @@ static void stage_factory_mdnsd(void)
         log_hid_result("mdnsd spawned pid", pid);
 }
 #endif
+#endif
 #ifdef MHI2Q_CAPTURE_TRACKF_GATE_QEMU
 static volatile int fail_getifaddrs_after_start;
 
@@ -1121,7 +1344,7 @@ int getifaddrs(struct ifaddrs **out)
 
 #ifndef MHI2Q_CAPTURE_BRIDGE_DRIVES_START
 #ifdef MHI2Q_CAPTURE_AIRPLAY280_TRACE
-extern void mhi2q_probe_pairing_full(void);
+extern void probe_pairing_full(void);
 #endif
 
 static void probe_info_listener(void)
@@ -1246,7 +1469,7 @@ static void probe_info_listener(void)
             }
 #endif
 #ifdef MHI2Q_CAPTURE_AIRPLAY280_TRACE
-            mhi2q_probe_pairing_full();
+            probe_pairing_full();
 #ifdef MHI2Q_CAPTURE_INDEPENDENT_SRP_QEMU
             {
                 int marker = open("/dev/shmem/independent_srp_ready",
@@ -1319,7 +1542,7 @@ static void probe_soft_restart(uintptr_t manager)
         CAPTURE_TRACE("[dio-capture] QEMU probing restarted /info\n");
         probe_info_listener();
         log_hid_result("QEMU AirPlay Bonjour successes after restart",
-                       (int)mhi2q_probe_airplay_bonjour_successes());
+                       (int)probe_airplay_bonjour_successes());
         log_hid_result("QEMU manager retained",
                        __sync_val_compare_and_swap(&captured_manager,
                                                    manager, manager) == manager);
@@ -1331,6 +1554,9 @@ static void probe_soft_restart(uintptr_t manager)
 }
 #endif
 
+#ifndef MHI2Q_CAPTURE_BRIDGE
+/* The integrated production bridge owns listener admission/bind. A second
+ * definition here would either fail linking or bypass that admission gate. */
 int bind(int fd, const struct sockaddr *address, socklen_t length)
 {
     static int (*real)(int, const struct sockaddr *, socklen_t);
@@ -1367,6 +1593,7 @@ int bind(int fd, const struct sockaddr *address, socklen_t length)
     }
     return status;
 }
+#endif
 
 #ifdef MHI2Q_CAPTURE_STAGE_MDNSD_QEMU
 int connect(int fd, const struct sockaddr *address, socklen_t length)
@@ -1477,7 +1704,7 @@ int AirPlayReceiverServerCreate(void *out_server)
     int status = real(out_server);
     log_hid_result("AirPlayReceiverServerCreate", status);
     if (status == 0 && out_server && *(void **)out_server)
-        mhi2q_probe_record_airplay_server(*(void **)out_server);
+        probe_record_airplay_server(*(void **)out_server);
     return status;
 }
 #endif
@@ -1531,9 +1758,9 @@ int HIDRegisterDevice(void *device)
  * and carries a UnicodeString8 pointer at +4 (0x15a8d4, 0x15a984). */
 static int seed_qemu_bluetooth_id(uintptr_t manager)
 {
-    typedef void (*us8_ctor_fn)(void *, const char *, int, unsigned int,
-                                int, unsigned int *);
-    typedef void (*us8_dtor_fn)(void *);
+    typedef void *(*us8_ctor_fn)(void *, const char *, int, unsigned int,
+                                 int, unsigned int *);
+    typedef void *(*us8_dtor_fn)(void *);
     struct source_entry { uint32_t tag; void *value; uint32_t reserved; };
     struct source_list { uint32_t count; struct source_entry *entries; };
     struct source_outer { uint32_t count; struct source_list *lists; };
@@ -1569,12 +1796,30 @@ static void *post_start_event(void *arg)
     char state[220];
     int length;
 #ifdef MHI2Q_CAPTURE_STAGE_MDNSD_QEMU
+#ifndef MHI2Q_STOCK210_LIFECYCLE_QEMU
     stage_factory_mdnsd();
+#endif
 #endif
 #ifdef MHI2Q_CAPTURE_QEMU_REPEAT_MEDIA
     sleep(1);
 #else
     sleep(8);
+#endif
+#ifdef MHI2Q_STOCK210_LIFECYCLE_QEMU
+    /* Exercise the same stock kill seam with an unrelated, owned child:
+     * the mDNS lifetime guard must leave normal process shutdown intact. */
+    pid_t unrelated = spawnl(P_NOWAIT, "/mnt/pairing/bin/sleep", "sleep", "30", (char *)0);
+    if (unrelated > 1) {
+        ((void (*)(int64_t, int))0x00147294u)((int64_t)unrelated, 1);
+        int status = 0;
+        pid_t waited = 0; unsigned tick;
+        for (tick = 0; tick < 300 && waited == 0; ++tick) {
+            waited = waitpid(unrelated, &status, WNOHANG);
+            if (!waited) usleep(10000);
+        }
+        if (waited == unrelated && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM)
+            CAPTURE_TRACE("[mdns-ownership-qemu] unrelated process still terminated\n");
+    }
 #endif
     if (__sync_val_compare_and_swap(&captured_manager, manager, manager)
         != manager) {
@@ -1595,6 +1840,10 @@ static void *post_start_event(void *arg)
     *(uint32_t *)(manager + 0x22cu) = 800;
     *(uint32_t *)(manager + 0x230u) = 480;
     CAPTURE_TRACE("[dio-capture] seeded QEMU-only 800x480 display\n");
+#endif
+#ifdef MHI2Q_VPHONE_AUDIO_PERIPHERAL
+    extern void mhi2q_audio_peripheral_install(void *);
+    mhi2q_audio_peripheral_install((void *)manager);
 #endif
     length = snprintf(state, sizeof(state),
                       "[dio-capture] state flags=%02x dims=%u,%u/%u,%u "
@@ -1624,9 +1873,9 @@ static void *post_start_event(void *arg)
     CAPTURE_TRACE("[dio-capture] stock StartAirPlay enqueue returned\n");
     probe_info_listener();
     log_hid_result("observed AirPlay Bonjour port",
-                   (int)mhi2q_probe_airplay_bonjour_port());
+                   (int)probe_airplay_bonjour_port());
     log_hid_result("observed AirPlay Bonjour successes",
-                   (int)mhi2q_probe_airplay_bonjour_successes());
+                   (int)probe_airplay_bonjour_successes());
 #ifdef MHI2Q_CAPTURE_SOFT_RESTART_QEMU
     probe_soft_restart(manager);
 #endif
@@ -1658,13 +1907,122 @@ static void *post_start_event(void *arg)
 }
 #endif
 
+#ifdef MHI2Q_BRIDGE_STOCK210
+static int parse_mdns_marker(const char *buf, pid_t *owner_out, pid_t *mdns_out)
+{
+    char *end = NULL;
+    long owner;
+    if (!buf || !owner_out || !mdns_out) return 0;
+    *owner_out = 0;
+    *mdns_out = 0;
+    errno = 0;
+    owner = strtol(buf, &end, 10);
+    if (errno != 0 || end == buf || owner <= 1) return 0;
+    if (*end != '\0' && *end != '\n' && *end != '\r' && *end != ' ' && *end != '\t')
+        return 0;
+    *owner_out = (pid_t)owner;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') {
+        char *end2 = NULL;
+        errno = 0;
+        long mpid = strtol(end, &end2, 10);
+        if (errno == 0 && end2 != end && mpid > 1 &&
+            (*end2 == '\0' || *end2 == '\n' || *end2 == '\r' || *end2 == ' ' || *end2 == '\t')) {
+            *mdns_out = (pid_t)mpid;
+        }
+    }
+    return 1;
+}
+
+/* Factory CProcessHandler stops mdnsd on teardown. When wireless_runtime owns
+ * the shared responder, protect ONLY wireless_runtime's own mdnsd PID (never a
+ * separate mdnsd instance spawned by a wired dio_manager session, which must
+ * be allowed to terminate cleanly on wired teardown instead of leaking). */
+static int managed_mdns_target(pid_t pid, int signo, uintptr_t caller,
+                               int (*real_kill)(pid_t, int))
+{
+    const struct dio_symbols *syms;
+    if (pid <= 1 || (signo != SIGTERM && signo != SIGKILL) ||
+        !__progname || strcmp(__progname, "dio_manager") != 0) return 0;
+    syms = dio_symbols();
+    if (!syms || caller != (uintptr_t)syms->kill_caller) return 0;
+
+    const char *mode = getenv("CARPLAY_DIO_OWNER_MODE");
+    const char *managed = getenv("CP_MDNS_MANAGED");
+    const char *binary = getenv("CP_MDNS_BINARY");
+    int wireless_managed = CAPTURE_ENABLED() && mode && !strcmp(mode, "wireless") &&
+                           managed && !strcmp(managed, "1") && binary && binary[0] == '/';
+
+    pid_t marker_owner = 0;
+    pid_t marker_mdns = 0;
+    const char *marker = getenv("CP_MDNS_MARKER");
+    if (!marker || !marker[0]) marker = "/tmp/carplay_mdns_managed";
+    int mfd = open(marker, O_RDONLY);
+    if (mfd >= 0) {
+        char mbuf[64];
+        ssize_t mn = read(mfd, mbuf, sizeof(mbuf) - 1);
+        close(mfd);
+        if (mn > 0) {
+            mbuf[mn] = 0;
+            pid_t parsed_owner = 0, parsed_mdns = 0;
+            if (parse_mdns_marker(mbuf, &parsed_owner, &parsed_mdns) &&
+                real_kill && real_kill(parsed_owner, 0) == 0) {
+                marker_owner = parsed_owner;
+                marker_mdns = parsed_mdns;
+            }
+        }
+    }
+
+    if (!wireless_managed && marker_owner <= 1) return 0;
+    if (!binary || binary[0] != '/') binary = "/mnt/app/armle/usr/sbin/mdnsd";
+
+    if (marker_mdns > 1 && pid != marker_mdns) return 0;
+
+    char path[80];
+    snprintf(path, sizeof(path), "/proc/%ld/as", (long)pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    if (!wireless_managed && marker_mdns <= 1) {
+        /* 1-line marker fallback in wired mode: only spare a foreground mdnsd
+         * child directly owned by wireless_runtime, never wired dio's own mdnsd. */
+        procfs_info pinfo;
+        memset(&pinfo, 0, sizeof(pinfo));
+        if (devctl(fd, DCMD_PROC_INFO, &pinfo, sizeof(pinfo), NULL) != 0 ||
+            pinfo.parent != marker_owner) {
+            close(fd);
+            return 0;
+        }
+    }
+    union { procfs_debuginfo info; char bytes[sizeof(procfs_debuginfo)+1024]; } debug;
+    memset(&debug, 0, sizeof(debug));
+    int result = devctl(fd, DCMD_PROC_MAPDEBUG_BASE, &debug, sizeof(debug), NULL);
+    close(fd);
+    debug.bytes[sizeof(debug.bytes)-1] = 0;
+    return result == 0 && (!strcmp(debug.info.path, binary) ||
+        (debug.info.path[0] != '/' && !strcmp(debug.info.path, binary+1)));
+}
+MHI2Q_BRIDGE_EXPORT int kill(pid_t pid, int signo)
+{
+    static int (*real)(pid_t, int);
+    int saved_errno = errno;
+    if (!real) real = (int (*)(pid_t, int))dlsym(RTLD_NEXT, "kill");
+    if (managed_mdns_target(pid, signo, (uintptr_t)__builtin_return_address(0), real)) {
+        CAPTURE_TRACE("[dio-capture] runtime-managed mDNS stop delegated\n");
+        errno = saved_errno;
+        return 0;
+    }
+    errno = saved_errno;
+    return real ? real(pid, signo) : -1;
+}
+#endif
+
 /* Optional exact-image interface repair. Stock dio hardcodes carplay0 even
  * though the MHI2Q AP observed on the unit is uap0. The compile-time target
  * is lo0 for QEMU or uap0 for a later production bridge. The stock property
  * API still owns validation and storage; this only replaces its value at the
  * single identified call site. The default capture-only build omits it. */
 #ifdef MHI2Q_CAPTURE_INTERFACE_NAME
-int CFObjectSetPropertyCString(void *object, void *queue, void *setter,
+MHI2Q_BRIDGE_EXPORT int CFObjectSetPropertyCString(void *object, void *queue, void *setter,
                                uint32_t flags, void *property, void *qualifier,
                                const void *value, size_t length)
 {
@@ -1672,11 +2030,13 @@ int CFObjectSetPropertyCString(void *object, void *queue, void *setter,
                              void *, const void *, size_t);
     static setter_fn real;
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
-    int substitute = capture_enabled && __progname &&
+    const struct dio_symbols *syms = CAPTURE_ENABLED() ? dio_symbols() : NULL;
+    int substitute = syms && __progname &&
                      strcmp(__progname, "dio_manager") == 0 &&
-                     caller == 0x0015c580u &&
-                     property == (void *)0x00195ef8u &&
-                     value && strcmp((const char *)value, "carplay0") == 0;
+                     caller == (uintptr_t)syms->iface_caller &&
+                     property == (void *)(uintptr_t)syms->iface_prop &&
+                     value && (!strcmp((const char *)value, "carplay0") ||
+                               !strcmp((const char *)value, "uap0"));
     if (!real)
         real = (setter_fn)dlsym(RTLD_NEXT, "CFObjectSetPropertyCString");
     if (!real)
@@ -1685,43 +2045,24 @@ int CFObjectSetPropertyCString(void *object, void *queue, void *setter,
         CAPTURE_TRACE("[dio-capture] interfaceName carplay0 -> "
                       MHI2Q_CAPTURE_INTERFACE_NAME "\n");
     return real(object, queue, setter, flags, property, qualifier,
-                substitute ? MHI2Q_CAPTURE_INTERFACE_NAME : value, length);
+                substitute ? MHI2Q_CAPTURE_INTERFACE_NAME : value,
+                substitute ? SIZE_MAX : length);
 }
 #endif
 
 /* The ELF constructor only enables the exact-image guard. Unlike the earlier
  * vtable-slot experiment, no stock data or text is modified. QEMU showed that
  * the controller's init is called directly, bypassing its vtable slot. */
-__attribute__((constructor)) static void enable_capture(void)
+#ifndef MHI2Q_BRIDGE_UNIFIED_HOOK
+__attribute__((constructor))
+#endif
+static void enable_capture(void)
 {
-    static const uint8_t init_prefix[8] = {
-        0xf0, 0x45, 0x2d, 0xe9, 0x00, 0x40, 0xa0, 0xe1
-    };
-    static const uint8_t manager_call[12] = {
-        0x03, 0xa1, 0xff, 0xeb, 0x00, 0x00, 0x56, 0xe3,
-        0x38, 0x60, 0x84, 0xe5
-    };
-    static const uint8_t manager_new[20] = {
-        0x2f, 0x0e, 0xa0, 0xe3, 0x03, 0x70, 0x95, 0xe7,
-        0x07, 0x10, 0xa0, 0xe1, 0x5f, 0x83, 0xfe, 0xeb,
-        0x40, 0x10, 0x84, 0xe2
-    };
-    static const uint8_t next_new[20] = {
-        0x70, 0x00, 0xa0, 0xe3, 0x07, 0x10, 0xa0, 0xe1,
-        0x56, 0x83, 0xfe, 0xeb, 0x00, 0x60, 0xa0, 0xe1,
-        0x75, 0xc8, 0xff, 0xeb
-    };
+    const struct dio_symbols *syms;
     if (!__progname || strcmp(__progname, "dio_manager") != 0)
         return;
-    if (memcmp((const void *)0x00171c10u, init_prefix,
-               sizeof(init_prefix)) != 0 ||
-        memcmp((const void *)0x00171c38u, manager_new,
-               sizeof(manager_new)) != 0 ||
-        memcmp((const void *)0x00171c50u, manager_call,
-               sizeof(manager_call)) != 0 ||
-        memcmp((const void *)0x00171c60u, next_new,
-               sizeof(next_new)) != 0 ||
-        *(const uintptr_t *)DIO_MANAGER_VPTR != DIO_MANAGER_DTOR) {
+    syms = dio_symbols();
+    if (!syms || *(const uintptr_t *)(uintptr_t)syms->dio_manager_vptr != (uintptr_t)syms->dio_manager_dtor) {
         capture_error = 1;
         return;
     }
@@ -1751,13 +2092,28 @@ __attribute__((constructor)) static void enable_capture(void)
 #endif
 }
 
+#ifdef MHI2Q_BRIDGE_UNIFIED_HOOK
+/* The decision is idempotent, so a first-call race only repeats the same
+ * read-only comparison. The owner mode is fixed before exec. */
+static unsigned int capture_guard(void)
+{
+    static volatile unsigned int decided;
+    if (!__sync_val_compare_and_swap(&decided, 0, 0)) {
+        if (bridge_owner_active())
+            enable_capture();
+        __sync_lock_test_and_set(&decided, 1);
+    }
+    return capture_enabled;
+}
+#endif
+
 /* The stock controller allocates its manager at 0x171c44 and returns to
  * 0x171c48. It calls the ctor, stores controller+0x38, then allocates its
  * next object at 0x171c68 (return 0x171c6c). At that second return the
  * manager's constructor has completed. The two return addresses, size and
  * vptr avoid treating an unrelated allocation as a manager. A bounded
  * per-thread table prevents two concurrent controller inits from crossing. */
-void *_ZnwjRKSt9nothrow_t(unsigned int size, const void *nothrow_tag)
+MHI2Q_BRIDGE_EXPORT void *_ZnwjRKSt9nothrow_t(unsigned int size, const void *nothrow_tag)
 {
     static nothrow_new_fn real_new;
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
@@ -1765,20 +2121,24 @@ void *_ZnwjRKSt9nothrow_t(unsigned int size, const void *nothrow_tag)
     pthread_t self;
     unsigned int i;
 
+    const struct dio_symbols *syms;
     if (!real_new)
         real_new = (nothrow_new_fn)dlsym(RTLD_NEXT, "_ZnwjRKSt9nothrow_t");
     if (!real_new)
         return NULL;
     result = real_new(size, nothrow_tag);
-    if (!capture_enabled || !result)
+    if (!CAPTURE_ENABLED() || !result)
         return result;
-    if ((size != 0x2f0u || caller != MANAGER_NEW_RETURN) &&
-        (size != 0x70u || caller != NEXT_NEW_RETURN))
+    syms = dio_symbols();
+    if (!syms)
+        return result;
+    if ((size != 0x2f0u || caller != (uintptr_t)syms->manager_new_return) &&
+        (size != 0x70u || caller != (uintptr_t)syms->next_new_return))
         return result;
 
     self = pthread_self();
     pthread_mutex_lock(&pending_lock);
-    if (caller == MANAGER_NEW_RETURN) {
+    if (caller == (uintptr_t)syms->manager_new_return) {
         for (i = 0; i < PENDING_SLOTS; ++i) {
             if (!pending[i].occupied || pthread_equal(pending[i].thread, self)) {
                 pending[i].thread = self;
@@ -1801,12 +2161,12 @@ void *_ZnwjRKSt9nothrow_t(unsigned int size, const void *nothrow_tag)
             }
         }
         pthread_mutex_unlock(&pending_lock);
-        if (manager && *(const uintptr_t *)manager == DIO_MANAGER_VPTR) {
+        if (manager && *(const uintptr_t *)manager == (uintptr_t)syms->dio_manager_vptr) {
             __sync_lock_test_and_set(&captured_manager, manager);
             __sync_add_and_fetch(&capture_count, 1);
             CAPTURE_TRACE("[dio-capture] manager captured\n");
 #ifdef MHI2Q_CAPTURE_BRIDGE
-            mhi2q_bridge_on_manager((void *)manager);
+            bridge_on_manager((void *)manager);
 #endif
 #ifdef MHI2Q_CAPTURE_START_EXPERIMENT
             pthread_t worker;
@@ -1829,7 +2189,7 @@ void *_ZnwjRKSt9nothrow_t(unsigned int size, const void *nothrow_tag)
 /* In the ordinary deleting-destructor path, clear the pointer before the
  * underlying operator delete frees the manager. Other ownership paths still
  * need tracing, and a future bridge must synchronize pointer use with stop. */
-void _ZdlPv(void *ptr)
+MHI2Q_BRIDGE_EXPORT void _ZdlPv(void *ptr)
 {
     static delete_fn real_delete;
     if (!real_delete)
@@ -1843,57 +2203,57 @@ void _ZdlPv(void *ptr)
         __sync_add_and_fetch(&release_count, 1);
         CAPTURE_TRACE("[dio-capture] manager released\n");
 #ifdef MHI2Q_CAPTURE_BRIDGE
-        mhi2q_bridge_on_manager_release(ptr);
+        bridge_on_manager_release(ptr);
 #endif
     }
     real_delete(ptr);
 }
 
 /* Read-only exports for the future QEMU bridge integration. */
-void *mhi2q_probe_manager(void)
+void *probe_manager(void)
 {
     return (void *)__sync_val_compare_and_swap(&captured_manager, 0, 0);
 }
 
-unsigned int mhi2q_probe_captures(void)
+unsigned int probe_captures(void)
 {
     return __sync_val_compare_and_swap(&capture_count, 0, 0);
 }
 
-unsigned int mhi2q_probe_releases(void)
+unsigned int probe_releases(void)
 {
     return __sync_val_compare_and_swap(&release_count, 0, 0);
 }
 
-unsigned int mhi2q_probe_error(void)
+unsigned int probe_error(void)
 {
     return __sync_val_compare_and_swap(&capture_error, 0, 0);
 }
 
 /* Read-only QEMU evidence for a future START readiness gate. A successful
  * DNSServiceRegister call alone does not prove multicast announcement. */
-unsigned int mhi2q_probe_airplay_bonjour_port(void)
+unsigned int probe_airplay_bonjour_port(void)
 {
     return __sync_val_compare_and_swap(&airplay_bonjour_port, 0, 0);
 }
 
-unsigned int mhi2q_probe_airplay_bonjour_successes(void)
+unsigned int probe_airplay_bonjour_successes(void)
 {
     return __sync_val_compare_and_swap(&airplay_bonjour_successes, 0, 0);
 }
 
-void *mhi2q_probe_airplay_server(void)
+void *probe_airplay_server(void)
 {
     return (void *)__sync_val_compare_and_swap(&observed_airplay_server, 0, 0);
 }
 
-void mhi2q_probe_record_airplay_bonjour(unsigned int port)
+void probe_record_airplay_bonjour(unsigned int port)
 {
     __sync_lock_test_and_set(&airplay_bonjour_port, port);
     __sync_add_and_fetch(&airplay_bonjour_successes, 1);
 }
 
-void mhi2q_probe_record_airplay_server(void *server)
+void probe_record_airplay_server(void *server)
 {
     __sync_lock_test_and_set(&observed_airplay_server, (uintptr_t)server);
 }

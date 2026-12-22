@@ -4,8 +4,8 @@ use iap2_csm::messages::authentication::*;
 use iap2_csm::messages::car_play::*;
 use iap2_csm::messages::identification::*;
 use iap2_csm::messages::wifi::*;
-use mhi2q_wireless_daemon::control::{AuthProvider, Config, ControlMachine, Phase};
-use mhi2q_wireless_daemon::software_mfi_test::{TestProfile, TestSoftwareMfi};
+use wireless_daemon::control::{AuthProvider, Config, ControlMachine, Phase};
+use wireless_daemon::software_mfi_test::{TestProfile, TestSoftwareMfi};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -35,6 +35,12 @@ fn config() -> Config {
         device_id: "01:02:03:04:05:06".into(),
         pairing_id: Some("TEST_ONLY_PI".into()),
         source_version: "210.81".into(),
+        vehicle_engine: iap2_csm::messages::identification::EngineType::Gas,
+        language: "en".into(),
+        supported_languages: vec!["en".into()],
+        vehicle_display_name: "Audi".into(),
+        destination_sharing: true,
+        maps_display_name: "Audi".into(),
     }
 }
 fn availability() -> Vec<u8> {

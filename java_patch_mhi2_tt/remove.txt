@@ -1,2 +1,6 @@
-com/luka/carplay/tone/UpmixToneUi.java
+de/audi/app/data/core/online/ApplicationErrorHandlerHotspot.java
+de/audi/app/terminalmode/hmi/CurrentPlayingTrackHandler.java
+de/audi/app/terminalmode/statemachine/commands/ReleaseAudioFocus.java
+de/audi/tghu/connectivity/hmi/Activator.java
+de/audi/tghu/terminalmode/hmi/Activator.java
 de/audi/tghu/tone/hmi/Activator.java

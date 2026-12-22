@@ -5,6 +5,7 @@
  * Copyright (c) 2026 LuKa (@LuKa_dev)
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include "audio/audio_hook.h"
 #include "audio/spatial_downmix.h"
 #include "audio/pcm_period.h"
@@ -148,6 +149,18 @@ static void assert_detached_render_pump_policy(void)
     assert(!spa_pcm_source_should_pace(1, 0, 1));
     assert(!spa_pcm_source_should_pace(1, 1, 0));
     assert(!spa_pcm_source_should_pace(0, 0, 0));
+
+    /* Stock-owned playback must honor the same high-water / prime ceiling when
+     * actively decoding (running && playing), while keeping reads open while
+     * paused (compressed queue) or not yet running (waiting/probe). */
+    assert(spa_pcm_stock_should_read_source(0, 1, high_frames, high_frames, 19200, 1));
+    assert(spa_pcm_stock_should_read_source(1, 0, high_frames, high_frames, 19200, 1));
+    assert(spa_pcm_stock_should_read_source(1, 1, 0, high_frames, 19200, 0));
+    assert(spa_pcm_stock_should_read_source(1, 1, high_frames, high_frames, 19200, 0));
+    assert(!spa_pcm_stock_should_read_source(1, 1, 19200, high_frames, 19200, 0));
+    assert(spa_pcm_stock_should_read_source(1, 1, high_frames - 1, high_frames, 19200, 1));
+    assert(!spa_pcm_stock_should_read_source(1, 1, high_frames, high_frames, 19200, 1));
+    assert(!spa_pcm_stock_should_read_source(1, 1, high_frames + 1024, high_frames, 19200, 1));
 
     /* Never splice the independent realtime rail into a buffered item. */
     assert(spa_pcm_period_source(0, 0) == SPA_PCM_PERIOD_FROM_REALTIME);

@@ -4,8 +4,12 @@
 
 use super::Controller;
 use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 type Ref = *mut c_void;
@@ -81,7 +85,6 @@ struct PollFd {
 }
 
 struct DnsSd {
-    handle: *mut c_void,
     browse: BrowseFn,
     resolve: ResolveFn,
     get_addr: GetAddrFn,
@@ -90,9 +93,21 @@ struct DnsSd {
     deallocate: DeallocateFn,
 }
 
+// SAFETY: DnsSd holds only immutable function pointers resolved from the
+// process-lifetime libdns_sd.so.1 library.
+unsafe impl Send for DnsSd {}
+unsafe impl Sync for DnsSd {}
+
+static DNS_SD: OnceLock<Result<DnsSd, String>> = OnceLock::new();
+
 impl DnsSd {
+    fn get() -> Result<&'static Self, String> {
+        DNS_SD.get_or_init(Self::open).as_ref().map_err(Clone::clone)
+    }
+
     fn open() -> Result<Self, String> {
-        // SAFETY: the literal is NUL terminated, and the handle is closed in Drop.
+        // SAFETY: the literal is NUL terminated; on success the system library
+        // stays mapped for process lifetime to avoid repeated dlopen/dlclose.
         let handle = unsafe { dlopen(c"libdns_sd.so.1".as_ptr(), 2) };
         if handle.is_null() {
             return Err("libdns_sd.so.1 is unavailable".into());
@@ -108,7 +123,6 @@ impl DnsSd {
         }
         let loaded = (|| unsafe {
             Ok(Self {
-                handle,
                 browse: symbol(handle, c"DNSServiceBrowse")?,
                 resolve: symbol(handle, c"DNSServiceResolve")?,
                 get_addr: symbol(handle, c"DNSServiceGetAddrInfo")?,
@@ -124,30 +138,39 @@ impl DnsSd {
         loaded
     }
 
+    /// Wait until `ready()` returns true (`Ok(true)`) or `deadline` expires (`Ok(false)`).
+    /// Returns `Err(...)` only on cancellation or fatal socket/IPC errors.
     fn wait_until(
         &self,
         reference: Ref,
         deadline: Instant,
+        permission: &AtomicBool,
         ready: impl Fn() -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let fd = unsafe { (self.sock_fd)(reference) };
         if fd < 0 {
             return Err("DNS-SD returned no socket".into());
         }
         while !ready() {
+            if !permission.load(Ordering::Acquire) {
+                return Err("cancelled CarPlay discovery".into());
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err("CarPlay DNS-SD discovery timed out".into());
+                return Ok(false);
             }
             let mut pfd = PollFd {
                 fd,
                 events: 1,
                 revents: 0,
             };
-            let timeout = remaining.as_millis().min(1000) as i32;
+            let timeout = remaining.as_millis().min(250) as i32;
             // SAFETY: pfd is a valid one-element pollfd array.
             let polled = unsafe { poll(&mut pfd, 1, timeout) };
             if polled < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
                 return Err("DNS-SD poll failed".into());
             }
             if polled > 0 {
@@ -161,14 +184,7 @@ impl DnsSd {
                 }
             }
         }
-        Ok(())
-    }
-}
-
-impl Drop for DnsSd {
-    fn drop(&mut self) {
-        // SAFETY: handle was returned by dlopen.
-        unsafe { dlclose(self.handle) };
+        Ok(true)
     }
 }
 
@@ -187,7 +203,8 @@ impl Drop for ServiceRef<'_> {
 
 #[derive(Default)]
 struct BrowseResult {
-    hit: Option<(String, String, String, u32)>,
+    hits: VecDeque<(String, String, String, u32)>,
+    seen: BTreeSet<(String, String, String, u32)>,
     error: i32,
 }
 
@@ -201,11 +218,15 @@ unsafe extern "C" fn browse_callback(
     domain: *const c_char,
     context: *mut c_void,
 ) {
+    if context.is_null() {
+        return;
+    }
     let result = unsafe { &*(context as *const RefCell<BrowseResult>) };
-    let mut result = result.borrow_mut();
+    let Ok(mut result) = result.try_borrow_mut() else {
+        return;
+    };
     result.error = error;
-    if error != 0 || flags & 2 == 0 || name.is_null() || service_type.is_null() || domain.is_null()
-    {
+    if error != 0 || name.is_null() || service_type.is_null() || domain.is_null() {
         return;
     }
     let fields = unsafe {
@@ -216,13 +237,25 @@ unsafe extern "C" fn browse_callback(
         )
     };
     if let (Ok(name), Ok(service_type), Ok(domain)) = fields {
-        result.hit = Some((name.into(), service_type.into(), domain.into(), interface));
+        let item = (name.into(), service_type.into(), domain.into(), interface);
+        if flags & 2 == 0 {
+            result.seen.remove(&item);
+            return;
+        }
+        crate::wlog!(
+            "[carplay-control] browse hit name={name} type={service_type} domain={domain} if={interface}"
+        );
+        if result.seen.insert(item.clone()) {
+            result.hits.push_back(item);
+        }
     }
 }
 
 #[derive(Default)]
 struct ResolveResult {
-    hit: Option<(String, u16, u32)>,
+    done: bool,
+    expected: Vec<String>,
+    hit: Option<(String, String, u16, u32)>,
     error: i32,
 }
 
@@ -234,68 +267,138 @@ unsafe extern "C" fn resolve_callback(
     _full_name: *const c_char,
     host: *const c_char,
     port: u16,
-    _txt_len: u16,
-    _txt: *const u8,
+    txt_len: u16,
+    txt: *const u8,
     context: *mut c_void,
 ) {
+    if context.is_null() {
+        return;
+    }
     let result = unsafe { &*(context as *const RefCell<ResolveResult>) };
-    let mut result = result.borrow_mut();
+    let Ok(mut result) = result.try_borrow_mut() else {
+        return;
+    };
     result.error = error;
+    result.done = true;
+    let txt_slice = if txt.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(txt, txt_len as usize) }
+    };
+    let matched = if txt.is_null() {
+        None
+    } else {
+        super::txt_matching_peer(txt_slice, &result.expected).map(str::to_string)
+    };
+    let Some(matched_key) = matched else {
+        let host_s = if host.is_null() {
+            "<null>"
+        } else {
+            unsafe { CStr::from_ptr(host) }.to_str().unwrap_or("<utf8>")
+        };
+        crate::wlog!(
+            "[carplay-control] resolve txt mismatch host={host_s} port={} if={interface} expected={:?} txt={:?}",
+            u16::from_be(port),
+            result.expected,
+            String::from_utf8_lossy(txt_slice)
+        );
+        return;
+    };
     if error != 0 || host.is_null() {
         return;
     }
     if let Ok(host) = unsafe { CStr::from_ptr(host) }.to_str() {
-        result.hit = Some((host.into(), u16::from_be(port), interface));
+        result.hit = Some((matched_key, host.into(), u16::from_be(port), interface));
     }
 }
 
 #[derive(Default)]
 struct AddressResult {
-    hit: Option<Ipv4Addr>,
+    hit: Option<SocketAddr>,
+    interface: u32,
+    port: u16,
     error: i32,
 }
 
 unsafe extern "C" fn address_callback(
     _reference: Ref,
     flags: u32,
-    _interface: u32,
+    interface: u32,
     error: i32,
     _host: *const c_char,
     address: *const c_void,
     _ttl: u32,
     context: *mut c_void,
 ) {
-    let result = unsafe { &*(context as *const RefCell<AddressResult>) };
-    let mut result = result.borrow_mut();
-    result.error = error;
-    if error != 0 || flags & 2 == 0 || address.is_null() {
+    if context.is_null() {
         return;
     }
-    // QNX 6.5 sockaddr_in begins with sa_len, sa_family, sin_port, s_addr.
-    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, 8) };
-    if bytes[1] == 2 {
+    let result = unsafe { &*(context as *const RefCell<AddressResult>) };
+    let Ok(mut result) = result.try_borrow_mut() else {
+        return;
+    };
+    result.error = error;
+    if error != 0 || flags & 2 == 0 || address.is_null() || interface != result.interface {
+        return;
+    }
+    // QNX 6.5 sockaddr begins with sa_len, sa_family. Validate sa_len before
+    // reading family-specific bytes to avoid out-of-bounds reads in C callback.
+    let header = unsafe { std::slice::from_raw_parts(address as *const u8, 2) };
+    let sa_len = header[0] as usize;
+    let sa_family = header[1];
+    if sa_family == 2 && (sa_len == 0 || sa_len >= 8) {
+        let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, 8) };
         let ip = Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
         if !ip.is_link_local() && !ip.is_unspecified() {
-            result.hit = Some(ip);
+            result.hit = Some(SocketAddr::V4(SocketAddrV4::new(ip, result.port)));
+        }
+    } else if sa_family == 24 && (sa_len == 0 || sa_len >= 28) {
+        let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, 28) };
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&bytes[8..24]);
+        let ip = Ipv6Addr::from(octets);
+        let scope = if ip.is_unicast_link_local() {
+            interface
+        } else {
+            u32::from_ne_bytes([bytes[24], bytes[25], bytes[26], bytes[27]])
+        };
+        if !ip.is_unspecified() && !ip.is_multicast() {
+            result.hit = Some(SocketAddr::V6(SocketAddrV6::new(ip, result.port, 0, scope)));
         }
     }
 }
 
-pub fn discover_on(interface_name: &str, timeout: Duration) -> Result<Controller, String> {
+pub fn discover_for(
+    interface_name: &str,
+    peer: &str,
+    timeout: Duration,
+    permission: &AtomicBool,
+) -> Result<Controller, String> {
+    let peers = [peer.to_string()];
+    discover_for_any(interface_name, &peers, timeout, permission).map(|(_, c)| c)
+}
+
+pub fn discover_for_any(
+    interface_name: &str,
+    peers: &[String],
+    timeout: Duration,
+    permission: &AtomicBool,
+) -> Result<(String, Controller), String> {
+    if peers.is_empty() {
+        return Err("no eligible CarPlay peers".into());
+    }
     let name = CString::new(interface_name).map_err(|_| "invalid interface name")?;
-    // SAFETY: name is a valid C string; zero means the AP interface is absent.
     let interface = unsafe { if_nametoindex(name.as_ptr()) };
     if interface == 0 {
         return Err(format!("interface {interface_name} is unavailable"));
     }
-    let dns = DnsSd::open()?;
+    let dns = DnsSd::get()?;
     let deadline = Instant::now() + timeout;
-
     let browse_result = RefCell::new(BrowseResult::default());
-    let mut browse_ref = std::ptr::null_mut();
+    let mut reference = std::ptr::null_mut();
     let code = unsafe {
         (dns.browse)(
-            &mut browse_ref,
+            &mut reference,
             0,
             interface,
             c"_carplay-ctrl._tcp".as_ptr(),
@@ -308,88 +411,188 @@ pub fn discover_on(interface_name: &str, timeout: Duration) -> Result<Controller
         return Err(format!("DNSServiceBrowse failed: {code}"));
     }
     let browse = ServiceRef {
-        value: browse_ref,
-        dns: &dns,
+        value: reference,
+        dns,
     };
-    dns.wait_until(browse.value, deadline, || {
-        let result = browse_result.borrow();
-        result.hit.is_some() || result.error != 0
-    })?;
-    let browse_result = browse_result.into_inner();
-    if browse_result.error != 0 {
-        return Err(format!("DNS-SD browse error: {}", browse_result.error));
+    let mut deferred: VecDeque<(String, String, String, u32)> = VecDeque::new();
+    loop {
+        if !permission.load(Ordering::Acquire) {
+            return Err("cancelled CarPlay discovery".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("CarPlay DNS-SD discovery timed out".into());
+        }
+        deferred.retain(|it| browse_result.borrow().seen.contains(it));
+        let next_item = if let Some(hit) = browse_result.borrow_mut().hits.pop_front() {
+            deferred.retain(|it| it != &hit);
+            Some(hit)
+        } else if !deferred.is_empty() {
+            let wait_dl = deadline.min(Instant::now() + Duration::from_secs(1));
+            let _ = dns.wait_until(browse.value, wait_dl, permission, || {
+                let r = browse_result.borrow();
+                !r.hits.is_empty() || r.error != 0
+            })?;
+            if browse_result.borrow().error != 0 {
+                return Err("DNS-SD browse error".into());
+            }
+            deferred.retain(|it| browse_result.borrow().seen.contains(it));
+            if let Some(hit) = browse_result.borrow_mut().hits.pop_front() {
+                deferred.retain(|it| it != &hit);
+                Some(hit)
+            } else {
+                deferred.pop_front()
+            }
+        } else {
+            if !dns.wait_until(browse.value, deadline, permission, || {
+                let r = browse_result.borrow();
+                !r.hits.is_empty() || r.error != 0
+            })? {
+                return Err("CarPlay DNS-SD discovery timed out".into());
+            }
+            if browse_result.borrow().error != 0 {
+                return Err("DNS-SD browse error".into());
+            }
+            browse_result.borrow_mut().hits.pop_front()
+        };
+        let Some((service, kind, domain, index)) = next_item else {
+            continue;
+        };
+        if index != interface {
+            continue;
+        }
+        let per_peer_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+        match resolve_peer(
+            dns,
+            &service,
+            &kind,
+            &domain,
+            index,
+            peers,
+            per_peer_deadline,
+            permission,
+        ) {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => {}
+            Err(error) => {
+                if !permission.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(error);
+                }
+                crate::wlog!("[carplay-control] deferring DNS-SD service '{service}': {error}");
+                let item = (service, kind, domain, index);
+                if browse_result.borrow().seen.contains(&item) && !deferred.contains(&item) {
+                    deferred.push_back(item);
+                }
+            }
+        }
     }
-    let (service, kind, domain, service_interface) =
-        browse_result.hit.ok_or("no CarPlay controller")?;
-    drop(browse);
+}
 
-    let resolve_result = RefCell::new(ResolveResult::default());
-    let mut resolve_ref = std::ptr::null_mut();
-    let service = CString::new(service).map_err(|_| "invalid DNS-SD service name")?;
-    let kind = CString::new(kind).map_err(|_| "invalid DNS-SD service type")?;
-    let domain = CString::new(domain).map_err(|_| "invalid DNS-SD domain")?;
+fn resolve_peer(
+    dns: &DnsSd,
+    service: &str,
+    kind: &str,
+    domain: &str,
+    interface: u32,
+    peers: &[String],
+    deadline: Instant,
+    permission: &AtomicBool,
+) -> Result<Option<(String, Controller)>, String> {
+    let result = RefCell::new(ResolveResult {
+        expected: peers.to_vec(),
+        ..ResolveResult::default()
+    });
+    let mut reference = std::ptr::null_mut();
+    let service = CString::new(service).map_err(|_| "invalid service")?;
+    let kind = CString::new(kind).map_err(|_| "invalid service type")?;
+    let domain = CString::new(domain).map_err(|_| "invalid domain")?;
     let code = unsafe {
         (dns.resolve)(
-            &mut resolve_ref,
+            &mut reference,
             0,
-            service_interface,
+            interface,
             service.as_ptr(),
             kind.as_ptr(),
             domain.as_ptr(),
             resolve_callback,
-            &resolve_result as *const _ as *mut c_void,
+            &result as *const _ as *mut c_void,
         )
     };
     if code != 0 {
         return Err(format!("DNSServiceResolve failed: {code}"));
     }
     let resolved = ServiceRef {
-        value: resolve_ref,
-        dns: &dns,
+        value: reference,
+        dns,
     };
-    dns.wait_until(resolved.value, deadline, || {
-        let result = resolve_result.borrow();
-        result.hit.is_some() || result.error != 0
-    })?;
-    let resolve_result = resolve_result.into_inner();
-    if resolve_result.error != 0 {
-        return Err(format!("DNS-SD resolve error: {}", resolve_result.error));
+    if !dns.wait_until(resolved.value, deadline, permission, || {
+        result.borrow().done
+    })? {
+        return Err("CarPlay DNS-SD resolve timed out".into());
     }
-    let (host, port, host_interface) = resolve_result.hit.ok_or("no CarPlay host")?;
+    let result = result.into_inner();
+    if result.error != 0 {
+        return Err(format!("DNS-SD resolve error: {}", result.error));
+    }
+    let Some((matched_key, host, port, index)) = result.hit else {
+        return Ok(None);
+    };
+    if index != interface || port == 0 {
+        return Ok(None);
+    }
     drop(resolved);
-
-    let address_result = RefCell::new(AddressResult::default());
-    let mut address_ref = std::ptr::null_mut();
-    let host_c = CString::new(host.clone()).map_err(|_| "invalid CarPlay host")?;
+    let result = RefCell::new(AddressResult {
+        interface,
+        port,
+        ..AddressResult::default()
+    });
+    let mut reference = std::ptr::null_mut();
+    let hostname = CString::new(host.clone()).map_err(|_| "invalid host")?;
+    // On uap0 (10.173.189.0/24), QNX 6.5 Rust TcpStream::connect_timeout fails
+    // with EAFNOSUPPORT (os error 247) when mDNSResponder delivers an IPv6 AAAA
+    // record ahead of the IPv4 A record. Query IPv4 only on uap0; keep
+    // dual-stack for native-api-lab (ecm0 link-local IPv6).
+    const K_DNS_SERVICE_PROTOCOL_IPV4: u32 = 1;
+    const K_DNS_SERVICE_PROTOCOL_BOTH: u32 = 3;
+    let protocol = if cfg!(feature = "native-api-lab") {
+        K_DNS_SERVICE_PROTOCOL_BOTH
+    } else {
+        K_DNS_SERVICE_PROTOCOL_IPV4
+    };
     let code = unsafe {
         (dns.get_addr)(
-            &mut address_ref,
+            &mut reference,
             0,
-            host_interface,
-            1,
-            host_c.as_ptr(),
+            interface,
+            protocol,
+            hostname.as_ptr(),
             address_callback,
-            &address_result as *const _ as *mut c_void,
+            &result as *const _ as *mut c_void,
         )
     };
     if code != 0 {
         return Err(format!("DNSServiceGetAddrInfo failed: {code}"));
     }
     let addressed = ServiceRef {
-        value: address_ref,
-        dns: &dns,
+        value: reference,
+        dns,
     };
-    dns.wait_until(addressed.value, deadline, || {
-        let result = address_result.borrow();
-        result.hit.is_some() || result.error != 0
-    })?;
-    let address_result = address_result.into_inner();
-    if address_result.error != 0 {
-        return Err(format!("DNS-SD address error: {}", address_result.error));
+    if !dns.wait_until(addressed.value, deadline, permission, || {
+        let r = result.borrow();
+        r.hit.is_some() || r.error != 0
+    })? {
+        return Err("CarPlay DNS-SD address timed out".into());
     }
-    let address = address_result.hit.ok_or("no CarPlay IPv4 address")?;
-    Ok(Controller {
-        address: SocketAddr::V4(SocketAddrV4::new(address, port)),
-        host_name: host,
-    })
+    let result = result.into_inner();
+    if result.error != 0 {
+        return Err(format!("DNS-SD address error: {}", result.error));
+    }
+    let address = result.hit.ok_or("no CarPlay address")?;
+    crate::wlog!("[carplay-control] resolved peer={matched_key} addr={address} host={host}");
+    Ok(Some((
+        matched_key,
+        Controller {
+            address,
+            host_name: host,
+        },
+    )))
 }

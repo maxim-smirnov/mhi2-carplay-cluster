@@ -34,7 +34,7 @@ public final class CarplayBus {
     public static final int    MAGIC = 0x43504842;   /* "CPHB" */
     public static final int    HEADER_SIZE = 16;
     public static final int    MAX_PAYLOAD = 128 * 1024;
-    public static final int    MAX_TYPES = 0x0120;
+    public static final int    MAX_TYPES = 0x0128;
 
     /* flags */
     public static final int FLAG_STICKY = 0x01;
@@ -49,6 +49,15 @@ public final class CarplayBus {
     public static final int EVT_RGD_UPDATE  = 0x0020;
     public static final int EVT_TEL_LISTS   = 0x0040;   /* sticky text: r.* recents, f.* favorites */
     public static final int EVT_TEL_COMM    = 0x0041;   /* sticky text: signal, registration, airplane, carrier */
+    public static final int EVT_PINCH_READY = 0x0042;   /* sticky binary: [u32 BE token] */
+    public static final int EVT_CURSOR_READY   = 0x0043; /* sticky binary: [u8 0=off 1=ready] */
+    /* 0x0044 reserved (formerly EVT_CURSOR_TARGETS). */
+    public static final int EVT_TEL_CALLS      = 0x0045; /* sticky text: c.n / c.<i>.{id,num,name,st,dir} */
+    public static final int EVT_VEHICLE_STATUS_SUB = 0x0046; /* sticky binary: [u8 want_mask] */
+    public static final int EVT_APPLINKS_CATALOG   = 0x0047; /* sticky text: state, n, a.<i> */
+    public static final int EVT_APPLINKS_ICON      = 0x0048; /* text: bundle, hash, path */
+    public static final int EVT_AUDIO_FORMAT       = 0x0049; /* sticky binary: [u8 fmt 0=none 1=2.0 2=5.1 3=5.1.2] */
+    public static final int EVT_DESTINATION        = 0x004A; /* non-sticky text: uid, name, lat, lon */
 
     /* commands Java -> hook (mirror bus_protocol.h) */
     public static final int CMD_SYNC_REQ       = 0x0100;   /* replay all sticky state       */
@@ -58,7 +67,14 @@ public final class CarplayBus {
     public static final int CMD_ALT_RGI        = 0x0116;   /* [u8 0=off 1=on] confirmed RGI presentation */
     public static final int CMD_TEL            = 0x0117;   /* [u8 action][u8 on]: 1 = mute, 2 = hold */
     public static final int CMD_VEHICLE        = 0x0118;   /* LE [u8 ver=1][u8 valid][u16 speed cm/s][u8 gear][u16 range km][i16 temp 0.1C][u8 warn][u32 ms] */
-    public static final int CMD_UPMIX          = 0x0119;   /* [u8 level 0 off..4 aggressive], MMI Sound effects "CarPlay UpMix" */
+    public static final int CMD_UPMIX          = 0x0119;   /* [u8 level 0 off..4 aggressive], MMI CarPlay settings "UpMix" */
+    public static final int CMD_SPATIAL        = 0x011A;   /* [u8 enable 0=off 1=on], MMI "Spatial Audio" */
+    public static final int CMD_ALT_CFG        = 0x011B;   /* [u8 altscreen 0/1][u8 url_mode 0/1][u8 layout 0..2][u8 map_view 0/1][u8 scale 0..2] */
+    public static final int CMD_PINCH_INPUT    = 0x011C;   /* binary: [u32 BE tok][u8 op][4*u16 LE] */
+    public static final int CMD_CURSOR_STATE   = 0x011D;   /* binary: [u8 flags][u16 LE x][u16 LE y][u8 alpha][4B rsvd=0] */
+    public static final int CMD_AUDIO_CFG      = 0x011E;   /* binary: [u8 h20 0/1][u8 h51 0/1][u8 hbm512 0/1][s8 c20 r20 c51 r51 c512 r512 dB][u8 cm51][u8 cm512] */
+    public static final int CMD_APPLINKS_REFRESH = 0x011F; /* [u8 1] or ASCII bundleID */
+    public static final int CMD_AUDIO_TYPE_ACK   = 0x0120; /* [u8 audioType] responseUpdateMainAudioType ACK */
 
     public interface Listener {
         void onFrame(int type, int flags, byte[] payload, int len);
@@ -83,6 +99,10 @@ public final class CarplayBus {
      * service long after the bus is up), so on() hands it over.  [flags, payload].
      * Valid only for the connection it came on (a new hook = a new session). */
     private final Object[][] unheard = new Object[MAX_TYPES][];
+    /* Latest payload for server-to-hook sticky commands (CMD_UPMIX, CMD_SPATIAL,
+     * CMD_ALT_CFG): replayed automatically to every new hook connection in acceptOne
+     * so libcarplay_hook.so never reads /tmp/carplay_settings. */
+    private final byte[][] stickyOutbound = new byte[MAX_TYPES][];
     private static final int WRITE_QUEUE_CAPACITY = 32;
 
     private volatile boolean running = false;
@@ -151,6 +171,19 @@ public final class CarplayBus {
         synchronized (lock) { return sock != null; }
     }
 
+    public int getConnectionGeneration() {
+        synchronized (lock) { return connectionGeneration; }
+    }
+
+    /** Generation of the connection whose frame is currently being dispatched on
+     *  the listener callback (or current connectionGeneration outside dispatch). */
+    public int getDispatchGeneration() {
+        int g = dispatchGeneration;
+        return g > 0 ? g : getConnectionGeneration();
+    }
+
+    private volatile int dispatchGeneration;
+
     /* ---- listeners ---- */
     public void on(final int type, final Listener l) {
         if (type < 0 || type >= MAX_TYPES) return;
@@ -164,13 +197,17 @@ public final class CarplayBus {
         Thread t = new Thread(new Runnable() {
             public void run() {
                 synchronized (dispatchLock) {
+                    int heldGen;
                     synchronized (lock) {
                         if (unheard[type] != held || listeners[type] != l) return;
                         unheard[type] = null;
+                        heldGen = ((Integer) held[2]).intValue();
                     }
                     byte[] payload = (byte[]) held[1];
+                    dispatchGeneration = heldGen;
                     try { l.onFrame(type, ((Integer) held[0]).intValue(), payload, payload.length); }
                     catch (Throwable e) { Log.w(TAG, "listener 0x" + Integer.toHexString(type) + " threw: " + e); }
+                    finally { dispatchGeneration = 0; }
                 }
             }
         }, "carplay-bus-late-" + Integer.toHexString(type));
@@ -182,21 +219,8 @@ public final class CarplayBus {
         synchronized (lock) { listeners[type] = null; }
     }
 
-    /* ---- writer (Java -> hook) ---- */
-    public boolean send(int type, int flags, byte[] payload, int len) {
-        if (type < 0 || type >= MAX_TYPES || flags < 0 || flags > 255) return false;
-        if (len < 0 || len > MAX_PAYLOAD) return false;
-        if (len > 0 && (payload == null || len > payload.length)) return false;
-
-        int generation;
-        synchronized (lock) {
-            if (!running || out == null) {
-                Log.w(TAG, "send dropped (no connection) type=0x" + Integer.toHexString(type));
-                return false;
-            }
-            generation = connectionGeneration;
-        }
-
+    /* caller holds lock (and verified running && out != null) */
+    private boolean enqueueLocked(int type, int flags, byte[] payload, int len, int generation) {
         byte[] packet = new byte[HEADER_SIZE + len];
         putBE32(packet, 0, MAGIC);
         putBE16(packet, 8, type);
@@ -205,31 +229,90 @@ public final class CarplayBus {
         putBE32(packet, 12, len);
         if (len > 0) System.arraycopy(payload, 0, packet, HEADER_SIZE, len);
 
+        synchronized (writeLock) {
+            /* Coalesce queued visible CMD_CURSOR_STATE frames (latest-wins): never let
+             * stale cursor positions pile up behind socket I/O and add pointer lag!
+             * Never overwrite a HIDE frame (flags == 0) or non-cursor commands. */
+            if (type == CMD_CURSOR_STATE && len >= 1 && (payload[0] & 0x01) != 0 && writeCount > 0) {
+                int lastIdx = (writeTail - 1 + WRITE_QUEUE_CAPACITY) % WRITE_QUEUE_CAPACITY;
+                PendingWrite prev = writeQueue[lastIdx];
+                if (prev != null && prev.type == CMD_CURSOR_STATE
+                        && prev.generation == generation
+                        && prev.packet.length > HEADER_SIZE
+                        && (prev.packet[HEADER_SIZE] & 0x01) != 0) {
+                    putBE32(packet, 4, txSeq++);
+                    prev.packet = packet;
+                    writeLock.notifyAll();
+                    return true;
+                }
+            }
+            PendingWrite pending = new PendingWrite();
+            putBE32(packet, 4, txSeq++);
+            if (writeCount == WRITE_QUEUE_CAPACITY) {
+                /* Prefer evicting the oldest non-ACK frame so CMD_AUDIO_TYPE_ACK cannot
+                 * be starved behind cursor/telemetry bursts and stall AudioStreamPrepare. */
+                int evictPos = 0;
+                for (int i = 0; i < writeCount; i++) {
+                    int idx = (writeHead + i) % WRITE_QUEUE_CAPACITY;
+                    PendingWrite cand = writeQueue[idx];
+                    if (cand == null || cand.type != CMD_AUDIO_TYPE_ACK) {
+                        evictPos = i;
+                        break;
+                    }
+                }
+                int evictIdx = (writeHead + evictPos) % WRITE_QUEUE_CAPACITY;
+                PendingWrite dropped = writeQueue[evictIdx];
+                for (int i = evictPos; i > 0; i--) {
+                    int dst = (writeHead + i) % WRITE_QUEUE_CAPACITY;
+                    int src = (writeHead + i - 1) % WRITE_QUEUE_CAPACITY;
+                    writeQueue[dst] = writeQueue[src];
+                }
+                writeQueue[writeHead] = null;
+                writeHead = (writeHead + 1) % WRITE_QUEUE_CAPACITY;
+                writeCount--;
+                Log.w(TAG, "writer queue full; dropped oldest type=0x"
+                    + Integer.toHexString(dropped == null ? -1 : dropped.type));
+            }
+            pending.packet = packet;
+            pending.generation = generation;
+            pending.type = type;
+            writeQueue[writeTail] = pending;
+            writeTail = (writeTail + 1) % WRITE_QUEUE_CAPACITY;
+            writeCount++;
+            writeLock.notifyAll();
+            return true;
+        }
+    }
+
+    /* ---- writer (Java -> hook) ---- */
+    public boolean send(int type, int flags, byte[] payload, int len) {
+        if (type < 0 || type >= MAX_TYPES || flags < 0 || flags > 255) return false;
+        if (len < 0 || len > MAX_PAYLOAD) return false;
+        if (len > 0 && (payload == null || len > payload.length)) return false;
+
         /* Never perform a socket write on a stock HMI/BAP callback.  The sole
          * writer owns blocking I/O; connection generations discard commands
          * queued for a preempted hook instance. */
         synchronized (lock) {
-            if (!running || out == null || generation != connectionGeneration) return false;
-            synchronized (writeLock) {
-                PendingWrite pending = new PendingWrite();
-                putBE32(packet, 4, txSeq++);
-                if (writeCount == WRITE_QUEUE_CAPACITY) {
-                    PendingWrite dropped = writeQueue[writeHead];
-                    writeQueue[writeHead] = null;
-                    writeHead = (writeHead + 1) % WRITE_QUEUE_CAPACITY;
-                    writeCount--;
-                    Log.w(TAG, "writer queue full; dropped oldest type=0x"
-                        + Integer.toHexString(dropped == null ? -1 : dropped.type));
-                }
-                pending.packet = packet;
-                pending.generation = generation;
-                pending.type = type;
-                writeQueue[writeTail] = pending;
-                writeTail = (writeTail + 1) % WRITE_QUEUE_CAPACITY;
-                writeCount++;
-                writeLock.notifyAll();
-                return true;
+            if (!running || out == null) {
+                Log.w(TAG, "send dropped (no connection) type=0x" + Integer.toHexString(type));
+                return false;
             }
+            return enqueueLocked(type, flags, payload, len, connectionGeneration);
+        }
+    }
+
+    /** Record the latest binary command payload for replay on every hook connect,
+     *  and send it immediately when a hook is already connected. */
+    public boolean sendStickyBinary(int type, byte[] payload) {
+        int len = payload == null ? 0 : payload.length;
+        if (type < 0 || type >= MAX_TYPES || len < 0 || len > MAX_PAYLOAD) return false;
+        byte[] copy = new byte[len];
+        if (len > 0) System.arraycopy(payload, 0, copy, 0, len);
+        synchronized (lock) {
+            stickyOutbound[type] = copy;
+            if (!running || out == null) return false;
+            return enqueueLocked(type, FLAG_BINARY | FLAG_STICKY, copy, len, connectionGeneration);
         }
     }
 
@@ -438,6 +521,13 @@ public final class CarplayBus {
                 sock = s; in = iin; out = oout;
                 connectionGeneration++;
                 clearWriteQueue();
+                for (int t = 0; t < MAX_TYPES; t++) {
+                    byte[] sticky = stickyOutbound[t];
+                    if (sticky != null) {
+                        enqueueLocked(t, FLAG_BINARY | FLAG_STICKY | FLAG_REPLAY,
+                            sticky, sticky.length, connectionGeneration);
+                    }
+                }
                 lock.notifyAll();               /* wake the reader onto the new socket */
             }
             Log.i(TAG, "hook connected");
@@ -491,17 +581,21 @@ public final class CarplayBus {
     private boolean dispatch(int lifecycle, Socket owned, int type, int flags, byte[] payload, int len) {
         synchronized (dispatchLock) {
             Listener l;
+            int gen;
             synchronized (lock) {
                 if (!isCurrentRun(lifecycle) || sock != owned) return false;
                 if (type < 0 || type >= MAX_TYPES) return true;
+                gen = connectionGeneration;
                 l = listeners[type];
                 if (l != null) unheard[type] = null;                   /* newer than a held one */
                 else if ((flags & FLAG_STICKY) != 0)
-                    unheard[type] = new Object[] { new Integer(flags), payload };
+                    unheard[type] = new Object[] { new Integer(flags), payload, new Integer(gen) };
             }
             if (l != null) {
+                dispatchGeneration = gen;
                 try { l.onFrame(type, flags, payload, len); }
                 catch (Throwable t) { Log.w(TAG, "listener 0x" + Integer.toHexString(type) + " threw: " + t); }
+                finally { dispatchGeneration = 0; }
             }
             return true;
         }

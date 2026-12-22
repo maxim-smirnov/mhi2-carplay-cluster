@@ -42,6 +42,10 @@
 #define IAP2_MSG_ROUTE_GUIDANCE_MANEUVER  0x5202
 #define IAP2_MSG_ROUTE_GUIDANCE_STOP      0x5203
 #define IAP2_MSG_ROUTE_GUIDANCE_LANE      0x5204
+#define IAP2_MSG_DEST_INFO_START          0x10DA
+#define IAP2_MSG_DEST_INFO                0x10DB
+#define IAP2_MSG_DEST_INFO_STOP           0x10DC
+#define IAP2_MSG_DEST_INFO_STATUS         0x10DD
 #define IAP2_MSG_START_LOCATION           0xFFFA
 #define IAP2_MSG_LOCATION_INFO            0xFFFB
 #define IAP2_MSG_STOP_LOCATION            0xFFFC
@@ -54,6 +58,11 @@
 #define IAP2_MSG_WIFI_CONFIG_REQ_ALT      0x56F2
 #define IAP2_MSG_WIFI_CONFIG_INFO_ALT     0x56F3
 #define IAP2_MSG_TRANSPORT_NOTIFY_ALT     0x4E1D
+#define IAP2_MSG_APPLINKS_START           0xAD00
+#define IAP2_MSG_APPLINKS_UPDATE          0xAD01
+#define IAP2_MSG_APPLINKS_STOP            0xAD02
+#define IAP2_MSG_APPLINKS_REQUEST_ICONS   0xAD03
+#define IAP2_MSG_APPLINKS_APP_ICON        0xAD04
 
 /* iAP2 link-layer checksum is fixed at "negated 8-bit sum" by Apple's
  * spec (R12+ USB Host transport).  No algo enum - every payload uses

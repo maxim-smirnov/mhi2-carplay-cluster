@@ -11,7 +11,7 @@
 Two very different "Dolby" questions live here — keep them separate:
 
 1. **The transport question** — what Atmos *is* on the wire, and why the phone won't send it to us in real time.
-2. **The DSP question** — how Dolby distributes objects to a surround field, and what principles [HSSR](HSSR_MODEL.md) borrowed.
+2. **The DSP question** — how Dolby distributes objects to a surround field, and what principles [HSSR](archive/HSSR_MODEL.md) borrowed.
 
 > **Scope & honesty.** This is analysis, **not** a redistribution of anything Dolby. **The Dolby binary, Dolby's own PDF, and our raw RE dumps have been removed from the repo** — Dolby-proprietary material is not kept here; this analysis is the only retained Dolby artifact. Numbers below are results of our *own* reverse-engineering (static disassembly + Unicorn emulation of extracted kernels). Provenance: `docs/research/DOLBY_ATMOS_TEARDOWN.md`.
 
@@ -36,7 +36,7 @@ flowchart TB
   class buffered_103 success
 ```
 
-The realtime stream is PCM passthrough only — stock 210 libairplay never decodes AAC (`AudioConverterNew_compat` is a dead stub). `[car]`: realtime CarPlay = `'lpcm'` 48 kHz/16/stereo on `mpl5_dio_ent`. The hook upmixes that stereo media PCM itself (`AUDIO_REALTIME_UPMIX=on`, `deploy/smartphone_integrator/carplay_startup.sh:86`). See [Stereo to 5.1 Upmix](STEREO_TO_5_1_UPMIX.md) for how both streams feed the pipeline.
+The realtime stream is PCM passthrough only — stock 210 libairplay never decodes AAC (`AudioConverterNew_compat` is a dead stub). `[car]`: realtime CarPlay = `'lpcm'` 48 kHz/16/stereo on `mpl5_dio_ent`. The hook upmixes that stereo media PCM itself (controlled live by the MMI UpMix setting). See [Stereo to 5.1 Upmix](STEREO_TO_5_1_UPMIX.md) for how both streams feed the pipeline.
 
 ## 🔍 What "Dolby Atmos" is on the transport
 
@@ -56,7 +56,7 @@ Traced in iOS 27 `MediaToolbox` + `AirPlaySupport` **[decompile]** — it select
 2. `itemfig_isAtmosSupported@0x1970D46DC` accepts an item if the route can pass Atmos through, **or** `itemfig_isSpatializationAllowed@0x1970D4BBC`, **or** a channel-count check that actually compares against `16` — a buffered-AirPlay sentinel (`FPSupport_GetMaxPhysicalOutputChannelCount@0x197315E4C` returns 16/2 for a buffered output, the real count for an ordinary route) — so a 6-channel CarPlay route alone does **not** unlock the tier.
 3. HLS alternate selection then fetches the Atmos rendition (`FigAlternateSelectionUtility_AlternateListHasATMOSAlternate@0x196E2F9A0`, `HighestAtmosBitrateFilter@0x196CFDB74`, preference `AutoSwitchAtmosVariants`), and the phone renders that master into the route's transport.
 
-The accessory's `DCXEnabled` Bool (wire key, inside `mainBufferedInfo`) sets CarKit `dolbyAtmosAudioSupported` (ivar `+0x16`); the hop from that ivar into the CoreAudio route property is inferred, not traced **[open]**. The hook keeps `DCXEnabled` **absent**: declaring Atmos while the transport stays stereo would only fetch the Atmos master and fold it back to stereo — more data, same result. The on-screen "Dolby Atmos / Dolby Audio / Apple Spatial Audio" badge is derived from the streamed codec and channel count (`APSBadgingFormatInfoCopyBadgeType@0x22663D760`), so the badge falling from "Dolby Atmos" to "Spatial Audio" during the early experiments marked the **loss of the type-103 stream**, not an in-place 5.1.2→5.1 conversion.
+The accessory's `DCXEnabled` Bool (wire key, inside `mainBufferedInfo`) sets both CarKit `dolbyAtmosAudioSupported` (ivar `+0x16`) and `AirPlaySender`'s `kAPEndpointDescriptionProperty_SupportsDCXForSpatialAudio` (`_airPlayDescription_isDCXSupportedForSpatialAudio@0x2511545A8` → `kAPSAudioProtocolDriverHoseProperty_IsDolbyCertified`). In iOS 27 `AirPlaySender`, `_APSBadgingFormatInfoCopyBadgeType@0x22663D760` first derives `DolbyAtmos` / `DolbyAudio` from the streamed codec and channel layout, and then `_bufferedAudioEngine_updateInternalBadgeInfoAndPostNotificationIfNecessary@0x251053404` checks `IsDolbyCertified` on the active stream hose — if `DCXEnabled` is absent or false, it **overwrites** the badge dictionary to `kAPSBadgingFormatInfoType_AppleSpatialAudio` ("Spatial Audio") even while discrete 5.1.2/5.1 APAC is playing **[decompile] · [car]**. The hook therefore sets `mainBufferedInfo = { DCXEnabled: true }` (using `libairplay.so`'s `kCFLBooleanTrue` singleton) whenever discrete multichannel APAC (5.1 or 5.1.2) is negotiated, and omits `mainBufferedInfo` when Spatial Audio is off (`hook/audio/audio_hook.c`).
 
 ### The head unit's own Dolby decoder — present, licensed, irrelevant
 
@@ -66,9 +66,9 @@ The MU1316 image carries a real Dolby Digital Plus decoder on the **local-media*
 
 Since spatial rides the buffered stream and the stock stack never opens it, **our hook supplies the type-103 buffered stream itself**: APAP BE32 framing + ChaCha20-Poly1305 auth + TLV/cookie extraction, then decode via `libcarplay_apac.so` (APAC) or Cinemo `libNmeSDK.so` (AAC-LC index 23). The **inline magic cookie is the decoder authority** — not the APAP TLV index hint. Full receiver in [Buffered Audio Path](BUFFERED_AUDIO_PATH.md); decoders in [APAC Codec](APAC_CODEC.md) and [Cinemo AAC Decoder](CINEMO_AAC_DECODER.md); the PCM6 route to the amp in [Discrete 5.1 Routing](DISCRETE_5_1_ROUTING.md).
 
-Channel handling: the APAC decoder emits native order `C L R Ls Rs LFE`, permuted to CarPlay order `L R C LFE Ls Rs` — exactly what `deva` wants (`hook/audio/spatial_downmix.c:47-69`, measured three ways in [APAC Codec](APAC_CODEC.md)). `[car]` for the 5.1 case end to end.
+Channel handling: the APAC 5.1 decoder emits native order `C L R Ls Rs LFE`, permuted to CarPlay order `L R C LFE Ls Rs` (`hook/audio/spatial_downmix.c:47-69`, measured three ways in [APAC Codec](APAC_CODEC.md)). The APAC 5.1.2 decoder (index 66) emits native order `L R C LFE Ls Rs TFL TFR` **[car]**.
 
-For 5.1.2 (index 66) the hook has an 8→6 fold: L/R/C unchanged, LFE −6 dB, each height folded into its matching surround at −6 dB (`hook/audio/spatial_downmix.c:71-98`). It runs only on the experimental `AUDIO_SPATIAL_ATMOS=1` path; the shipped startup sets `AUDIO_SPATIAL_ATMOS=0` (`deploy/smartphone_integrator/carplay_startup.sh:61`), so the primary index is 65 (`hook/audio/audio_hook.c:785-788`), and a decoded 5.1.2 stream outside a SETUP-66 session is rejected as `unsupported-layout` (`hook/audio/audio_hook.c:3226-3246`). The index-66 native order is `[open]`.
+With the J525 5.1.2 firmware upgrade (`amp_upgrade_SWUP/`) and the 8-channel `deva_512` + `acdb_512` TDM route (`AUDIO_AMP_MODE=external_512` in `deploy/smartphone_integrator/carplay.env`), the hook sets `AUDIO_SPATIAL_ATMOS=1`, advertises `[66, 65, 23]` (`APAC/48000/5.1.2`, `APAC/48000/5.1`, and `AAC-LC/48000/2.0`), and passes all 8 discrete channels (`L R C LFE Ls Rs TFL TFR`) end-to-end into the amplifier's discrete height speakers **[car]**. On a stock 6-channel external amplifier (`AUDIO_AMP_MODE=external`), `AUDIO_SPATIAL_ATMOS=0` keeps `[65, 23]` (`5.1` + stereo) as the buffered offer; if index 66 is decoded on a 6-channel sink, the hook falls back to its explicit 8→6 downmix/drop helper (`hook/audio/spatial_downmix.c:71-98`).
 
 ## ⚠️ Why phone-side spatial over the realtime stream is blocked
 
@@ -83,7 +83,7 @@ The cheap lever — "advertise a multichannel bit on the realtime stream" — is
 - **Both bits were offered live and refused.** Interposition provably reached negotiation; advertising is not sufficient.
 - **The named gate:** `APAudioFormatIsScreenSpatialAudioReceiver` returns 0 unless the phone-side feature flag `ScreenSpatialAudioReceiver` is enabled — an argument-less gate upstream of anything the accessory advertises, plus a device-model check. The handset was an iPhone 17 Pro Max on iOS 27 beta 6, so "device too old" is ruled out. Nothing in `/info` can flip that flag.
 
-So multichannel on CarPlay lives only on the **buffered** stream; the realtime lever cannot touch it. And **5.1.2 height is impossible on this amp** anyway (no 8-channel route in deva; input positions 7/8 = BCL/BCR with no height codes) — the 8→6 fold discards exactly the layer the amp could not render discretely, a phone-side cost, not a musical loss. See [Virtual Cabin and Amp RE](VIRTUAL_CABIN_AND_AMP_RE.md).
+So multichannel on CarPlay lives only on the **buffered** stream; the realtime lever cannot touch it. On a **stock** J525 amplifier (`AUDIO_AMP_MODE=external`), stock `deva` and stock V850 MOST labels (`0x13`/`0x14` = BCL/BCR) only carry 6 discrete channels (`5.1`). With the custom J525 5.1.2 firmware (`amp_upgrade_SWUP/`) plus `deva_512` + `acdb_512` (`AUDIO_AMP_MODE=external_512`), MOST labels `0x0D`/`0x0F` carry discrete `TFL`/`TFR` heights over all 8 channels end-to-end **[car]**. See [Virtual Cabin and Amp RE](VIRTUAL_CABIN_AND_AMP_RE.md).
 
 ## 📊 The Dolby DSP teardown
 
@@ -118,9 +118,11 @@ Key reconstructed facts (**our RE, verified by emulation**):
 - **Decorrelation by per-bin delay** (5-stream mode): three streams built from residuals delayed by frequency-dependent taps (larger at low frequency). **The kernel call period is unknown**, so these taps cannot be converted to milliseconds — the single biggest open number.
 - **Attack/transient detector:** slow energy history `H ← βH + (1−β)E`; transient weight `clamp(0.5017·log2(0.5012·E/H), 0, 1)` (0 at +3 dB → 1 at +9 dB, as the formula gives and the HSSR port documents at `hook/audio/hssr_dsp.c:1170-1171`), `β ≈ 0.98169` per Dolby unit. On a transient, front coefficients rise and surround coefficients fall — Dolby pulls the transient toward the front to reduce spatial smear. The two matrices crossfade with a power-normalizing form `M = (w·M_transient + b·M_steady)/sqrt(1+2ρwb)`, `b = sqrt(1−w²)` — the same energy-conservation form HSSR reuses as `r* = sqrt(1−b²)`.
 
-## 💡 What HSSR borrowed
+## 💡 Historical note: what HSSR borrowed (retired; replaced by SCENE)
 
-All three are implemented behind flags that default off in code and are bit-exact when off (`hook/audio/audio_hook.h:75-81`). The shipped startup turns them on — retention 0.5, bed delays on, owner attack at collapse 0.75 (`deploy/smartphone_integrator/carplay_startup.sh:71-78`):
+> **Current runtime:** The shipped upmixer is now **SCENE** (`hook/audio/scene_engine.c` + `hook/audio/stereo_upmix.c` + `models/scene-masknet-v2/scene_masknet_v2.bin`), configured via `deploy/smartphone_integrator/carplay.env`. The legacy `hssr_dsp.c` renderer was retired at tag `upmix-universal-last-2026-10-09`; the notes below preserve what the earlier HSSR prototype borrowed from the Dolby teardown.
+
+In the archived HSSR renderer (`hook/audio/hssr_dsp.c` at tag `upmix-universal-last-2026-10-09`), all three principles sat behind feature flags:
 
 | Principle | How HSSR uses it |
 |---|---|
@@ -130,7 +132,7 @@ All three are implemented behind flags that default off in code and are bit-exac
 
 The −0.18 cross term with `1/sqrt(1+0.18²)` scaling was the plan's first form (`docs/audio/UPMIX_CALIBRATION_AND_TUNING.md`); the code ships the 0.79 / 0.60 / 0.14 split above.
 
-Plus a bonus fix: ungated retention kept each bright object's treble in the front (+1.3 dB in the front 2–16 kHz, per `hssr_dsp.c:1576-1578` and `carplay_startup.sh:79-80`). The fix — a frequency-dependent retention taper, library default `1000:2500 Hz` (`hook/audio/stereo_upmix.h:42-43`) — is the analogue of Dolby's front-vs-surround voicing and ships with retention 0.5. See [HSSR Model](HSSR_MODEL.md).
+Plus a bonus fix: ungated retention kept each bright object's treble in the front (+1.3 dB in the front 2–16 kHz, per `hssr_dsp.c:1576-1578` and `carplay_startup.sh:79-80`). The fix — a frequency-dependent retention taper, library default `1000:2500 Hz` (`hook/audio/stereo_upmix.h:42-43`) — is the analogue of Dolby's front-vs-surround voicing and ships with retention 0.5. See [HSSR Model](archive/HSSR_MODEL.md).
 
 ## ❌ Where HSSR deliberately differs
 

@@ -14,6 +14,9 @@
  */
 
 #include "hook_framework.h"
+#ifdef HOOK_TOUCH_CURSOR
+#include "../touch_cursor/pinch.h"
+#endif
 #include "state_trace.h"
 
 DEFINE_LOG_MODULE(SEAM);
@@ -105,6 +108,9 @@ HOOK_EXPORT void *AirPlayCopyServerInfo(void *session, void *qualifier, void *ma
     if (!real) real = (fn_copyinfo_t)dlsym(RTLD_NEXT, "AirPlayCopyServerInfo");
     if (!real) { LOG_ERROR(LOG_MODULE, "AirPlayCopyServerInfo real==NULL"); return 0; }
 
+#ifdef HOOK_TOUCH_CURSOR
+    cursor_pinch_prepare(session);
+#endif
     info = real(session, qualifier, macAddr, outErr);
 
     /* Unconditional: this is the ONLY seam that proves the phone reached us over
@@ -116,6 +122,7 @@ HOOK_EXPORT void *AirPlayCopyServerInfo(void *session, void *qualifier, void *ma
      * (cable/pairing). */
     {
         static int info_calls;
+        hook_note_ncm_carrier("airplay_info");
         LOG_INFO(LOG_MODULE, "/info #%d session=%p qualifier=%p out=%p",
                  ++info_calls, session, qualifier, info);
         STATE_TRACE("AIRPLAY_INFO",
@@ -144,9 +151,9 @@ HOOK_EXPORT void *AirPlayCopyServerInfo(void *session, void *qualifier, void *ma
  * callback exactly the way the old single wrapper threaded its local `ret`: a
  * module gates its own work on setup->result == 0 and writes a non-zero error
  * into it when it cannot fulfil the contract it just advertised. */
-typedef int (*fn_sess_setup_t)(void *, void *, void **, int);
+typedef int (*fn_sess_setup_t)(void *, void *, void **);
 
-HOOK_EXPORT int AirPlayReceiverSessionSetup(void *session, void *request, void **respOut, int a4)
+HOOK_EXPORT int AirPlayReceiverSessionSetup(void *session, void *request, void **respOut)
 {
     static fn_sess_setup_t real;
     hook_setup_ctx_t setup;
@@ -160,7 +167,7 @@ HOOK_EXPORT int AirPlayReceiverSessionSetup(void *session, void *request, void *
 
     seam_enter();
     if (!real) real = (fn_sess_setup_t)dlsym(RTLD_NEXT, "AirPlayReceiverSessionSetup");
-    if (!real) { LOG_ERROR(LOG_MODULE, "SessionSetup real==NULL"); return -6740; }
+    if (!real) { LOG_ERROR(LOG_MODULE, "SessionSetup real==NULL"); return kBadReferenceErr; }
 
     memset(&setup, 0, sizeof(setup));
     setup.session = session;
@@ -184,7 +191,7 @@ HOOK_EXPORT int AirPlayReceiverSessionSetup(void *session, void *request, void *
     }
 
     beginMs = seam_now_ms();
-    if (!setup.result) setup.result = real(session, request, respOut, a4);
+    if (!setup.result) setup.result = real(session, request, respOut);
     else if (respOut) *respOut = NULL;
     realDoneMs = seam_now_ms();
 
@@ -206,8 +213,9 @@ HOOK_EXPORT int AirPlayReceiverSessionSetup(void *session, void *request, void *
     realMs = (beginMs && realDoneMs >= beginMs) ? (unsigned long)(realDoneMs - beginMs) : 0;
     hookMs = (realDoneMs && doneMs >= realDoneMs) ? (unsigned long)(doneMs - realDoneMs) : 0;
     LOG_INFO(LOG_MODULE,
-             "STARTUP SETUP timing seq=%u real=%lums hook=%lums total=%lums ret=%d",
-             (unsigned)setup.sequence, realMs, hookMs, realMs + hookMs, setup.result);
+             "STARTUP SETUP timing seq=%u real=%lums hook=%lums total=%lums ret=%d%s",
+             (unsigned)setup.sequence, realMs, hookMs, realMs + hookMs,
+             setup.result, ap_status(setup.result));
     STATE_TRACE("AIRPLAY_SETUP_DONE",
                 "setup_seq=%u air_gen=%u setup_ordinal=%u result=%d "
                 "response=%d real_ms=%lu hook_ms=%lu",
@@ -223,7 +231,7 @@ static pthread_once_t seam_teardown_once = PTHREAD_ONCE_INIT;
 static void *(*seam_td_string)(void *, const char *, unsigned);
 static void *(*seam_td_typed_get)(const void *, const void *, uint32_t, int32_t *);
 static uint32_t (*seam_td_array_type)(void);
-static long (*seam_td_count)(const void *);
+static int (*seam_td_count)(const void *);
 static void (*seam_td_release)(const void *);
 
 static void seam_teardown_resolve(void)
@@ -233,7 +241,7 @@ static void seam_teardown_resolve(void)
     seam_td_typed_get = (void *(*)(const void *, const void *, uint32_t, int32_t *))
         dlsym(RTLD_DEFAULT, "CFDictionaryGetTypedValue");
     seam_td_array_type = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "CFArrayGetTypeID");
-    seam_td_count = (long (*)(const void *))dlsym(RTLD_DEFAULT, "CFArrayGetCount");
+    seam_td_count = (int (*)(const void *))dlsym(RTLD_DEFAULT, "CFArrayGetCount");
     seam_td_release = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
 }
 
@@ -267,9 +275,9 @@ static int seam_teardown_is_full(void *request)
  * it.  Firing DISCONNECT would clear RGD state that only a new iAP2 Identify
  * restores, stranding RGI dead across an AirPlay restart.  The authoritative
  * per-session reset stays on IAP2_MSG_IDENTIFY_START. */
-typedef int (*fn_sess_teardown_t)(void *, void *, int, int);
+typedef void (*fn_sess_teardown_t)(void *, void *, int32_t, uint8_t *);
 
-HOOK_EXPORT int AirPlayReceiverSessionTearDown(void *session, void *request, int reason, int a4)
+HOOK_EXPORT void AirPlayReceiverSessionTearDown(void *session, void *request, int32_t reason, uint8_t *outDone)
 {
     static fn_sess_teardown_t real;
     size_t i, n;
@@ -282,7 +290,7 @@ HOOK_EXPORT int AirPlayReceiverSessionTearDown(void *session, void *request, int
     STATE_TRACE("AIRPLAY_TEARDOWN",
                 "air_gen=%u scope=%s session=%p reason=%d request=%d",
                 (unsigned)seam_trace_end_session(session, full),
-                full ? "full" : "stream", session, reason,
+                full ? "full" : "stream", session, (int)reason,
                 request ? 1 : 0);
 
     n = hook_framework_module_count();
@@ -292,12 +300,67 @@ HOOK_EXPORT int AirPlayReceiverSessionTearDown(void *session, void *request, int
             def->airplay.on_teardown(session, full ? NULL : request, reason);
     }
 
-    if (!real) return reason;
-    int result = real(session, request, reason, a4);
+    if (!real) {
+        LOG_ERROR(LOG_MODULE, "SessionTearDown real==NULL");
+        if (outDone) *outDone = full ? 1u : 0u;
+        return;
+    }
+    real(session, request, reason, outDone);
     for (i = 0; i < n; i++) {
         const hook_module_def_t *def = hook_framework_module_at(i);
         if (def && def->airplay.on_teardown_final)
             def->airplay.on_teardown_final(session, full ? NULL : request, reason);
     }
-    return result;
+}
+
+/* ── AirPlayReceiverSessionControl ──────────────────────────────────────────
+ * Stock 210's _requestProcessCommand calls this exported entry through the PLT
+ * for every RTSP POST /command request.  Modules run in priority order before
+ * stock (where a module may claim commands stock 210 rejects with -6714, such
+ * as suggestUI, by setting control.handled = 1) and after stock (where audio
+ * caches/publishes the realtime render clock on updateFeedback). */
+typedef int (*fn_sess_control_t)(void *, uint32_t, const void *, const void *,
+                                 const void *, void **);
+
+HOOK_EXPORT int AirPlayReceiverSessionControl(void *session, uint32_t flags, const void *command,
+                                              const void *qualifier, const void *params,
+                                              void **responseOut)
+{
+    static fn_sess_control_t real;
+    hook_control_ctx_t control;
+    size_t i, n;
+
+    seam_enter();
+    if (!real) real = (fn_sess_control_t)dlsym(RTLD_NEXT, "AirPlayReceiverSessionControl");
+
+    memset(&control, 0, sizeof(control));
+    control.session = session;
+    control.flags = flags;
+    control.command = command;
+    control.qualifier = qualifier;
+    control.params = params;
+    control.response_out = responseOut;
+    control.feedback_nonmedia = 1;
+
+    n = hook_framework_module_count();
+    for (i = 0; i < n; i++) {
+        const hook_module_def_t *def = hook_framework_module_at(i);
+        if (def && def->airplay.on_control)
+            def->airplay.on_control(&control);
+    }
+
+    if (!control.handled) {
+        if (!real) {
+            LOG_ERROR(LOG_MODULE, "SessionControl real==NULL");
+            return kNotHandledErr;
+        }
+        control.result = real(session, flags, command, qualifier, params, responseOut);
+    }
+
+    for (i = 0; i < n; i++) {
+        const hook_module_def_t *def = hook_framework_module_at(i);
+        if (def && def->airplay.on_control_response)
+            def->airplay.on_control_response(&control);
+    }
+    return control.result;
 }

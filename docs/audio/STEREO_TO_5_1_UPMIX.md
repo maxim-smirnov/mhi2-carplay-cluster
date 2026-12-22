@@ -1,357 +1,122 @@
 # Stereo to 5.1 Upmix
 
-*The end-to-end pipeline from the phone's audio to the six PCM channels the amp renders — where discrete 5.1 and the scene renderer each kick in, and the configuration the startup script ships. State of 2026-10-17: the SCENE backend is the only stereo renderer since 2026-10-09, when the Universal backend (q6d / V11 / v21a) was retired; the owner accepted it by ear in the car on 2026-10-10.*
+The stereo renderer is **SCENE**, with the fine mask net c. It supplies six-channel media for stock external amplifiers (`external`) and eight-channel media with optional **Height effect** (`clear_512`) for upgraded B&O J525 5.1.2 amplifiers (`external_512`), controlled live from MMI.
 
----
+## 🧭 Audio paths
 
-## 🧭 At a glance: what each channel gets
+| Input | Processing | Output |
+| --- | --- | --- |
+| Buffered type 103, stereo AAC or supported decoded stereo | SCENE, controlled by the MMI UpMix setting (plus optional **Height effect** on `external_512`) | Six- or eight-channel PCM; Off keeps L/R only |
+| Buffered type 103, APAC 5.1 with Spatial Audio enabled | Reorder decoded channels; bypass stereo synthesis (optional **Height effect** synthesizes TFL/TFR on `external_512`) | Discrete `L R C LFE Ls Rs` (6ch) or + `TFL TFR` (8ch) |
+| Buffered type 103, APAC 5.1.2 with Spatial Audio enabled (`external_512`) | Discrete 8-channel reorder; bypass stereo synthesis | Discrete `L R C LFE Ls Rs TFL TFR` (8ch) |
+| APAC 5.1 / 5.1.2 with the live Spatial Audio setting disabled | Fold to stereo, then follow the UpMix setting | Stereo or synthesized multichannel PCM |
+| Realtime media stereo, including wireless MainHigh 102 mapped to stock 100 | SCENE requires exclusive media ownership and Playing in iAP2 Now Playing | Six- or eight-channel PCM or L/R fallback |
+| Realtime stereo while playback is paused, stopped, seeking or unknown | Keep the dry alignment delay. Skip synthesis and the 2.0 profile notification | L/R only |
+| Calls, Siri and announcements | Dedicated voice/announcement routes | No music upmix |
+| Internal amplifier | Installer sets `AUDIO_AMP_MODE=internal` (stereo music, rate upgrades only) | Stock stereo |
 
-For stereo music (type-103 decoded stereo and type-100 realtime media). Spatial Audio / Atmos tracks arrive as real 5.1 and skip this; calls and Siri stay plain stereo. Values are the shipped configuration below; heard and accepted in the car by one sighted listener, no blind A/B (see [the honest gaps](#-the-honest-gaps)).
-
-```mermaid
-flowchart TB
-    accTitle: Scene upmix at a glance
-    accDescr: Stereo input enters the scene engine, which analyses it in 1024-sample frames, moves off-centre instruments and the room residual to the rear and keeps the rest in front; the fine mask net steers which instruments move; PCM6 then reaches the B&O amplifier and its 19 speakers.
-    stereo["🎵 Stereo input<br/>48 kHz, 1024/256 STFT"]
-
-    subgraph scene ["Scene renderer in the hook"]
-        front["Front L/R<br/>the input minus the transferred objects<br/>(energy-conserving, no inverted copy)"]
-        engine["Scene engine<br/>per-bin decomposition, stage clusters,<br/>exact unmix, side layer + air"]
-        net["Mask net c on its worker thread<br/>eligibility / protect per bin<br/>every 512 frames"]
-        rear["Rear Ls/Rs<br/>transferred places + decorrelated side layer<br/>rear delay 0 (variant J)"]
-        lfe["LFE V2 assist<br/>60 Hz LR4 from the front,<br/>steered by the net's bass/drums"]
-        centre["C = 0<br/>amp derives centre from L+R"]
-        out["Output stage<br/>int16, SoundCheck level,<br/>cabin guard (predicts amp bus peaks)"]
-    end
-
-    pcm["PCM 6ch<br/>L R C LFE Ls Rs"]
-    amp["B&O J525 via MOST150<br/>Virtual Cabin: centre, crossovers,<br/>sub management"]
-    spk["🔊 19 speakers"]
-
-    stereo --> engine
-    stereo --> net
-    net --> engine
-    engine --> front
-    engine --> rear
-    front --> lfe
-    front --> out
-    rear --> out
-    lfe --> out
-    centre --> out
-    out --> pcm --> amp --> spk
-
-    classDef primary fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
-    classDef success fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-    classDef neutral fill:#f3f4f6,stroke:#6b7280,stroke-width:2px,color:#1f2937
-    class stereo,spk primary
-    class engine,net,rear,front success
-    class lfe,centre,out,pcm,amp neutral
-```
-
-| Channel / stage | What it gets |
-|---|---|
-| **Front L/R** | The input itself, 1024 frames late, minus the share of each admitted off-centre place that moved behind; the subtraction is at the place's own pan, so nothing inverted appears in the other front channel (`hook/audio/scene_engine.c`). |
-| **Rear Ls/Rs** | The transferred places at their own image plus the residual room (the side layer, decorrelated between Ls and Rs by a static per-bin phase table, low-passed at 7 kHz) and the air copy above 2–2.5 kHz. No delay of our own (`AUDIO_SCENE_REAR_DELAY_MS=0`); the amp's rear doors trail its front mid/treble by ~5.2 ms by themselves `[model]`. |
-| **Mask net c** | Four posteriors per bin (vocals, drum core, bass, other) every 512 frames; eligibility = other, protect = vocals + drums + bass. It gates which cells may move as instruments and ducks the spatial transfer and side layer where protected content sits (`hook/audio/scene_mask.c`, `models/scene-masknet-c/manifest.json`). |
-| **LFE** | Cabin-Aware LFE V2: a 60 Hz LR4 sub-band of the front, polarity-safe mono fold, level steered by the net's bass and drum posteriors, paired front headroom 31392/32768 (`hook/audio/stereo_upmix.c`: `kLfeLow`, `spa_upmix_lfe_v2_normalized()`). |
-| **C** | 0 on purpose: the amp derives the centre from L+R. |
-| **Output stage** | int16 conversion with the existing clamp, the SoundCheck programme gain (type 103), then the S16 cabin guard, which predicts the amp's bus peaks at the played level and scales if needed (`spa_upmix_cabin_guard_s16()` in `stereo_upmix.c`). |
-| **Amp** | PCM 6ch over MOST150; the B&O Virtual Cabin handles centre, crossovers and sub management across 19 speakers ([Virtual Cabin and Amp RE](VIRTUAL_CABIN_AND_AMP_RE.md)). |
-
-## 🎯 The big picture
-
-Two things had to be built: get the **right six PCM channels**, and **synthesize them** for stereo content. The amp (J525 B&O) is a complete 5.1 renderer — the [Virtual Cabin](VIRTUAL_CABIN_AND_AMP_RE.md) — so the head unit only feeds it `L R C LFE Ls Rs` and lets it do the acoustics: it derives the centre, manages the sub, crosses over every driver, and fans out to 19 speakers.
-
-The synthesis is the scene renderer of [Stereo-to-Rear Scene Algorithm](UPMIX_SCENE_ALGORITHM_2026-10-08.md) (sections 14–18 are the implementation record), a structural decomposition with one small net for the semantic stage; its numpy reference is `tools/stereo-upmix-render/scene_upmix.py` and the C port in `hook/audio/scene_*.c` matches it to −131 dB on the fixtures (`tools/stereo-upmix-render/port/test_engine.py`). The amp RE is in [Virtual Cabin and Amp RE](VIRTUAL_CABIN_AND_AMP_RE.md) and [Dolby Atmos](DOLBY_ATMOS.md); traps are in [Landmines](../LANDMINES.md).
+On stock external amplifiers (`external`), the type-103 offer is `[65, 23]` (APAC 5.1 and AAC-LC stereo). On upgraded B&O 5.1.2 systems (`external_512`), the offer is `[66, 65, 23]` (APAC 5.1.2 Dolby Atmos, APAC 5.1, and AAC-LC stereo). The inline magic cookie selects the decoder; decoded geometry selects processing and publishes the active format (`EVT_AUDIO_FORMAT`) so Java switches the matching **Sound processing** profile automatically. See [Discrete 5.1 Routing](DISCRETE_5_1_ROUTING.md) and [Buffered Audio Path](BUFFERED_AUDIO_PATH.md).
 
 ```mermaid
-flowchart TB
-  accTitle: Master stereo to 5.1 pipeline
-  accDescr: Two transports feed decode and classification, split into a discrete 5.1 path and the scene upmix path, pass the cabin guard into PCM6 and travel down to the amp and speakers.
-  subgraph ingest["Ingest"]
-    iphone["iPhone CarPlay over NCM"]
-    realtime_100["type-100 realtime PCM stereo"]
-    buffered_103["type-103 buffered AAC or APAC"]
-  end
-  subgraph render["Hook render"]
-    cookie_decode["decode by inline cookie"]
-    classify_pcm["classify codec and channels"]
-    discrete_reorder["APAC 5.1 reorder"]
-    scene_upmix["scene stereo upmix"]
-    cabin_guard["cabin guard S16 peak"]
-    pcm6_out["PCM6<br/>upmix C zero; discrete C preserved"]
-  end
-  subgraph downstream["Head unit and amp"]
-    deva_csd["deva asad 0xfc to CSD"]
-    most_amp["LPASS TDM to MOST150"]
-    j525_dsp["V850 and SHARC chain"]
-    speakers_19["19 cabin speakers"]
-  end
-  iphone --> realtime_100
-  iphone --> buffered_103 --> cookie_decode --> classify_pcm
-  realtime_100 -->|media only| scene_upmix
-  classify_pcm -->|5.1| discrete_reorder --> cabin_guard
-  classify_pcm -->|stereo| scene_upmix --> cabin_guard
-  cabin_guard --> pcm6_out --> deva_csd --> most_amp --> j525_dsp --> speakers_19
-  classDef primary fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
-  classDef success fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-  classDef neutral fill:#f3f4f6,stroke:#6b7280,stroke-width:2px,color:#1f2937
-  class iphone,speakers_19 primary
-  class discrete_reorder,scene_upmix success
-  class j525_dsp neutral
+flowchart LR
+  accTitle: Current CarPlay audio processing
+  accDescr: Buffered audio is decoded and either reordered from discrete 5.1 or 5.1.2 or synthesized from stereo. Realtime media has a separate scene instance. Music goes to the external amplifier while voice retains its dedicated routes.
+  buffered[Buffered type 103] --> decode[Decode to float32 by inline cookie]
+  decode --> discrete[Discrete 5.1 / 5.1.2 reorder + SoundCheck]
+  decode --> scene[SCENE on unscaled float32 -> SoundCheck gain -> float cabin guard]
+  realtime[Realtime media type 100] --> guarded[SCENE S16->S32 with ownership, deadline and float cabin guards]
+  discrete --> amp[S32 PCM6 / PCM8 to external amplifier]
+  scene --> amp
+  guarded --> amp
+  voice[Calls and announcements] --> route[Dedicated voice routes]
 ```
 
-## ⚙️ Ingest — two CarPlay audio streams
+## 🎛️ Live MMI controls
 
-There are two CarPlay audio streams (`docs/reference/IOS_CARPLAY_SPATIAL_WIREFORMAT.md §21`), and which one a track uses decides everything downstream.
+<a id="mmi-level"></a>
 
-| Stream | Advertised as | Codec | On the car |
-|---|---|---|---|
-| type-100 realtime | `audioOutputFormats` | PCM only | 48k/16/stereo `[car]` |
-| type-103 buffered | `audioOutputFormatsExtended` | AAC-LC (23) / APAC 5.1 (65) / 5.1.2 (66) | lossless + spatial; our hook supplies it |
+**CarPlay UpMix** has three values: **Off, Normal, Intense**. Java persists the selection and sends `CMD_UPMIX` (`0x0119`) to the hook. **Spatial Audio** uses `CMD_SPATIAL` (`0x011A`). **Sound processing → CarPlay 2.0 / 5.1 / 5.1.2** sends 9-byte `CMD_AUDIO_CFG` (`0x011E`, `[h20, h51, hbm512, c20, r20, c51, r51, c512, r512]`) controlling height synthesis on `external_512` (`Off / 0 dB / +3 dB / +6 dB` on 2.0/5.1), live `<450 Hz` **Height bass management** on native Atmos `5.1.2` (with amplifier 3D height trim locked to `0 dB`), and per-profile **Centre balance** and **Rear balance** trims (`-3 / 0 / +3 dB`). These are independent settings: disabling discrete spatial playback does not by itself disable stereo upmix.
 
-The stock realtime stream never carries multichannel, and phone-side spatial over it is blocked by a phone feature flag (`ScreenSpatialAudioReceiver`) — see [Dolby Atmos](DOLBY_ATMOS.md). So all **multichannel** input rides the buffered type-103 path. On that path the frame is APAP (BE32 + ChaCha20-Poly1305); the **inline magic cookie** decides the decoder, not the APAP index hint — see [Discrete 5.1 Routing](DISCRETE_5_1_ROUTING.md).
+`hook/audio/upmix_level.c` reloads `/tmp/carplay_settings` at initialization and session/stream boundaries. Level changes are applied by the audio render paths; they do not directly mutate a worker's engine from the bus thread. Once the Off fade finishes, the renderer skips scene and mask computation and preserves its dry-path latency, with output `L,R,0,0,0,0`.
 
-The shipped startup advertises `[65,23]` on type 103: primary APAC 5.1 because `AUDIO_SPATIAL_ATMOS=0` (`deploy/smartphone_integrator/carplay_startup.sh:84`), plus AAC-LC stereo via `SPATIAL_103_EXTRA_INDEX=23` (`carplay_startup.sh:125`).
+The persisted fields and command payloads are documented in [Hook to Java Bus](../reference/HOOK_TO_JAVA_BUS.md). The owner's menu route is in the [README settings](../../README.md#mmi-settings).
 
-Stereo on the realtime stream is upmixed too. With `AUDIO_REALTIME_UPMIX=on` (`carplay_startup.sh:119`) the same scene renderer runs on type-100 media PCM — Spotify and every app without type 103 — with its own engine state and its own mask worker (`spa_rt_upmix_start()` in `hook/audio/audio_hook.c`). It falls back to plain L/R while a phone, Siri or alert stream is tracked or while type 103 owns the rail (`hook/audio/media_route.h:158`).
+## 🔊 What SCENE renders
 
-## 🔧 Where upmix vs discrete kicks in
+The engine uses a 1024-sample STFT with a 256-sample hop. It separates coherent off-centre places from diffuse content, transfers eligible content to the rear and keeps protected content in front. The mask net supplies vocals, drum core, bass and other posteriors every 512 frames. It runs on a dedicated worker; a missing or invalid blob leaves the spatial engine available without semantic masking.
 
-After decode, the PCM is classified by codec, channel count and layout (`hook/audio/spatial_downmix.h`):
+| Stage | Current behavior |
+| --- | --- |
+| Front L/R | Retain the input minus transferred content (with constant-power subtraction across mid-eligibility instrument bins), bounded by the calibrated per-band front anchor. On Intense the front also keeps its width: where a bin gives up more of its Side (L − R) than of its Mid (the unmix and the wide pairs do), the Side taken is bounded at `1 − scene_front_side_keep` (0.50, glided on level changes), never under the Mid's own fraction, so a part that leaves whole (a hard-panned place) is not touched. Front Side vs input in 300–4000 Hz with the captures as they are: −9.16 → −7.56 dB on `live6`, −6.94 → −5.92 dB on `session5`, for 0.2 dB of rear. A first version bounded the Side alone and measured 2.8–3.4 dB; part of that was a left-only instrument reappearing inverted in the front R (−105 → −38 dB), which the Mid bound removes |
+| Rear Ls/Rs | Transferred places (full band), wide-pair content and decorrelated side content (the side layer alone is low-passed at 7 kHz on Normal, 12 kHz on Intense) using a causal complementary 0–2.5 ms group-delay phase walk above 550 Hz (rear pre-echo 2–5 ms before centred / wide hits: −37.9 / −30.6 dB on Normal, −35.9 / −20.7 dB on Intense); `bleed_cancel` (0.15) runs after `centre_vocal` on the post-centre front L/R (opposing the J525 Bank 1 −3 dB front-to-surround feed `[model]`) so centred vocals in C do not inject anti-phase bleed into Ls/Rs (`corr(rear, C)` in 300–4000 Hz: −0.27..−0.30 → −0.08 on Normal, −0.24..−0.25 → −0.07 on Intense); on Intense, `place_commit` (`scene_place_commit=1.0`, glided on level changes, `0` on Normal) commits admitted off-centre places and off-centre semantic instrument bins past the modeled +10 dB rear precedence threshold against the ~5.2 ms earlier front doors (`[model]`) while tapering coherent centred (`psi -> 1`) instrument leakage, and the ambient/air layer is decoupled from the front anchor; no added dry rear delay |
+| Center | The centred lead vocal: the part of the front that the mask net calls lead vocal, that is centred and in ~200 Hz–6 kHz moves from L/R to C with its power kept (silent without the mask net), and exports its 43 ms power-weighted 220–6000 Hz vocal posterior (`voc_band`); discrete APAC center is preserved. Round 5 checked the move against the static A-path amplifier model (`[model]`, live car J525 state unverified) and found no modeled front-stage loss: in Bank 1 `[model]`, J525 derives its centre bus from L + R at −8 dB **plus** C at −3 dB (`0.3981(L+R) + 0.7079 C`), so a phantom-centred voice already drives the centre circuits (0.796·M) and the moved C drives the same bus slightly harder (0.708·√2·M ≈ 1.001·M at the full share w = 1), while the −6 dB C spill into the door circuits (0.5012 `[model]`) limits what the doors lose to −1.0 dB `[model]`. Per third-octave 200 Hz–6 kHz through the static A-path model `[model]`, front-stage electrical power moved-vs-phantom is +0.2 to +2.8 dB at w ≤ 0.75 and −0.9 to +1.5 dB at w = 1; the ~10–14 dB centre-mid dip at 0.76–1.04 kHz (four peaking cuts in `cfg10`'s packed output EQ: −12 dB @ 860 Hz, −6 dB @ 900 Hz, −5 dB @ 760 Hz, −4 dB @ 1040 Hz `[model]`) sits on the phantom path too, and at w = 1 the moved voice's modeled 0.8–1 kHz dip is at most 0.45 dB deeper than phantom (−1.59 vs −1.14 dB at 822 Hz `[model]`). The audit gates this as `spk zone` `[model]` (front + centre circuits together, see Corpus audit). **The section gate on the move** (`centre_vocal`, GUITAR round; `scene_centre_gate`, default on, `AUDIO_SCENE_CENTRE_GATE` in the car / `--gate 0` in the renderer): the net's teachers put distorted-guitar body into their vocal stems, so on a centred guitar wall every posterior inflates and "other" outweighs "vocals" per bin, and no per-bin rule separates the wall from a real voice (measured: posteriors, psi, modulation rate, stability all overlap). The gate decides per section instead, on two band-level signals over the same 220–6000 Hz window `voc_band` uses — the voc-minus-other contrast and the ownership sum of all four posteriors — smoothed at 1 s and seeded from the first control: the move shuts (latch after 3 s of `dif < −0.15 AND sum > 1.35`, reopen after 3 s of `dif > +0.05`, amount faded over 1.5 s, a third factor on `w` next to `centre_scale`) and the wall stays whole in the door midranges; a provider without the new rows keeps the sum under the threshold, so the gate is inert and the engine is sample-identical. Its steady states are full and off — when shut, bus 2 sees the phantom voice (`0.81 M`), never the partial move the centre trim identified as its worst case. Corpus (rendered, both levels, mastered and −16 dBFS RMS input — the latch is level-invariant): shut share 97 % on r01 and 75 % on r02 with at most 1.8 shut transitions/min (nothing over the 4/min flicker bar); 0 % on nine songs (m02 m03 m04 m11 m13 m14 m16 m17 m21), whose renders are byte-identical to the tree before the gate; a synthetic wall/voice pair is pinned in `tests/stereo_upmix_test.c`. Not listened to in the car yet |
+| LFE | Assist to the amplifier's own L/R sub feed (`[model]`): a 65 Hz LR4 low-pass run on the input 350 frames ahead of the front (inside the scene latency), so it stays within 7° of the modeled J525 sub feed from 30 to 80 Hz `[model]`; a 42–66 Hz front-woofer relief of −2.4 dB at 50–54 Hz (−1.9 dB at 63 Hz, under 0.6 dB above 100 Hz), matched to the modeled sub's 33.6–63.4 Hz passband `[model]` so what leaves the doors is what the sub model plays; anti-phase bass correlation recovery, bass/drum mask steering and paired front headroom |
+| Rear dynamics | One gain on Ls/Rs from the input envelope, read 3 ms ahead of the output: a swell of up to ±2 dB (on Intense it only opens: the rear does not close in a quiet passage) that follows the track's 3 s energy against its 30 s energy (half the level change, restarted on a track change); on Normal the rear held back by up to 1.9 dB while an onset lasts (10–40 ms), so the front arrives first; up to +2.5 dB while the input decays, for the reverberation between phrases, gated off across −80 to −70 dBFS (5 ms input power) so silent lead-ins do not boost pre-echo before an attack (Normal 300–4000 Hz rear level change: −0.04 dB). The LFE gets up to +3 dB on a low transient that the mask net calls drums. The depth follows the UpMix level: Intense runs the swell, tail and LFE figures above and no onset hold (the rear keeps its own attacks), Normal half of the swell, tail and LFE figures, and it glides with a level change; `scene_dynamics` (0–1, default 1) scales both, 0 is the static scene |
+| Rear floor | Intense, in `stereo_upmix.c` (`spa_upmix_rear_floor`, after `scene_engine_process` and rear dynamics, before SoundCheck gain and the cabin guard), active when `scene_rear_floor_db > 0` (default 10, 0 = off at zero cost; set via `AUDIO_UPMIX_REAR_FLOOR_DB` in the car or `--rear-floor-db` in `scene_render_hook`, glided on level changes) and `centre_on` has an active vocal row. Band-limits `L, R, C, Ls, Rs` to 220–6000 Hz (220 Hz LR4 high-pass + 6 kHz BW2 low-pass), cancels residual lead vocal from `L/R` and suppresses diffuse supply when `voc_band` rises above the 0.50 neutral prior, delays `Ls` by 12.23 ms + two Schroeder all-passes (`113, +0.60`; `251, −0.55`) and polarity-inverted `Rs` by 14.98 ms + distinct Schroeder all-passes (`149, −0.60`; `307, +0.55`), tracks 100 ms front (`L+R+C`) vs rear (`Ls+Rs`) power with a midband + vocal-free supply gate (`GMAX = 1.0`, 40 ms attack / 300 ms release), and yields smoothly to `_guard_reduction` plus per-sample modeled J525 rear-circuit (`[model]`) and pure `Ls/Rs` channel-rail headroom (scaled by per-frame programme gain). Measured with the captures as they are, per 400 ms block in 300–4000 Hz, stereo blocks only (input Side/Total ≥ −20 dB): the floor acts in 12–33 % of them; blocks with the rear more than 12 dB under the front go from 2 % / 6 % / 24 % (`live6` / `session5` / `excerpt_20s_stereo`) to 0 %, the weakest tenth of `excerpt_20s_stereo` rises from −18.4 to −8.0 dB, the median moves by 0.1–0.5 dB; `corr(rear, C)` stays at −0.07, the front is unchanged to the sample. In mono speech blocks (half of `live6` and `session5`) the rear rises from −24 to about −19 dB. The fill correlates up to 0.4 with the front at its own delay, so on very dry hits it may be heard as a short echo behind: that is the thing to listen for. Not listened to in the car yet |
+| Cabin guard | Bounds the synthesized output against modeled J525 speaker-circuit limits `[model]` after `C4B4F` crossovers/voicing and `C4ED3` limiter thresholds (`kInputMatrix` `[model]`: `0.836 L/R + 0.527 C` front mid/A-pillar, `0.404(L+R) + 0.718 C` centre mid, `1.000 LFE`, `0.475 L/R + 1.339 Ls/Rs` rear doors, `0.319 L/R + 1.268 Ls/Rs` C-pillar surrounds; the earlier raw `C4AED` input-mixer bound treated the rear buses as 6–9 dB hotter than the modeled speaker circuits `[model]`). First, excess `C` spills into phantom `L/R` on both `bus0/1` and `bus2` (`held[2]`, up to `0.40`, trimming modeled `cfg10` centre-mid peak by ~0.6 dB on loud masters `[model]`); next, `LFE` and the modeled `< 65 Hz` subwoofer excursion (`|0.3981(L_<65 + R_<65) + 1.4125 LFE| <= 0.985 FS` `[model]`, reusing the 65 Hz LR4 low-passed `L+R` from `spa_upmix_lfe_normalized()` so broadband midband content never starves sub bass) are bounded; then `Ls/Rs` absorb both modeled rear-circuit overloads (`kCabinRearShare = 1`) and their own pure MOST channel rail (`|Ls|, |Rs| <= 0.985 FS`) inside `held[1]` so anti-phase rear peaks never reach the front; finally the linked whole-frame stage (`held[0]`) takes only front/sub overflow and records bus 2's own required share in `held[3]`. Reductions smooth with ~150 ms release (23-song loud corpus `[model]`: linked `held[0]` median duty `17.9 %` / `29.1 %`, `p95` `0.34` / `0.44 dB`; rear-only `held[1]` median duty `14.7 %` / `52.6 %`, `p95` `1.32` / `2.35 dB`; `duckF p5` worst `−0.5` / `−0.9 dB`) |
+| Rear trim | The guard's reduction (`held[0]` linked and `held[1]` rear, held) is fed back once per period as a scale on every transfer and on the ambient layer of the engine (`tx_scale`): down in 0.3 s by what the guard takes beyond `SPA_UPMIX_TRIM_ALLOW` (`0.30`, ~3 dB at the peaks), back in 3 s, never under 0.1; exactly 1 while the guard is idle. Why: when the scene asks more of the modeled rear circuits `[model]` than they can carry, turning `Ls/Rs` down alone lost what had left the front; scaling `tx_scale` keeps that energy in front `L/R`. With the modeled rear-door bound (`0.475 L + 1.339 Ls` `[model]`, pure `Ls/Rs <= 0.736 FS`), `tx_scale` stays at `1.000` across all 23 normalised songs and at `0.00` / `0.01 dB` `p50` (`0.01` / `0.23 dB` `p95`) on loud Normal / Intense `[model]`: loud PCM `r-f` median is `−6.4` / `−3.1 dB` while all 23 songs pass every front/top/total invariant |
+| Centre trim | What modeled centre bus 2 (`0.404 (L+R) + 0.718 C` `[model]`) itself asks of the guard's linked stage (`held[3]`) is fed back once per period as `centre_scale` in `centre_vocal`: once `held[3]` exceeds `SPA_UPMIX_CTRIM_ALLOW` (`0.05`) the scale walks down to `0` in `0.3 s` so the voice plays phantom, stays at `0` while `_centre_quiet < SPA_UPMIX_CTRIM_QUIET_S` (`10 s`), and ramps back in `3 s` after `10 s` in which the linked stage was idle (`held[0] == 0` and `held[3] == 0`; either one resets the timer). Bus 2's own silence is not enough: a phantom voice cannot bind it, so on a loud master the voice stays phantom. A full yield, not a partial park: in the J525 model `[model]` a partial move drives bus 2 harder than either end (`0.81 M` phantom, `1.02 M` moved, `1.30 M` at `w = 0.4`). The move keeps power at every scale. Idle guard = scale `1.000`, so normalised material is sample-identical. `[model]`: on the 23-song loud corpus, linked `p95` depth is `0.31 dB` (Normal) / `0.43 dB` (Intense) |
+| The top stays in front | Two asymmetric ceilings, matched to the speaker reference ([Speaker Reference](SPEAKER_REFERENCE.md)) and static amplifier model (`[model]`, 23-song corpus at mastered and −16 dBFS RMS levels). The centre takes the voice only up to 4–6 kHz (`SCENE_CENTRE_TOP_LO/HI` in `centre_vocal`): the net calls centred sibilants, hats and cymbals "voice", and the modeled `R219` centre tweeter path is 11–15 dB weaker than the front tweeters across 5–8 kHz `[model]`. Subtractive rear transfers taper across 6–10 kHz (`tx_top`, set by `stereo_upmix.c`): nothing leaves the front above 10 kHz (the rear keeps 10–16 kHz from the `air` copy), while below 6–10 kHz transferred instruments keep their upper-mid/treble attack on the forward-aimed `R14/R16` rear-door tweeters (`cfg08/09`, which carry 94.5 % of 5–10 kHz rear amplifier output power in the static A-path model `[model]`, while the tweeterless C-pillar `R209/R210` roll off above ~4 kHz). Front L/R in 6–16 kHz against the song, worst song across 23 tracks: −1.1 dB on Normal, −2.0 dB (loud) / −2.4 dB (norm) on Intense |
+| Corpus audit | `tools/stereo-upmix-render/upmix_corpus_audit.py RENDERER DIR` renders every WAV of a folder at both levels, as mastered and normalised (23 songs / 92 rows on the audit corpus), and checks per song: the front stage (L, R, C) in 250–3000 Hz not more than 3 dB under the song (5.5 on Intense, its anchor), front L/R in 6–16 kHz not more than 3 dB under, all speakers together in 300–6000 Hz not more than 1.5 dB under, the guard's ducking of the front not over 1 dB in its worst 5 % (2 dB on a master hotter than −16 dBFS RMS), plus report columns `r-f` (300–4000 Hz) and `r-f 2-6k` (2000–6000 Hz). On `HEAD` (`37648ed3`) the corpus broke invariants on 14–22 songs per case; the working tree flags `0` across all 92 rows. The same renders are also judged **in the static amplifier/speaker model** (`amp_at_speakers.py`, `[model]` — live car J525 state unverified): ON and OFF are pushed through `AmpChain`'s static A path (profile 0 / bank 1, B = 0, C4D17 identity — the 3D pair is unfed under that hypothesis `[model]`) and compared per band (40–16 kHz in 8 bands) using per-circuit able bands from [Speaker Reference](SPEAKER_REFERENCE.md). Gated (`[model]`): `spk front` per band not more than 3 dB under OFF (5.5 on Intense), `spk zone` per band (front + centre circuits together) at the same anchor, and `spk total` per band not more than 3 dB under; centre/rear/sub and `cshare` are report-only. All 23 songs pass every PCM and `[model]` speaker invariant (`0` flags across 92 rows: worst `spk front` −2.3 dB Normal / −4.8 dB Intense `[model]`, worst `spk total` −0.9 dB Normal / −1.2 dB Intense `[model]`). `upmix_dynamics.py` (with `scene_render_hook --guard-trace` recording per-768-frame guard and trim traces) gates time-domain chorus-vs-verse (`cvF`, `cvT`, and `[model]` `cvS` not below −1.5 dB on Normal / −2.5 dB on Intense), 1 s crest factor (`crF`, `crT` not below −1.5 dB) and onset attack contrast (`atF`, `atT` not below −2.0 dB): across all 23 songs, `cvF`/`cvT`/`cvS` medians sit at `0.0` to `−0.4 dB` (worst `cvS` `−1.6 dB` `[model]`), crest never falls (`crF` `+0.8..+1.7 dB`, `crT` `+4.4..+5.0 dB`), and attacks stay within `−0.3 dB` median; on normalised input the guard is completely idle (`0.0 %` duty across all 46 normalised rows) |
+| Placement test bed | `tools/stereo-upmix-render/upmix_placement_testbed.py` (self-test `test_upmix_placement_testbed.py`) renders two synthetic band scenes and two recombined corpus-excerpt mixes with sample-exact stems through `scene_render_hook --vehicle on` with `scene_masknet_c.bin`, estimates per-stem front/rear routing via overlapping-block per-bin complex least-squares projection (mean unexplained residual 2.1–2.4 %) cross-checked by owned-cell power (`own_rear`) and `amp_at_speakers.py` (`[model]`). On Intense, `scene_place_commit=1.0` raises panned instruments' rear share from `0.504` to `0.597` (`own_rear` `0.493 → 0.600`, `spk_rear` `0.729 → 0.770` `[model]`), raises the +10 dB "clearly behind" attack share from `25.3 %` to `40.6 %` on J525 rear-door buses (`[model]`) and from `14.1 %` to `28.5 %` at speaker circuits (`[model]`), lowers protected vocal/drum/bass rear share from `0.101` (max `0.309`) to `0.076` (max `0.198`), keeps verse `r-f` at `−4.4 dB` (vs `−4.9 dB`) without gating chatter (53 ms rear-share std `0.140 → 0.148`), and leaves Normal sample-exact |
+| Mask-net level | The net's two log-power features are scaled to a running input peak of 1.0 (10 s hold, at most +24 dB), so the scene does not depend on how loud the master is |
 
-```mermaid
-flowchart TB
-  accTitle: Decode and classification branch
-  accDescr: Decoded PCM is classified; APAC 5.1 is reordered onto the discrete path while stereo goes to the scene upmix.
-  apap_frame["APAP frame and cookie"]
-  aac_decode["AAC-LC 23 via Cinemo"]
-  apac_decode["APAC 65 via libcarplay_apac"]
-  classify_pcm["classify codec and layout"]
-  reorder_51["reorder to Apple order"]
-  stereo_upmix["stereo to the scene upmix"]
-  discrete_path["discrete path bypasses upmix"]
-  apap_frame --> aac_decode --> classify_pcm
-  apap_frame --> apac_decode --> classify_pcm
-  classify_pcm -->|5.1| reorder_51 --> discrete_path
-  classify_pcm -->|stereo| stereo_upmix
-  classDef primary fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
-  classDef success fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-  class reorder_51,discrete_path success
-  class stereo_upmix primary
+The fixed runtime calibration includes `alpha=0.7`, `inst_alpha=0.9`, `inst_gamma=1`, `inst_gamma_lo=1.5` below 700 Hz, `duck_depth=0.25`, `sigma_min=0.08`, `bleed_cancel=0.15`, `wide_pair_alpha=0.35` and `kCabinRearShare=1`. The front anchor is 1.5 dB for Normal (`scene_front_side_keep=0`, `place_commit=0`) and 4.5 dB for Intense (`scene_front_side_keep=0.50`, `amb_uncold=1`, `scene_place_commit=1.0`); `scene_rear_floor_db` defaults to `10` (overridden by `AUDIO_UPMIX_REAR_FLOOR_DB`); LFE gain is 11585 in Q15. These are **compiled parameters** (apart from the optional `AUDIO_UPMIX_REAR_FLOOR_DB` override). See `spa_stereo_upmix_config_set_vehicle_scene()` and `spa_upmix_apply_level()` in [stereo_upmix.c](../../hook/audio/stereo_upmix.c). An offline render with `scene_render_hook` plays this calibration and the LFE assist only with `--vehicle on`; without it the tool runs the bare algorithm.
+
+<a id="front-anchor"></a>
+<a id="-the-shipped-calibration"></a>
+
+### Calibration reference
+
+The values above are the compiled runtime calibration. The [scene algorithm](UPMIX_SCENE_ALGORITHM_2026-10-08.md) provides the mathematical derivation; use [audio_hook.c](../../hook/audio/audio_hook.c) and [stereo_upmix.c](../../hook/audio/stereo_upmix.c) for the selected implementation.
+
+## ⚙️ Startup configuration
+
+All runtime audio flags live in the single shared configuration file `/mnt/app/root/hooks/carplay.env` ([carplay.env](../../deploy/smartphone_integrator/carplay.env)), sourced by the static startup scripts. The installer (`gate_audio` in [custom.sh](../../install_MoreIncredibleBash/mod/custom.sh)) writes a single hardware profile line, `AUDIO_AMP_MODE`, from which `carplay.env` derives the hook exports:
+
+```sh
+# Written by installer gate_audio: stock | internal | external | external_512
+export AUDIO_AMP_MODE=external      # or external_512 on J525 5.1.2 systems
+
+# Derived automatically in carplay.env:
+#   external     -> AUDIO_DEVA_PATCHED=1, AUDIO_EXTERNAL_AMP=1, AUDIO_SPATIAL=1,
+#                   AUDIO_SPATIAL_ATMOS=0, AUDIO_SPATIAL_ATMOS_MODE=downmix, AUDIO_UPMIX_PROFILE=stock_51
+#   external_512 -> AUDIO_DEVA_PATCHED=1, AUDIO_EXTERNAL_AMP=1, AUDIO_SPATIAL=1,
+#                   AUDIO_SPATIAL_ATMOS=1, AUDIO_SPATIAL_ATMOS_MODE=passthrough, AUDIO_UPMIX_PROFILE=clear_512
+export AUDIO_SCENE_MASK_BLOB="$H/scene_masknet_v2.bin"
+export AUDIO_SCENE_VOC_BLOB="$H/scene_masknet_v2.bin"
+export AUDIO_SPATIAL_CODEC_LIB="$H/libcarplay_apac.so"
 ```
 
-iOS may alternate AAC-LC ↔ APAC inside one session; the cookie authority makes the switch seamless. iOS never sends ordinary stereo as APAC 5.1, so normal music decodes as stereo and is upmixed on our side. The 5.1 case is `[car]` end to end.
+All supported external amplifier families use the six-channel `external` route (**B&O and Bose are confirmed**); B&O J525 amplifiers upgraded with [amp_upgrade_SWUP](../../amp_upgrade_SWUP/README.txt) automatically select `external_512` (eight-channel discrete 5.1.2 + `clear_512` UpMix calibration). Internal amplifiers stay on `internal` (stock stereo music). See [amplifier compatibility](ODIS_AMP_MAPPING.md#external-amplifier-support).
 
-Decoded 5.1.2 (index 66) is accepted only when SETUP itself negotiated 66, which the shipped config never advertises; otherwise the decoder is rejected as `unsupported-layout` because the native PCM8 order is unmeasured.
+`AUDIO_SCENE_MASK_BLOB` and `AUDIO_SCENE_VOC_BLOB` select the unified scene model file. Use MMI for bypass and level; the scene calibration is compiled into the runtime. Diagnostic buffering controls are a separate interface; see [Buffered Audio Path](BUFFERED_AUDIO_PATH.md).
 
-## 📊 The scene renderer
+The blob is `SCNSPLT2`, 348,684 bytes (embedding the 32,544-byte `SMSKNET1` trunk at offset 36 for `stock_51` and the `clear_512` trunk/gate). [settings.json](../../models/scene-masknet-v2/settings.json) and [check_model_settings.py](../../scripts/check_model_settings.py) check its startup exports; they do not expose the compiled calibration as user settings. Startup edits and a replaced hook take effect at the next CarPlay child start. Use MMI settings for live level changes.
 
-The renderer is **structural, not a classifier**: per STFT cell it decides from the two-channel statistics what is a coherent off-centre source and what is room, and moves whole places behind the listener; the only learned part is the mask net, which says which cells may move as instruments and which must stay protected. Every stage lives in `hook/audio/scene_engine.c` (frame and block driver), `scene_engine_math.c` (helpers, tables, the 1024-point real FFT), `scene_clusters.c` (the stage clusters), `scene_mask.c` (the net) and `scene_mask_worker.c` (its thread); `hook/audio/stereo_upmix.c` wraps them with the OFF bypass, the int16 conversion, the LFE V2 assist and the cabin guard. Spec sections 14 and 18 of [the algorithm note](UPMIX_SCENE_ALGORITHM_2026-10-08.md) record every design change the implementation forced and the port's numbers.
+<a id="output-order"></a>
 
-One frame: a sine-windowed **1024-sample STFT at hop 256** (ERB-pooled groups for the pooled statistics); per bin the 2×2 covariance of L and R, tracked with three time constants (8 ms for the fast pan gate, 43 ms for the Wiener scalar and the clustering, 300 ms for the direction of the residual), is decomposed into a coherent primary with a pan and an orthogonal residual; the centre-removed pan of the primary feeds the **stage clusters** (at most three admitted places with dwell, 2 s release, shadow rejection, merges and a song memory); for every admitted place each bin is unmixed exactly against the centre (`[L; R] = [a; b]·s + [1; 1]/√2·m`, so a centred source stays in front sample-exactly) and the fraction `alpha` of the place is transferred to the rear at its own pan and subtracted from the front at the same pan; the residual becomes the side layer, decorrelated between Ls and Rs by a static per-bin phase table and low-passed at 7 kHz, with the air copy ramping in at 2.0–2.5 kHz; the **mask net c** posteriors (one row per 512 input frames) set the instrument transfer (`inst_alpha`, `inst_gamma`) and duck the spatial transfer and the side layer by the protect mask (`duck_depth`); the engine writes `L R 0 0 Ls Rs`; `stereo_upmix.c` then converts to int16, adds the LFE V2 assist from the front and runs the cabin guard.
+## 🔊 SoundCheck and output order
 
-```mermaid
-flowchart TB
-  accTitle: Scene renderer signal flow
-  accDescr: The 1024-by-256 STFT feeds a per-bin two-by-two decomposition, the stage clusters with song memory, the exact unmix and transfer, the side layer with air and the mask net semantic stage, producing six channels that pass LFE V2 and the cabin guard.
-  stereo_in["stereo S16, any call size up to 1024"]
-  stft["STFT 1024 / 256, sine window"]
-  decompose["per-bin 2x2 eigen decomposition<br/>primary with pan + residual"]
-  clusters["stage clusters with song memory<br/>at most 3 places, dwell and release"]
-  unmix["exact unmix against the centre<br/>transfer alpha of each place"]
-  side["side layer + air<br/>static phase table, 7 kHz low-pass"]
-  mask_net["mask net c every 512 frames<br/>eligibility / protect, duck"]
-  six_out["L R 0 LFE Ls Rs"]
-  lfe_v2["LFE V2 assist from the front"]
-  guard["S16 cabin guard"]
-  stereo_in --> stft --> decompose --> clusters --> unmix --> six_out
-  decompose --> side --> six_out
-  stereo_in --> mask_net --> unmix
-  mask_net --> side
-  six_out --> lfe_v2 --> guard
-  classDef primary fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
-  classDef success fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-  classDef neutral fill:#f3f4f6,stroke:#6b7280,stroke-width:2px,color:#1f2937
-  class stereo_in,guard primary
-  class clusters,unmix,side success
-  class mask_net neutral
-```
-
-### Knobs
-
-Read once per `dio_manager` start (a change applies at the next HU boot of the CarPlay child); a value outside its range is refused with an `audio config: invalid …` line and the default used (`spa_audio_config_init_once()` in `hook/audio/audio_hook.c`, the `SPA_AUDIO_SCENE_*_ENV` block of `hook/audio/audio_hook.h`). The hook reads nine tuning knobs plus the blob path; the startup exports eight of them (not `AUDIO_SCENE_SIGMA_MIN`) and the blob. The scene values in the startup block are the engine defaults of variant J, spelled out so the running configuration can be read from the file.
-
-| Knob | Shipped (`carplay_startup.sh`) | Default | Range | What it is |
-|---|---|---|---|---|
-| `AUDIO_STEREO_UPMIX` | `on` (`:86`) | off | on, off | on = the scene renderer; off = the exact `L,R,0,0,0,0` bypass, which always wins |
-| `AUDIO_REALTIME_UPMIX` | `on` (`:119`) | off | on, off | the same renderer on the stock type-100 media stream, own state and own mask worker |
-| `AUDIO_STEREO_LFE` | `assist` (`:87`) | off | off, assist | Cabin-Aware LFE V2 |
-| `AUDIO_STEREO_LFE_GAIN` | `0` (`:89`) | 0 | −24..+12 dB re 4096 | assist level; not the whole subwoofer feed (the corrected BANK1 also feeds the sub from L/R/C/Ls/Rs) |
-| `AUDIO_SCENE_MASK_BLOB` | `$H/scene_masknet_c.bin` (`:104`) | unset | path | the fine mask net c weights (`SMSKNET1`, 32,544 B), run on the scene mask worker; unset = spatial only; set but unreadable or rejected = no upmix (plain stereo), logged once |
-| `AUDIO_SCENE_ALPHA` | `0.7` (`:109`) | 0.7 | 0..1 | spatial relocation fraction of an admitted place |
-| `AUDIO_SCENE_INST_ALPHA` | `0.9` (`:107`) | 0.9 | 0..1 | instrument transfer fraction (needs the blob) |
-| `AUDIO_SCENE_INST_GAMMA` | `1` (`:106`) | 1 | 0.1..4 | eligibility exponent; 1 = full rear (kit letters I/J), 2 = the balanced fallback H |
-| `AUDIO_SCENE_DUCK_DEPTH` | `0.25` (`:108`) | 0.25 | 0..1 | duck of the spatial transfer and the side layer by the protect mask (needs the blob) |
-| `AUDIO_SCENE_REAR_DELAY_MS` | `0` (`:105`) | 0 | −50..50 | 0 = variant J: our rear and the amp's own front bleed meet the rear doors in phase |
-| `AUDIO_SCENE_SIGMA_MIN` | not exported | 0.08 | 0.01..1 | place width floor; 0.15 is the documented second candidate (spec §15) |
-| `AUDIO_SCENE_SIDE_LP_HZ` | `7000` (`:110`) | 7000 | 0 = off, 1000..24000 | side-layer low-pass |
-| `AUDIO_SCENE_BLEED_CANCEL` | `0` (`:111`) | 0 | 0..0.5 | variant K's cancel of the amp's −3 dB front copy in the rear bus (0.355); 0 = J |
-| `AUDIO_SCENE_FRONT_KEEP_DB` | `1` (`:115`) | 0 (off) | 0 = off, 0.5..12 (0..0.5 refused) | front anchor: the most every transfer together may take from the front over ~1 s (below) |
-
-What the renderer no longer has: `AUDIO_STEREO_SURROUND`, `FRONT_BASS_DB`, `FRONT_TREBLE_DB`, `REAR_BODY_DB`, `REAR_AIR_DB`, `FRONT_RETENTION` and every `AUDIO_HSSR_*` knob left with the Universal backend; the fronts and rears leave at the engine's own levels (unity scale, as the car kit renders) and only the LFE assist, the SoundCheck gain and the cabin guard apply on top (`hook/audio/stereo_upmix.h:70-77`).
-
-### Front anchor
-
-A sparse mix made only of wide parts (two guitars at the edges and their room, no vocal, bass or drums for the mask to protect) used to go almost whole to the rear: the mask lets every cell go, each transfer is subtracted from the front, and nothing bounded the total. Measured through the hook renderer at the Aggressive level: the intro of a sparse wide song lost 2.8 dB of front with the rear only 3 dB under it; a wide-guitar rock song lost up to 9.8 dB with the rear up to 6.8 dB over the front; dense mixes lose under 1 dB. `[sim]`
-
-`front_keep_db` bounds it (`hook/audio/scene_engine.c`, `front_anchor()`; the same in `scene_upmix.py`). Per frame the engine sums, with a 1 s EMA, the input energy `Ex`, the front subtraction at full transfer `S` (`sub / cold_gain`) as `Es`, and their cross term `Rxs`; the front at anchor gain `a` keeps `Ex − 2a·Rxs + a²·Es`, so the largest `a` that keeps `10^(−keep/10)·Ex` is the smaller root of a quadratic: no feedback through the measurement, nothing to hunt. The gain follows that bound down in 0.3 s and back in 2 s and multiplies `cold_gain`, so every transfer and the ambient layer shrink together and the scene keeps its shape. At 1 dB (shipped): the sparse intro keeps the rear 5.4 dB under the front instead of 3.2, the wide-guitar song 5.6 dB under instead of 0.7, dense mixes are unchanged to 0.1 dB; a centred vocal renders bit-identically with it on (`test_scene_upmix.py` check 14). C against the reference: the anchor gain per frame within 3·10⁻⁷ and the output at −129 dB on the port fixture `stream_anchor.npz` (`port/test_engine.py`), and −74.5 dB through the backend with the net's rows at `--front-keep-db 1` (`port/test_hook_render.py`). `[sim]` Not yet heard in the car.
-
-### MMI level
-
-**Sound → Sound effects → CarPlay UpMix** is a row added to the stock screen (`java_patch/com/luka/carplay/tone/UpmixToneUi.java`, wired by the replaced tone `Activator`; any failure there falls back to the stock bank and screen, so the worst case is no row). It takes its texts from the tone string table, where the installer puts them at the fixed slots 1000..1005, past the stock 897 (luka-collection writes only the Car table, so no clash) (`deploy/lang/upmix_lang.py` with our `ldzip.py`, run by M.I.B.'s micropython; translated for every Sound-table locale of the US, EU and CN trains, Off in each locale's own stock word, written only for the locales the unit's zip has; a slot holding someone else's text is never overwritten); the jar carries no copy, so empty labels mean the install step failed. Java owns the level (`com/luka/carplay/core/UpmixSetting.java`): it is stored in the stock HMI persistence (`IStorageAccess`, the Sound app's namespace 1009, key 1000) and flushed on every write through the shared `FlushValuesDict.register()` (the stock flush list plus a register API; every mod that needs an immediate flush ships the same class, luka-collection included, so jar order no longer matters). At HMI boot, which comes before `dio_manager`, Java writes the level to `/tmp/carplay_upmix_level`; the hook reads it at init and again at every stream start (`spa_upmix_level_reload`, so a hook that came up first still catches up), and a choice in the row arrives live as `CMD_UPMIX`. Both scene instances take the level on their own thread at init and on every period (`spa_stereo_upmix_set_level`). **[code]**
-
-In the car: the row, its texts and live switching confirmed on 2026-10-13 with a hand-patched `lang_data.zip`, and on 2026-10-14 with the texts written by the installer itself (owner). `[car]`
-
-| Level | `alpha` | `inst_alpha` | `duck_depth` | `side_lp_hz` |
-|---|---|---|---|---|
-| Off | bypass: `L, R, 0, 0, 0, 0`, still 1024 frames late | | | |
-| Moderate | 0.5 | 0.7 | 0.35 | 7000 |
-| Normal (default) | the `AUDIO_SCENE_*` knobs above | | | |
-| Full | 0.9 | 1.0 | 0.15 | 11000 |
-| Aggressive | 1.0 | 1.0 | 0.10 | 12000 |
-
-Every change takes 300 ms: to and from Off an ease in/out crossfade between the scene and the plain stereo (the engine keeps running under Off, so it comes back warm), between the other levels a linear glide of the four knobs together; a new stream starts at its level directly. The rear delay never changes with the level. Full was chosen from a 2026-10-13 simulation through the hook renderer and the J525 electronic model (`tools/soundamp-virtual-cabin/amp_dsp_chain.py`): in the rear doors our rear rises above the amp's own front copy by +1.8 dB above 7 kHz (4.7 → 6.5 dB) with the vocal still about 9 dB under the front. Not yet heard in the car. **[sim]**
-
-### The mask worker and its timing
-
-The net costs 1.37 M ARMv7 instructions per 512-frame control on the QEMU bench (`models/scene-masknet-c/manifest.json`), so it runs on the **scene mask worker** (`hook/audio/scene_mask_worker.c`, SCHED_RR priority 17, started per SETUP on the type-103 path and kept across re-params on the realtime path; `spa_scene_mask_worker_attach()` in `audio_hook.c`): two job slots of 512 frames, two result slots, generation and sequence numbers, stale results dropped. The audio thread pays only the hand-off (about 1.1 k instructions per 768-frame period on the bench) and installs the newest finished row at every 512-frame control boundary (256, 768, 1280 … pushed frames, `hook/audio/stereo_upmix.h:44-57`), so a row applies **one control (10.7 ms) after** the reference's own timing, one more per control the net needs beyond its period — the engine's slow instrument attack absorbs that; the net primes on its first two controls, so rows start at the fourth boundary. A control that arrives while both slots are full is refused, never waited for: the engine keeps its last row and the net's 2048-sample history gets a 512-frame splice. The count is `skipped=N` in the stop line below; 0 is the only healthy value. The net never runs on the audio thread: the upmix is whole or absent, so a worker thread that cannot start leaves that path on plain stereo (fail-closed table below). The host tools (`scene_render_hook --mask-blob`) run the same worker without a thread, stepped inside each submit, so their renders carry the unit's timing while its worker keeps up.
-
-### Latency
-
-The engine emits a sample only once its 1024-sample analysis frame is complete, so `spa_stereo_upmix_process_s16` primes its output FIFO with 1024 zero frames and every call then emits exactly the frames it was given: output frame *i* is input frame *i − 1024* rendered, **21.3 ms** on both paths (`stereo_upmix.h:35-40`). The retired Universal renderer lagged 512 frames and never reported them (the type-103 SETUP response carried `arrivalToRenderLatencyMs: 0` since the first build, and the car is tuned to that), so OFF still reports 0 and **SCENE reports only the extra 512 frames, 11 ms** (`spa103_upmix_extra_latency_ms()` in `audio_hook.c`). The SETUP is answered before the stream's codec is known (the inline cookie decides, mid-session too), so the 11 goes out on every type-103 SETUP of a SCENE session, native 5.1 included, which plays with 0 (a pure reorder). The realtime type-100 upmix adds its 21.3 ms with no field to report it in. What the phone does with the field is to verify in the car.
-
-### Track-change reset
-
-A new song must not inherit the previous song's places and song memory. On the type-103 path the APAP **transition id** of the stream is sample-exact: a changed id calls `spa_stereo_upmix_scene_track_change` (`spa103_observe_extension_locked()` in `audio_hook.c`). On the realtime path the hook reads the iAP2 **NowPlayingUpdate** (0x5001) persistent identifier on Cinemo's receive thread and sets an atomic flag that stock's audio thread consumes at its next period (`spa_audio_on_message()`, `spa_rt_upmix_period_locked()`). Both reset the engine only — every place fades out, the histogram and the song memory are cleared, the tables are kept because the reset runs inside the realtime callback — while the net's stream carries on (`spa_stereo_upmix_scene_track_change()` in `stereo_upmix.c`, `scene_clusters.h:24`).
-
-### Fail-closed contract
-
-The upmixer never silently picks another renderer `[code]`:
-
-| Condition | Output |
-|---|---|
-| `AUDIO_STEREO_UPMIX=off` | exactly `L,R,0,0,0,0`; every other audio knob ignored |
-| blob unset | spatial only (no instrument transfer, no duck) |
-| blob set but unreadable or rejected | no upmix: plain stereo (type 103 at the OFF bypass, the realtime path not armed: zero rears); `SCENE: mask blob unreadable path=… errno=…; upmix off` or `… rejected … (expected 32544 bytes of SMSKNET1); upmix off`, then `audio upmix 103\|rt: mask blob set but unusable; upmix off` (`spa_scene_mask_blob_init_once()`, `spa_scene_mask_worker_attach()`) |
-| worker thread cannot start | no upmix, as above: `audio upmix 103\|rt: scene mask worker failed to start; upmix off` |
-| upmix init fails on the type-103 path | `buffer103: stereo upmix init failed status=…; exact L/R passthrough retained` (`spa103_render_start()`) |
-| process error at render time | exact L/R widening, one ERROR line (`spa103_render_frame()`) |
-| invalid knob value | `audio config: invalid …`, the default used |
-
-Every reset (prefix FLUSH, pause/rate teardown, cookie or codec change, SETUP replacement, session stop) advances a process-wide generation; the worker drops rows of an older generation (`spa_scene_arm()` in `stereo_upmix.c`). Env values are read once per `dio_manager` process — a change applies at the next start of the CarPlay child, a replaced `.so` too.
-
-## ⚙️ SoundCheck and the output order
-
-Per buffered frame the order is fixed `[code]` (`spa103_render_frame()` in `audio_hook.c`):
+The current buffered type-103 implementation runs end-to-end in float32 before a single final S32 ring quantisation:
 
 ```text
-stereo:    decoded S16 → scene engine + LFE V2 → SoundCheck gain → S16 cabin guard → optional SoundCheck limiter → PCM ring
-APAC 5.1:  decoded S16 → reorder                → SoundCheck gain                    → optional SoundCheck limiter → PCM ring
+decoded float32 → SCENE + mask net on unscaled float32
+                  → per-frame SoundCheck programme gain → float cabin guard
+                  → optional SoundCheck limiter → S32 PCM ring
+
+decoded float32 (APAC 5.1, Spatial on) → discrete 5.1 reorder
+                  → SoundCheck programme gain → optional limiter → S32 PCM ring
 ```
 
-SoundCheck is a **programme** gain kept out of the analysis on purpose: the renderer's statistics and the net's log-power features see the decoded level, not a −9 dB AAC gain. On the upmix path the hook takes the per-frame gains of SoundCheck's ramp (`spa_soundcheck_take_gains()`) and hands them to `spa_stereo_upmix_process_gain_s16()`, which scales each finished frame before the cabin guard, so the guard bounds the J525 buses at the level that is played: a positive gain no longer passes them unchecked, and a negative one no longer costs guard action the attenuated frame never needed. Every other path (reorder, widening, the 5.1.2 fold) applies the gain to its output as before. SETUP carries `soundCheckMediaKind {"1":-16}`; APAP type 103 carries MainLoudnessParameters (TLV 11) and media kind (TLV 12). The gain is `target − p0`, positive gain capped at `−1 − p2`, rounded Pioneer-style `floor(x+0.5)`, bounded −128..+20 dB (`spa_soundcheck_main_gain()` in `soundcheck.c`); first metadata applies immediately, later changes ramp over 20 ms (`soundcheck.c:7`), FLUSH resets history without forcing unity. Observed tuples: AAC `[-6.5,-1,0.96875]` → −9 dB, the retained APAC tuples → +1 dB. The RMS fallback and sample-peak limiter are separate opt-ins, both off in the shipped config. `-16` is the captured protocol value, not a published Apple rule.
+**SoundCheck is confirmed working in vehicle use.**
 
-> 📌 **Checked `[code]`:** `test_scene_gain_before_guard` in `tests/stereo_upmix_test.c` renders a loud wide mix at +6 dB: with the gain after the guard (the order until 2026-10-17) 421 of 8192 frames overload a bus, through `process_gain_s16` none. The SoundCheck limiter stays off. What the guard cannot undo is int16 saturation of a single channel by a positive gain before it (the cap at `−1 − p2` keeps the stereo programme below −1 dBFS); a 2026-09-08 diagnostic proved that a limiter placed after S16 clipping cannot restore channel ratios (`[30000,31000]` at +1 dB → `32767,32767`). No clipped song has been captured.
+On stereo upmix (and APAC 5.1 folded to stereo when Spatial Audio is disabled), `spa_stereo_upmix_process_gain_f32()` feeds unscaled decoded float32 into SCENE and the mask net so spatial statistics and mask-net features remain independent of `MainLoudnessParameters`, then multiplies by the per-frame SoundCheck gain **before** `spa_upmix_cabin_guard()` (`quantize_s16 = 0`) so positive AAC programme gains (`+1..+6 dB`) and over-0-dBFS float peaks are bounded by the guard before `spa_soundcheck_limit_f32()` and `spa103_quantize_f32_to_s32_locked()`. Metadata processing is enabled; RMS fallback and the optional peak limiter are disabled by default. `spa_soundcheck_main_gain()` also caps positive gain using the supplied peak/headroom metadata (`-1 - parameters[2]`). See the buffered render path in [audio_hook.c](../../hook/audio/audio_hook.c) and [soundcheck.c](../../hook/audio/soundcheck.c).
 
-## ⚡ The realtime path in the car
+Realtime media uses its own engine and worker. The [deadline guard](../../hook/audio/rt_upmix_guard.h) allows a 12 ms processing budget, excuses 64 cold periods and disables upmix after four consecutive overruns; a stream gap of at least 500 ms permits rearming. Calls, Siri, alerts and buffered-media ownership prevent realtime music from taking their rail. Voice/announcement gain is separately fixed at +5 dB with a soft knee above −2.5 dBFS; see [Call and Siri Routing](CALL_AND_SIRI_ROUTING.md).
 
-The stock type-100 media stream (Spotify, every app without buffered 103) is upmixed inside stock's own QSA thread: period 768 frames = 16 ms (`SPA_PCM_SINK_PERIOD_FRAMES` in `audio_hook.c`), own engine state and own mask worker, allowed only for realtime periods, 2→6, a tracked media stream and no phone/Siri/alert owner (`media_route.h:158`). The deadline guard (`hook/audio/rt_upmix_guard.h:27-41`): 12 ms budget per period, 4 consecutive overruns disable the upmix (rears silent, fronts untouched), 64 cold periods (~1 s) are excused after every arm or break, revival only after a gap of ≥ 500 ms in the stream.
+## 🧪 Verification and deployment
 
-```mermaid
-stateDiagram-v2
-  accTitle: Realtime upmix guard lifecycle
-  accDescr: A realtime sink arms the guard with sixty-four excused cold periods, judges each period against the 12 ms budget, disables after four consecutive overruns and revives only after a break of at least 500 ms in the stream.
-  [*] --> cold_start: params on a 2 to 6 sink
-  cold_start --> judged: 64 periods excused
-  judged --> judged: period within 12 ms
-  judged --> disabled: 4 consecutive over 12 ms
-  disabled --> cold_start: gap of 500 ms or more
-  judged --> cold_start: gap or DSP reset
-  disabled --> [*]: handle closed
-  judged --> [*]: handle closed
-```
+Use [Scene Backend Deploy](../build-and-deploy/SCENE_BACKEND_DEPLOY.md) for packaging, log inspection and comparison of MMI settings. Check discrete playback separately from stereo synthesis, then exercise pause/resume, reconnect and calls.
 
-**Cost on the QEMU ARMv7 bench** (`tools/stereo-upmix-render/bench/`, [Scene Backend Deploy](../build-and-deploy/SCENE_BACKEND_DEPLOY.md)) `[model]`: the engine 0.31–0.34 M instructions per 256-frame hop (0.98 M per 768-frame period at the shipped flags, spatial only 0.31 M per hop), the net 1.37 M per 512-frame control on the worker, the hand-off 1.1 k per period. The only instructions-to-Krait calibration so far (the Universal runs) scales this to **1.1–1.8 ms of the 16 ms period on the audio thread** against the 12 ms guard, 1.6–2.5 ms per control on the worker. The guard histogram in the `stop` line is the only real number: 19 min of realtime on 2026-10-09 gave a mean of 2.0 ms and a worst of 6.0 ms per 16 ms period, the guard never tripped. The Universal-era car sessions (three of five disabled themselves on the 8 ms build) and its cost work are in [Upmix History and Results](UPMIX_HISTORY_AND_RESULTS_2026-10-09.md).
-
-Deliberately **not** done: triggering on real `deviceUnderruns` (it reaches into the QSA write interposer that once crashed dio_manager — see [Landmines](../LANDMINES.md)), and thread CPU time instead of wall time (`CLOCK_THREAD_CPUTIME_ID` exists on QNX 6.5).
-
-## ✅ What ships
-
-The on-unit file set, staged by `scripts/prepare_install.sh` ([Deploy and Release](../build-and-deploy/DEPLOY_AND_RELEASE.md)):
-
-| Path | File |
-|---|---|
-| Upmix + all interposers | `/mnt/app/root/hooks/libcarplay_hook.so` (1,441,797 B unprotected; 2.1 MB with Universal) |
-| APAC decoder (dlopen'd) | `/mnt/app/root/hooks/libcarplay_apac.so` |
-| Model | `/mnt/app/root/hooks/scene_masknet_c.bin` (32,544 B, sha256 `58cdc72f…`, from `models/scene-masknet-c/`); `hssr_model.bin`, `hssr_guard.bin` and `hssr_mask.bin` are no longer shipped, the uninstaller still removes them from older installs |
-| Startup | `/mnt/app/root/hooks/carplay_startup.sh`, the audio block live at lines 79–125 |
-| Java (needs a unit restart) | `/mnt/app/eso/hmi/lsd/jars/carplay_hook.jar` |
-| Firmware | `/mnt/app/eso/bin/apps/smartphone_integrator` |
-| 6-voice mirror driver | `/mnt/app/armle/lib/dll/deva-ctrl-qc.so` |
-
-The first scene package was `build/install_scene_j_unprotected.zip` (2026-10-09, sha256 `74fbad0a…`; hook `33b6ee9b…`, APAC `1c25799f…` unchanged since 2026-09-22), driven in the car the same day; every public release since `MHI2Q-2026-10-14` carries the scene renderer.
-
-**How to confirm the running config** from `/tmp/carplay_hook.log` at the next phone connect (the log is WARN-only by default, `touch /mnt/app/carplay_verbose` lifts it to INFO):
-
-| Line | Level | Proves | Code |
-|---|---|---|---|
-| `SCENE: mask net ready path=/mnt/app/root/hooks/scene_masknet_c.bin bytes=32544` | WARN | the blob passed size and magic (the worker checks the dimensions when it starts) | `spa_scene_mask_blob_init_once()` |
-| `audio realtime upmix: enabled, scene renderer, mask net loaded, on the worker` | WARN | the realtime policy at start (`unusable (upmix off)` / `none (spatial only)` otherwise) | `audio_init()` |
-| `buffer103: render … stereoUpmix=scene frontGainQ15=31392 sceneMask=worker stereoLfe=assist lfeGainQ15=4096 …` | INFO | the buffered path's configuration (`sceneMask` = `worker`, `none` for no blob, `off` for the bypass) | `spa103_render_start()` |
-| `buffer103: response committed {type:103,…,arrivalToRenderLatencyMs:11,…}` | WARN | the phone was told the renderer's extra 512 frames (every SETUP of a SCENE session) | `spa_setup_buffered_receiver()` |
-| `audio realtime upmix: armed (backend=scene init=0 period=768 frames, scene_mask=worker)` | WARN | the type-100 path armed | `spa_rt_upmix_start()` |
-| `audio upmix 103\|rt: scene mask worker stopped rows=A/B skipped=N stale=… superseded=… resets=…` | WARN | at stream stop: B controls handed to the worker, A finished, N refused because both slots were full | `spa_scene_mask_worker_log_stop()` |
-| `audio realtime upmix: stop periods=… mean_us=… worst_us=… cold_us=… disables=… revivals=… ms_hist=…` | WARN | the real period-time distribution (9 buckets of 1 ms, last = ≥ 8 ms) | `spa_rt_upmix_stop()` |
-| `audio realtime upmix: DISABLED …` / `back after a … ms break` | WARN | guard tripped / revived | `spa_rt_upmix_period_locked()` |
-
-Read `skipped` and `disables` first. If `disables > 0`, check whether the overruns fall in loud passages (our cost) or are scattered (scheduler preemption).
-
-Whether any of this runs depends on `AUDIO_SPATIAL`. Only B&O external-amp cars have a 6-channel route, so the installer reads the amplifier coding (RCC E2P 0xFC) and rewrites the startup line to `AUDIO_SPATIAL=0` (and `AUDIO_SPATIAL_ATMOS=0`) unless it reads `02` (`read_amp()` and `gate_audio()` in `install_MoreIncredibleBash/mod/custom.sh`); the MMI UpMix row is left out on the head unit's own amplifier through the stock `AmplifierListener` (DEVICETYPE 1–3, `java_patch/com/luka/carplay/core/UpmixSetting.java`). The shipped file carries `AUDIO_SPATIAL=1` (`carplay_startup.sh:83`). The gate has not yet run on a car with an internal amp. See [Landmines](../LANDMINES.md).
-
-## ⚠️ The honest gaps
-
-- **One sighted listener, no blind test** — the scene renderer was accepted offline (51 reference checks, the fixture gates, the car kit on headphones), then driven on 2026-10-09 (realtime 19 min: mean 2.0 ms / worst 6.0 ms per 16 ms period, guard never tripped; worker `skipped=1` of 106,490 rows; type 103 `sceneMask=worker`, `drop=0`) and accepted by the owner on 2026-10-10: "sounds good, really good" `[car]`. No level-matched A/B against `AUDIO_STEREO_UPMIX=off` (the owner's on/off check of 2026-10-14 at one volume was sighted and informal), and the blinded car kit was not played; the resume fix `a00959cc` was confirmed on 2026-10-14 (play/pause without a rip, [Scene Backend Deploy](../build-and-deploy/SCENE_BACKEND_DEPLOY.md)). `[open]`
-- **+11 ms reported latency** — the phone sees a changed `arrivalToRenderLatencyMs` for the first time, on native 5.1 too (which adds nothing), while the realtime path's 21.3 ms is never reported; its effect on A/V alignment is unknown. `[open]`
-- **Amp timing is static RE** — the ~5.2 ms by which the rear doors trail the front mid/treble (2035 against 1786 samples on the static path, [J525 Wiring and Speakers](J525_WIRING_AND_SPEAKERS.md)) that variant J relies on and the bleed coefficients behind `AUDIO_SCENE_BLEED_CANCEL` were never measured in the cabin; the one-tone probe of [Upmix Radical Directions](UPMIX_RADICAL_DIRECTIONS_2026-10-07.md) decides J against K. `[model]`
-- **J525 state unreadable** — SSH to the head unit is not a J525 memory transport; `/dev/io-amp` on RCC is the internal TI DSP. Active bank/B/EQ selector are hypotheses in every model number. `[open]`
-- **No blind listening / cabin acoustic evidence** — all tuning is on a conditional electrical model and headphones, never SPL. `[open]`
-- **Known limits of the method** — mixes with no coherent off-centre place (most modern pop) get only the side layer and the net's instrument stage; two coherent sources at one frequency cannot be separated by any two-channel statistic (spec §12, §14). `[model]`
-
-Runtime code: `hook/audio/{scene_engine,scene_engine_math,scene_clusters,scene_mask,scene_mask_worker,stereo_upmix,soundcheck}.{c,h}`, `hook/audio/scene_fft.h`, `hook/audio/scene_simd.h`, `hook/audio/rt_upmix_guard.h`, `hook/audio/media_route.h`.
-
-## 📜 History
-
-Until 2026-10-09 the stereo renderer was the HSSR **Universal** backend: the q6d routing GRU, the V11 guard and the v21a per-cell mask net on a 512/128 STFT, with the surround / front-bass / retention / bed / vocal-gate / mask-drive knobs and the calibration of [Upmix Calibration and Tuning](UPMIX_CALIBRATION_AND_TUNING.md). It was retired with the SCENE backend's first package; the inventory and the plan are in [Upmix Code Retirement](UPMIX_CODE_RETIREMENT_2026-10-09.md), every iteration with its numbers in [Upmix History and Results](UPMIX_HISTORY_AND_RESULTS_2026-10-09.md), and the last tree that has the code, the models and the Universal tooling is git tag `upmix-universal-last-2026-10-09` (commit `1501fc7d`). [HSSR Model](HSSR_MODEL.md) describes that renderer.
-
-## 🔗 Related notes
-
-- [Stereo-to-Rear Scene Algorithm](UPMIX_SCENE_ALGORITHM_2026-10-08.md) — the algorithm, its offline results, the DEV40 comparison, the semantic stage, the port record (§14–§18).
-- [Scene Backend Deploy](../build-and-deploy/SCENE_BACKEND_DEPLOY.md) — the package, the measured cost, the A/B levers, the rollback, what to read in the logs.
-- [Upmix History and Results](UPMIX_HISTORY_AND_RESULTS_2026-10-09.md) · [Upmix Code Retirement](UPMIX_CODE_RETIREMENT_2026-10-09.md) — what came before and why it left.
-- [Upmix Rework Baseline](UPMIX_REWORK_BASELINE_2026-10-07.md) · [Upmix Rework Proposal](UPMIX_REWORK_PROPOSAL_2026-10-07.md) · [Upmix Radical Directions](UPMIX_RADICAL_DIRECTIONS_2026-10-07.md) — why the rear was faint and unstable, and the redesign that became the scene renderer.
-- [Virtual Cabin and Amp RE](VIRTUAL_CABIN_AND_AMP_RE.md) (the amp) · [Dolby Atmos](DOLBY_ATMOS.md) · [Discrete 5.1 Routing](DISCRETE_5_1_ROUTING.md) · [Landmines](../LANDMINES.md).
-- [Buffered Audio Path](BUFFERED_AUDIO_PATH.md) · [Call and Siri Routing](CALL_AND_SIRI_ROUTING.md) — the type-103 transport the upmix renders into, and what happens when a call or Siri takes the output.
-- [J525 Wiring and Speakers](J525_WIRING_AND_SPEAKERS.md) — the rear doors are mid-bass speakers, which bounds what the rear can carry.
-- Long-form: [UPMIX](../research/UPMIX.md), [VIRTUAL_CABIN](../research/VIRTUAL_CABIN.md), [DOLBY_ATMOS_TEARDOWN](../research/DOLBY_ATMOS_TEARDOWN.md).
-
-## 📚 Sources
-
-Merged originals were removed from the tree after this note absorbed them; they remain in git history (commit 23972aa). They describe the Universal renderer and are history since 2026-10-09:
-
-- `UPMIX_STATUS_2026-09-22` — 22.09 deploy hashes, HF taper, −28.8 % cost work, realtime deadline policy and the five recorded sessions.
-- `STEREO_TO_5_1_UPMIX_DESIGN` — the Universal contract: output order, OFF bypass, fail-closed model load, generation reset, runtime split.
-- `UPMIX_STATIC_READINESS_AND_SOUNDCHECK` — SoundCheck math, order and the reproduced headroom failure (still the SoundCheck section above).
-- `UPMIX_GUARD_RETENTION_2026-09-20` — the corrected guard table (still the cabin guard above) and the S16 transfer boundary fixes.
-- `UPMIX_AGENT_HANDOFF_2026-09-19` — env knob list, host renderer recipe, the 21.09 "do not tune" decision.
-- `UPMIX_DOLBY_DISTRIBUTION_PLAN_2026-09-21` — the scene-bed flags and the HF taper knob.
+Model provenance is in [manifest.json](../../models/scene-masknet-v2/manifest.json). Earlier calibration, listening and deployment records are in the [audio archive](archive/README.md).

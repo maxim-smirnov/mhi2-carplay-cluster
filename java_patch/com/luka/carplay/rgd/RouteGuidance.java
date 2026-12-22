@@ -34,6 +34,7 @@ public class RouteGuidance implements CarplayBus.Listener {
      * lives in the hook (rgd_hook.c, RGD_STATE_REROUTING), not here. */
 
     /* State */
+    private static volatile RouteGuidance activeInstance;
     private BAPBridge bap;
     private volatile boolean running;
     private boolean rgActive = false;
@@ -44,6 +45,9 @@ public class RouteGuidance implements CarplayBus.Listener {
     private boolean bapStartPendingLogged = false;
     private boolean hasRouteUpdate = false;
     private boolean routeWantsActive = false;
+    /* "Hidden" far-route option: the overlay is closed because the next maneuver is far, not
+     * because the route ended. Keeps distance updates re-checking activation until it reopens. */
+    private boolean closedByFarGate = false;
 
     /* Renderer readiness is independent of iOS RGI deltas. A tiny dedicated worker advances
      * the cached presentation state on READY/FRAME_READY/death and on a bounded retry tick. */
@@ -135,6 +139,8 @@ public class RouteGuidance implements CarplayBus.Listener {
         public int[] maneuverOrder = null;
         public int visibleInApp = -1;
         public int sourceSupportsRg = -1;
+        public String sourceName = null;
+        public long sourceRevision = 0L;
         public int laneGuidanceShowing = -1;
         public int laneGuidanceIndex = -1;
 
@@ -213,6 +219,8 @@ public class RouteGuidance implements CarplayBus.Listener {
             disconnectReason = null;
             visibleInApp = -1;
             sourceSupportsRg = -1;
+            sourceName = null;
+            sourceRevision = 0L;
             laneGuidanceShowing = -1;
             laneGuidanceIndex = -1;
             clearAllManeuverSlots();
@@ -234,6 +242,25 @@ public class RouteGuidance implements CarplayBus.Listener {
                 lgLaneStatus[i] = null;
                 lgLaneAngles[i] = null;
             }
+        }
+
+        /** Route content cannot cross a native generation or a named source
+         * boundary. Session authority is updated separately by route fields. */
+        void clearRouteContent() {
+            clearAllManeuverSlots();
+            maneuverState = -1;
+            maneuverOrder = null;
+            maneuverCount = 0;
+            distManeuverM = -1;
+            distDestM = -1;
+            etaSeconds = -1;
+            timeRemainingSeconds = -1;
+            timeRemainingSampleSeconds = -1L;
+            currentRoad = null;
+            destination = null;
+            laneGuidanceShowing = -1;
+            laneGuidanceIndex = -1;
+            markAllDirtyForReplay();
         }
 
         /** Reset a reassigned maneuver without touching independent lane events. */
@@ -313,12 +340,14 @@ public class RouteGuidance implements CarplayBus.Listener {
      */
     public void start() {
         if (running) return;
+        activeInstance = this;
         synchronized (this) {
             running = true;
             rgActive = false;
             presentationConfirmed = false;
             hasRouteUpdate = false;
             routeWantsActive = false;
+            closedByFarGate = false;
             state.reset();
         }
         /* stop() clears static listeners so a restarted module never retains a
@@ -364,6 +393,7 @@ public class RouteGuidance implements CarplayBus.Listener {
      */
     public void stop() {
         if (!running) return;
+        if (activeInstance == this) activeInstance = null;
         CarplayBus.getInstance().off(CarplayBus.EVT_RGD_UPDATE);
         Thread worker;
         synchronized (presentationLock) {
@@ -384,8 +414,11 @@ public class RouteGuidance implements CarplayBus.Listener {
             presentationConfirmed = false;
             hasRouteUpdate = false;
             routeWantsActive = false;
+            closedByFarGate = false;
             com.luka.carplay.core.AltScreenModule.setNavActive(false);
+            com.luka.carplay.core.AltScreenModule.setFarHold(false);
             if (bap != null) {
+                bap.releaseInfoOnly();
                 bap.onStop();
                 bap.onShutdown();
                 bap.setPresentationListener(null);
@@ -430,14 +463,24 @@ public class RouteGuidance implements CarplayBus.Listener {
 
         /* Check for disconnect */
         if (state.disconnectReason != null) {
+            boolean sessionStart = "new_identify".equals(state.disconnectReason)
+                || "init".equals(state.disconnectReason);
             resetInfoPresentation();
-            if (bap != null) { bap.onStop(); bap.onShutdown(); }
+            // Identify and hook init both send a reset. An idle bridge can
+            // keep its hidden renderer and has no route to withdraw from BAP.
+            closedByFarGate = false;
+            if (bap != null) bap.releaseInfoOnly();
+            if (bap != null && (!sessionStart || rgActive)) { bap.onStop(); bap.onShutdown(); }
             rgActive = false;
             presentationConfirmed = false;
             routeWantsActive = false;
             com.luka.carplay.core.AltScreenModule.setNavActive(false);  /* hide layers (ctx 81) */
+            com.luka.carplay.core.AltScreenModule.setFarHold(false);
             hasRouteUpdate = false;
             state.reset();
+            if (bap != null && sessionStart && com.luka.carplay.connectivity.CarPlaySettingsUi.isRgiEnabled()) {
+                bap.prewarmRenderer();
+            }
             return;
         }
 
@@ -455,7 +498,9 @@ public class RouteGuidance implements CarplayBus.Listener {
             | State.DIRTY_MANEUVER_LIST
             | State.DIRTY_MANEUVER_ICON
             | State.DIRTY_VISIBLE_IN_APP
-            | State.DIRTY_SOURCE_SUPPORTS_RG;
+            | State.DIRTY_SOURCE_SUPPORTS_RG
+            | ((com.luka.carplay.connectivity.CarPlaySettingsUi.isRgiFarHidden() || closedByFarGate)
+                ? State.DIRTY_DIST_MAN : 0);
         boolean hasActivationDelta = (state.dirtyMask & actMask) != 0;
 
         if (hasActivationDelta) {
@@ -493,6 +538,15 @@ public class RouteGuidance implements CarplayBus.Listener {
             /* route_state=0 (NO_ROUTE_SET) is authoritative -- no route means
              * nothing to show, regardless of stale visible_in_app from C hook. */
             if (state.routeState == ROUTE_STATE_NO_ROUTE_SET) wantActive = false;
+            /* "Hidden" option: a far-away next maneuver counts as no route, so the stock stop
+             * path closes the overlay and the stock start path reopens it. */
+            boolean wasFarClosed = closedByFarGate;
+            boolean farClosed = wantActive
+                && com.luka.carplay.connectivity.CarPlaySettingsUi.isRgiEnabled()
+                && com.luka.carplay.connectivity.CarPlaySettingsUi.isRgiFarHidden()
+                && BAPBridge.isBeyondRevealDistance(state, rgActive);
+            closedByFarGate = farClosed;
+            if (farClosed) wantActive = false;
             if (!wantActive && routeWantsActive) resetInfoPresentation();
             if (!wantActive) bapStartPendingLogged = false;
             routeWantsActive = wantActive;
@@ -503,7 +557,17 @@ public class RouteGuidance implements CarplayBus.Listener {
              * clears it before bap teardown. */
             if (!running) { state.clearDirty(); return; }
 
-            if (wantActive && !rgActive) {
+            boolean effectiveWant = wantActive
+                && com.luka.carplay.connectivity.CarPlaySettingsUi.isRgiEnabled();
+
+            /* Hidden option: keep the hook's RGI state on across the closed gap, set before the
+             * close below so the Maps cluster URL never flips to the cards-visible one. */
+            if (farClosed) {
+                com.luka.carplay.core.AltScreenModule.setFarHold(true);
+                if (bap != null) bap.setInfoOnly(true);   /* the route-end shutdown below keeps the status text */
+            }
+
+            if (effectiveWant && !rgActive) {
                 Log.i(TAG, "RG activate: route_state=" + state.routeState
                     + " maneuver_count=" + state.maneuverCount
                     + " visible_in_app=" + state.visibleInApp
@@ -525,7 +589,7 @@ public class RouteGuidance implements CarplayBus.Listener {
                 } else {
                     bapStartPendingLogged = false;
                 }
-            } else if (!wantActive && rgActive) {
+            } else if (!effectiveWant && rgActive) {
                 Log.i(TAG, "RG deactivate: route_state=" + state.routeState
                     + " maneuver_count=" + state.maneuverCount
                     + " visible_in_app=" + state.visibleInApp
@@ -539,9 +603,21 @@ public class RouteGuidance implements CarplayBus.Listener {
                 /* RGI off -> hide the CarPlay cluster layers (ctx 81 = map only). */
                 com.luka.carplay.core.AltScreenModule.setNavActive(false);
             }
+
+            /* Release the hold only after the overlay reopened (or the route ended, not while
+             * bap-start-pending is waiting to retry onStart()). */
+            if (wasFarClosed && !farClosed && (!effectiveWant || rgActive)) {
+                com.luka.carplay.core.AltScreenModule.setFarHold(false);
+                if (!rgActive && bap != null) bap.releaseInfoOnly();   /* no reopen: hand the text back */
+            }
         }
 
         if (!rgActive) {
+            /* Hidden option: the overlay is closed, the status bar keeps the CarPlay route text. */
+            if (closedByFarGate && bap != null) {
+                bap.publishInfoOnly(state, desiredInfoPhase);
+                if (bap.takePositionScrollChange()) wakePositionScroll();
+            }
             state.clearDirty();
             return;
         }
@@ -568,6 +644,15 @@ public class RouteGuidance implements CarplayBus.Listener {
             if (updatePublished) state.clearDirty();
             if (bap.takePositionScrollChange() || !confirmed) wakePositionScroll();
             if (!confirmed || !updatePublished) requestPresentationCheck("presentation-update-pending");
+        }
+    }
+
+    public static void onRgiSettingsChanged() {
+        RouteGuidance rg = activeInstance;
+        if (rg != null) {
+            /* Always hand off takeover/teardown to the serialized presentation worker
+             * (never mutate BAPBridge or run RouteManager on the HMI thread). */
+            rg.requestPresentationCheck("rgi-settings-change");
         }
     }
 
@@ -600,12 +685,13 @@ public class RouteGuidance implements CarplayBus.Listener {
 
     /** Steering-wheel encoder press: toggle phase without touching the HMI/BAP caller thread. */
     private synchronized void requestInfoModeToggle() {
-        /* Same phase toggle in both views, with all text in FctID 19:
-         * smallscreen shows U+25CC + duration, fullscreen shows arrival + duration.
-         * FctID 20 stays empty. The old smallscreen branch
-         * flipped FctID 22's timeInfoType instead, which the cluster cannot render -
-         * it has no remaining-duration widget - so it only blanked the clock. */
-        if (!running || !rgActive) {
+        /* Same phase toggle in both views: phase 0 shows TurnTo/SignPost in FctID 20
+         * (or current road in FctID 19); phase 1 puts U+25CC + duration (smallscreen)
+         * or arrival + duration (fullscreen) in FctID 19 and stages clearing FctID 20
+         * once FctID 19 settles.  The old smallscreen branch flipped FctID 22's
+         * timeInfoType instead, which the cluster cannot render - it has no
+         * remaining-duration widget - so it only blanked the clock. */
+        if (!running || !(rgActive || closedByFarGate)) {
             Log.i(TAG, "route-info toggle ignored without active RGI");
             return;
         }
@@ -653,11 +739,17 @@ public class RouteGuidance implements CarplayBus.Listener {
     /** No lock inversion: never take RouteGuidance.this inside presentationLock. */
     private synchronized long drivePositionScroll() {
         if (!running || bap == null) return -1L;
-        if (!rgActive || !presentationConfirmed || !bap.isPresentationReady()) {
+        long now = System.currentTimeMillis();
+        /* Hidden option: while the overlay is closed the status text still scrolls; it needs no renderer. */
+        if (!(rgActive || closedByFarGate)) {
             bap.suspendPositionScroll();
             return -1L;
         }
-        long now = System.currentTimeMillis();
+        if (rgActive && (!presentationConfirmed || !bap.isPresentationReady())) {
+            bap.suspendPositionScroll();
+            bap.tickRouteTextHandoff(now);
+            return bap.routeTextHandoffWait(now);
+        }
         bap.tickPositionScroll(now);
         return bap.positionScrollWait(now);
     }
@@ -743,8 +835,9 @@ public class RouteGuidance implements CarplayBus.Listener {
 
     /** Serialized with onFrame/stop; publishes cached FctID 19/20/22 immediately. */
     private synchronized boolean driveInfoPresentation(int phase) {
-        if (!running || bap == null || !rgActive) return true;
-        boolean applied = bap.refreshInfoPresentation(state, phase);
+        if (!running || bap == null || !(rgActive || closedByFarGate)) return true;
+        boolean applied = rgActive ? bap.refreshInfoPresentation(state, phase)
+                                   : bap.publishInfoOnly(state, phase);
         if (applied && phase == 1) {
             synchronized (presentationLock) {
                 // Arm once after publication. Deltas/recovery retries do not
@@ -758,12 +851,81 @@ public class RouteGuidance implements CarplayBus.Listener {
 
     /** Serialized with onFrame/stop so cached State and BAP are never mutated concurrently. */
     private synchronized boolean driveCachedPresentation() {
-        if (!running || bap == null || !routeWantsActive) return false;
+        if (!running || bap == null) return false;
+        boolean rgiEnabled = com.luka.carplay.connectivity.CarPlaySettingsUi.isRgiEnabled();
+        if (!rgiEnabled) {
+            if (rgActive) {
+                bap.onStop();
+                bap.onRouteEnd();
+                rgActive = false;
+                presentationConfirmed = false;
+                com.luka.carplay.core.AltScreenModule.setNavActive(false);
+            }
+            /* Route Guidance switched off while the Hidden gate holds the overlay closed. */
+            if (closedByFarGate) {
+                closedByFarGate = false;
+                com.luka.carplay.core.AltScreenModule.setFarHold(false);
+                bap.releaseInfoOnly();
+            }
+            /* Reopen native RG gate strictly AFTER CarPlay BAP teardown (onRouteEnd)
+             * so stock native BAP replay is never clobbered by a late RGStatus(0). */
+            if (bap.isTakeoverEngaged() || bap.isBapGuidanceOwned()) {
+                bap.disengageTakeover();
+            }
+            return false;
+        }
+
+        /* When RGI is enabled (including live OFF -> ON toggle mid-session), ensure the
+         * native RG gate is shut and retry on the 500ms worker cadence if Navigation
+         * wasn't ready yet, even before a CarPlay route starts.  Skip once takeoverComplete
+         * so a concurrent POSITION/MAP_OVERLAY installScheduled never stalls presentation.
+         * Never block renderer prewarm while waiting for Navigation takeover. */
+        boolean takeoverPending = !rgActive && !bap.isTakeoverComplete() && !bap.engageTakeover();
+
+        /* Re-evaluate the Hidden gate on settings changes (e.g. leaving Hidden or changing
+         * Preview Timing while stationary) without waiting for the next distance delta. */
+        boolean wasFarClosed = closedByFarGate;
+        if (routeWantsActive || wasFarClosed) {
+            boolean farClosed = com.luka.carplay.connectivity.CarPlaySettingsUi.isRgiFarHidden()
+                && BAPBridge.isBeyondRevealDistance(state, rgActive);
+            closedByFarGate = farClosed;
+            routeWantsActive = !farClosed;
+            if (farClosed) {
+                com.luka.carplay.core.AltScreenModule.setFarHold(true);
+                bap.setInfoOnly(true);
+            }
+        }
+
+        if (!routeWantsActive) {
+            if (rgActive) {
+                bap.onStop();
+                bap.onRouteEnd();
+                rgActive = false;
+                presentationConfirmed = false;
+                com.luka.carplay.core.AltScreenModule.setNavActive(false);
+            }
+            if (closedByFarGate) {
+                bap.publishInfoOnly(state, desiredInfoPhase);
+                if (bap.takePositionScrollChange()) wakePositionScroll();
+            } else if (wasFarClosed) {
+                com.luka.carplay.core.AltScreenModule.setFarHold(false);
+                bap.releaseInfoOnly();
+            }
+            bap.continueRendererPrewarm();
+            return takeoverPending;
+        }
+        if (takeoverPending) {
+            return true;
+        }
 
         if (!rgActive) {
             rgActive = bap.onStart();
             if (!rgActive) return true;
             com.luka.carplay.core.AltScreenModule.setNavActive(true);
+            com.luka.carplay.core.AltScreenModule.setFarHold(false);
+        }
+        if (wasFarClosed && !closedByFarGate) {
+            com.luka.carplay.core.AltScreenModule.setFarHold(false);
         }
 
         // FRAME_READY can win the race with the worker's first wake. Rebase
@@ -811,20 +973,8 @@ public class RouteGuidance implements CarplayBus.Listener {
                 // version. Reset content before applying this generation's fields,
                 // retaining route authority until the source updates it below.
                 state.routeGeneration = generation;
-                state.clearAllManeuverSlots();
-                state.maneuverState = -1;
-                state.maneuverOrder = null;
-                state.maneuverCount = 0;
-                state.distManeuverM = -1;
-                state.distDestM = -1;
-                state.etaSeconds = -1;
-                state.timeRemainingSeconds = -1;
-                state.timeRemainingSampleSeconds = -1L;
-                state.currentRoad = null;
-                state.destination = null;
-                state.laneGuidanceShowing = -1;
-                state.laneGuidanceIndex = -1;
-                state.markAllDirtyForReplay();
+                state.clearRouteContent();
+                state.sourceName = null;
             }
         }
         boolean isRouteUpdateDelta =
@@ -841,9 +991,27 @@ public class RouteGuidance implements CarplayBus.Listener {
             d.has("visible_in_app") ||
             d.has("component_ids") ||
             d.has("component_count") ||
-            d.has("source_supports_rg");
+            d.has("source_supports_rg") || d.has("source_name");
         if (isRouteUpdateDelta) {
             hasRouteUpdate = true;
+        }
+
+        if (d.has("source_name")) {
+            String name = d.has("source_supports_rg") && d.num("source_supports_rg", -1) == 0
+                ? null : d.str("source_name", "");
+            if (!strEq(state.sourceName, name)) {
+                String oldKey = NavigationStack.sourceKey(state.sourceName);
+                boolean boundary = oldKey.length() > 0 && !oldKey.equals(NavigationStack.sourceKey(name));
+                boolean stackChanged = NavigationStack.forSource(state.sourceName) != NavigationStack.forSource(name);
+                if (boundary) state.clearRouteContent();
+                state.sourceName = name;
+                if (boundary || stackChanged) {
+                    state.sourceRevision++;
+                    state.markDirty(State.DIRTY_MANEUVER_ICON);
+                }
+                Log.i(TAG, "Navigation source=\"" + name + "\" stack="
+                    + NavigationStack.forSource(name).name + " (display-name match)");
+            }
         }
 
         if (d.has("disconnect_reason")) {
@@ -859,6 +1027,11 @@ public class RouteGuidance implements CarplayBus.Listener {
         }
         if (d.has("source_supports_rg")) {
             int v = d.num("source_supports_rg", -1);
+            if (v == 0 && state.sourceName != null) {
+                state.sourceName = null;
+                state.sourceRevision++;
+                state.markDirty(State.DIRTY_MANEUVER_ICON);
+            }
             if (v != state.sourceSupportsRg) {
                 state.sourceSupportsRg = v;
                 state.markDirty(State.DIRTY_SOURCE_SUPPORTS_RG);
@@ -1134,6 +1307,11 @@ public class RouteGuidance implements CarplayBus.Listener {
                 continue;
             }
 
+            // Native records are complete snapshots. Legacy/manual bus deltas
+            // remain partial unless explicitly marked full. Clear absent fields
+            // through the normal comparisons, without changing slot identity or
+            // dirtying an identical replay.
+            boolean full = d.num(p + "full", 0) == 1;
             if (d.has(p + "ver")) {
                 int v = d.num(p + "ver", -1);
                 if (v >= 0 && v != state.mVer[i]) {
@@ -1144,57 +1322,49 @@ public class RouteGuidance implements CarplayBus.Listener {
                 }
             }
 
-            if (d.has(p + "type")) {
+            if (full || d.has(p + "type")) {
                 int v = d.num(p + "type", -1);
                 if (v != state.mType[i]) {
                     state.mType[i] = v;
                     state.markManeuverDirty(i, State.MAN_DIR_ICON);
                 }
             }
-            if (d.has(p + "turn_angle")) {
-                int v = d.num(p + "turn_angle", 1000);
-                if (v != state.mTurnAngle[i] || v != state.mExitAngle[i]
-                        || !state.mTurnAnglePresent[i]) {
-                    state.mTurnAngle[i] = v;
-                    state.mTurnAnglePresent[i] = true;
-                    /*
-                     * Our C hook currently publishes the iAP2 "exit angle" field under the
-                     * legacy key name "turn_angle". Keep an explicit copy so side-streets
-                     * mapping can use MHI3-like naming.
-                     */
-                    state.mExitAngle[i] = v;
+            boolean anglePresent = d.has(p + "turn_angle") || d.has(p + "exit_angle");
+            if (full || anglePresent) {
+                String key = p + (d.has(p + "exit_angle") ? "exit_angle" : "turn_angle");
+                int angle = anglePresent ? d.num(key, 1000) : -1;
+                int exitAngle = anglePresent ? angle : 1000;
+                if (angle != state.mTurnAngle[i] || exitAngle != state.mExitAngle[i]
+                        || anglePresent != state.mTurnAnglePresent[i]) {
+                    state.mTurnAngle[i] = angle;
+                    state.mExitAngle[i] = exitAngle;
+                    state.mTurnAnglePresent[i] = anglePresent;
                     state.markManeuverDirty(i, State.MAN_DIR_ICON);
                 }
             }
-            if (d.has(p + "z_level")) {
-                int v = d.num(p + "z_level", -1);
+            if (full || d.has(p + "z_level") || d.has(p + "zlevel")) {
+                String key = p + (d.has(p + "zlevel") ? "zlevel" : "z_level");
+                int v = d.num(key, -1);
                 if (v != state.mZLevel[i]) {
                     state.mZLevel[i] = v;
                     state.markManeuverDirty(i, State.MAN_DIR_ICON);
                 }
             }
-            if (d.has(p + "zlevel")) {
-                int v = d.num(p + "zlevel", -1);
-                if (v != state.mZLevel[i]) {
-                    state.mZLevel[i] = v;
-                    state.markManeuverDirty(i, State.MAN_DIR_ICON);
-                }
-            }
-            if (d.has(p + "junction_type")) {
+            if (full || d.has(p + "junction_type")) {
                 int v = d.num(p + "junction_type", -1);
                 if (v != state.mJunctionType[i]) {
                     state.mJunctionType[i] = v;
                     state.markManeuverDirty(i, State.MAN_DIR_ICON);
                 }
             }
-            if (d.has(p + "driving_side")) {
+            if (full || d.has(p + "driving_side")) {
                 int v = d.num(p + "driving_side", -1);
                 if (v != state.mDrivingSide[i]) {
                     state.mDrivingSide[i] = v;
                     state.markManeuverDirty(i, State.MAN_DIR_ICON);
                 }
             }
-            if (d.has(p + "distance")) {
+            if (full || d.has(p + "distance")) {
                 int v = d.num(p + "distance", -1);
                 if (v != state.mDistance[i]) {
                     state.mDistance[i] = v;
@@ -1205,28 +1375,28 @@ public class RouteGuidance implements CarplayBus.Listener {
                     state.markDirty(State.DIRTY_DIST_MAN);
                 }
             }
-            if (d.has(p + "name")) {
+            if (full || d.has(p + "name")) {
                 String v = d.str(p + "name");
                 if (!strEq(state.mName[i], v)) {
                     state.mName[i] = v;
                     state.markManeuverDirty(i, State.MAN_DIR_TEXT);
                 }
             }
-            if (d.has(p + "after_road")) {
+            if (full || d.has(p + "after_road")) {
                 String v = d.str(p + "after_road");
                 if (!strEq(state.mAfterRoad[i], v)) {
                     state.mAfterRoad[i] = v;
                     state.markManeuverDirty(i, State.MAN_DIR_TEXT);
                 }
             }
-            if (d.has(p + "exit_info")) {
+            if (full || d.has(p + "exit_info")) {
                 String v = d.str(p + "exit_info");
                 if (!strEq(state.mExitInfo[i], v)) {
                     state.mExitInfo[i] = v;
                     state.markManeuverDirty(i, State.MAN_DIR_TEXT);
                 }
             }
-            if (d.has(p + "junction_angles")) {
+            if (full || d.has(p + "junction_angles")) {
                 int[] newAngles = d.intList(p + "junction_angles");
                 if (!intArrayEq(state.mJunctionAngles[i], newAngles)) {
                     state.mJunctionAngles[i] = newAngles;
@@ -1234,16 +1404,7 @@ public class RouteGuidance implements CarplayBus.Listener {
                     state.markManeuverDirty(i, State.MAN_DIR_ICON);
                 }
             }
-            if (d.has(p + "exit_angle")) {
-                int v = d.num(p + "exit_angle", 1000);
-                if (v != state.mExitAngle[i] || v != state.mTurnAngle[i]
-                        || !state.mTurnAnglePresent[i]) {
-                    state.mExitAngle[i] = v;
-                    state.mTurnAngle[i] = v;
-                    state.mTurnAnglePresent[i] = true;
-                    state.markManeuverDirty(i, State.MAN_DIR_ICON);
-                }
-            }
+
         }
 
     }

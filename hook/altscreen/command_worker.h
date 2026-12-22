@@ -3,6 +3,7 @@
  */
 #ifndef ALTSCREEN_COMMAND_WORKER_H
 #define ALTSCREEN_COMMAND_WORKER_H
+#include "../framework/ap_status.h"
 static void alt_command_dispose(alt_cmd_item_t *item, int status, int notify) {
     if (notify && item->completion) {
         void (*done)(int, void *, void *) = (void (*)(int, void *, void *))item->completion;
@@ -37,7 +38,7 @@ static uint64_t alt_command_env_ms(const char *name, unsigned fallback, unsigned
 }
 static int alt_dispatch_zoom(const alt_zoom_dispatch_t *dispatch) {
     void *params = alt_params_new(1), *cmd = NULL, *key = NULL, *session = NULL;
-    int valid, rc = -6728;
+    int valid, rc = kNoMemoryErr;
     if (!params)
         return rc;
     if (set_i64(params, "zoomDirection", dispatch->direction) != 0) {
@@ -56,7 +57,7 @@ static int alt_dispatch_zoom(const alt_zoom_dispatch_t *dispatch) {
          * No session lock is held at the final queue-policy check or SDK call. */
         session = alt_retain_session_for_gen(dispatch->gen);
         if (!session) {
-            rc = -6735;
+            rc = kUnsupportedErr;
             goto done;
         }
         pthread_mutex_lock(&g_alt_cmd_lock);
@@ -132,48 +133,83 @@ static void *alt_command_worker_main(void *unused) {
 static int alt_command_start_locked(void) {
     int rc;
     if (g_alt_cmd_shutdown)
-        return -6735;
+        return kUnsupportedErr;
     if (g_alt_cmd_created)
         return 0;
     rc = alt_condition_init(&g_alt_cmd_clock);
     if (rc)
-        return -6728;
+        return kNoMemoryErr;
     g_alt_commands.zoom_interval_us = alt_command_env_ms("ALTSCREEN_ZOOM_INTERVAL_MS", 50, 20, 100);
     g_alt_commands.zoom_tail_us = alt_command_env_ms("ALTSCREEN_ZOOM_TAIL_MS", 250, 100, 1000);
     g_alt_cmd_exited = 0;
     rc = pthread_create(&g_alt_cmd_thread, NULL, alt_command_worker_main, NULL);
     if (!rc)
         g_alt_cmd_created = 1;
-    return rc ? -6728 : 0;
+    return rc ? kNoMemoryErr : 0;
+}
+/* Monotonic per-generation nightMode watermark, guarded by g_alt_cmd_lock.
+ * Rejects stale snapshots (e.g. a racing first-IDR that read an older value
+ * before a concurrent SetNightMode enqueued or already dispatched a newer one). */
+static uint32_t g_alt_cmd_night_gen;
+static uint64_t g_alt_cmd_night_seq;
+static int alt_command_night_watermark(uint32_t gen, uint64_t *seq_out) {
+    int live = 0;
+    uint64_t seq = 0;
+    pthread_mutex_lock(&g_alt_cmd_lock);
+    if (!g_alt_cmd_shutdown && g_alt_commands.live && g_alt_commands.generation == gen) {
+        live = 1;
+        seq = (g_alt_cmd_night_gen == gen) ? g_alt_cmd_night_seq : 0;
+    }
+    pthread_mutex_unlock(&g_alt_cmd_lock);
+    if (seq_out)
+        *seq_out = seq;
+    return live;
 }
 /* gen=0 snapshots the current session before admission, never at dispatch time.
- */
-static int alt_send_async_for_gen_key(uint32_t gen, void *cmd, void *completion, void *ctx,
-                                      unsigned key) {
+ * seq=0 skips nightMode sequence gating (used by direct unsequenced callers). */
+static int alt_send_async_for_gen_key_seq(uint32_t gen, void *cmd, void *completion, void *ctx,
+                                          unsigned key, uint64_t seq) {
     alt_cmd_item_t retired[ALT_COMMAND_CAPACITY], replaced, item = {0};
     unsigned count = 0, i;
     int rc, has_replaced = 0;
     if (!cmd || !cf_ret || !cf_rel)
-        return -6735;
+        return kUnsupportedErr;
     if (!gen)
         gen = alt_generation_for_session(NULL);
     if (!alt_generation_is_current(gen))
-        return -6735;
+        return kUnsupportedErr;
     item.gen = gen;
     item.cmd = cf_ret(cmd);
     item.completion = completion;
     item.ctx = ctx;
     item.key = key;
     if (!item.cmd)
-        return -6728;
+        return kNoMemoryErr;
     pthread_mutex_lock(&g_alt_cmd_lock);
     rc = alt_command_start_locked();
     if (!rc) {
         count = alt_command_generation(&g_alt_commands, gen, 1, retired);
-        rc = alt_command_offer(&g_alt_commands, item, &replaced, &has_replaced);
-        rc = rc == -1 ? -6735 : rc == -2 ? -6729 : rc;
+        if (key == ALT_COMMAND_NIGHT_MODE && seq != 0 &&
+            g_alt_commands.live && g_alt_commands.generation == gen) {
+            if (g_alt_cmd_night_gen != gen) {
+                g_alt_cmd_night_gen = gen;
+                g_alt_cmd_night_seq = 0;
+            }
+            if (seq < g_alt_cmd_night_seq) {
+                rc = ALT_CMD_SUPERSEDED;
+            } else {
+                rc = alt_command_offer(&g_alt_commands, item, &replaced, &has_replaced);
+                rc = rc == -1 ? kUnsupportedErr : rc == -2 ? kNoResourcesErr : rc;
+                if (!rc)
+                    g_alt_cmd_night_seq = seq;
+            }
+        } else {
+            rc = alt_command_offer(&g_alt_commands, item, &replaced, &has_replaced);
+            rc = rc == -1 ? kUnsupportedErr : rc == -2 ? kNoResourcesErr : rc;
+        }
     }
-    pthread_cond_signal(g_alt_cmd_clock.active);
+    if (!rc)
+        pthread_cond_signal(g_alt_cmd_clock.active);
     pthread_mutex_unlock(&g_alt_cmd_lock);
     for (i = 0; i < count; ++i)
         alt_command_dispose(&retired[i], ALT_CMD_SUPERSEDED, 0);
@@ -183,6 +219,10 @@ static int alt_send_async_for_gen_key(uint32_t gen, void *cmd, void *completion,
         alt_command_dispose(&item, rc, 0);
     return rc;
 }
+static int alt_send_async_for_gen_key(uint32_t gen, void *cmd, void *completion, void *ctx,
+                                      unsigned key) {
+    return alt_send_async_for_gen_key_seq(gen, cmd, completion, ctx, key, 0);
+}
 static int alt_command_zoom(uint32_t gen, int steps) {
     alt_cmd_item_t retired[ALT_COMMAND_CAPACITY];
     unsigned count = 0, i;
@@ -190,13 +230,13 @@ static int alt_command_zoom(uint32_t gen, int steps) {
     if (!gen)
         gen = alt_generation_for_session(NULL);
     if (!alt_generation_is_current(gen))
-        return -6735;
+        return kUnsupportedErr;
     pthread_mutex_lock(&g_alt_cmd_lock);
     rc = alt_command_start_locked();
     if (!rc) {
         count = alt_command_generation(&g_alt_commands, gen, 1, retired);
         if (alt_zoom_offer(&g_alt_commands, gen, steps, alt_timing_now_us()) < 0)
-            rc = -6735;
+            rc = kUnsupportedErr;
     }
     pthread_cond_signal(g_alt_cmd_clock.active);
     pthread_mutex_unlock(&g_alt_cmd_lock);
@@ -212,6 +252,8 @@ static void alt_command_worker_shutdown(void) {
     uint64_t deadline;
     pthread_mutex_lock(&g_alt_cmd_lock);
     g_alt_cmd_shutdown = 1;
+    g_alt_cmd_night_gen = 0;
+    g_alt_cmd_night_seq = 0;
     count = alt_command_generation(&g_alt_commands, g_alt_commands.generation, 0, retired);
     pthread_cond_broadcast(g_alt_cmd_clock.active);
     if (g_alt_cmd_created) {

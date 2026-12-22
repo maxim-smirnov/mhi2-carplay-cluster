@@ -6,7 +6,7 @@
 
 typedef struct fake_cf {
     int refs, session;
-    char text[96], type[48], uuid[64];
+    char text[128], type[48], uuid[64], url[128];
     int64_t value;
     struct fake_cf *params;
 } fake_cf_t;
@@ -16,11 +16,13 @@ static unsigned live_objects;
 static const char *fail_string;
 static const char *fail_number;
 static int fail_allocation_at, fault_hit, fail_append;
+static fake_cf_t fake_bool_true, fake_bool_false;
+static uint64_t test_night_seq;
 static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t test_cond = PTHREAD_COND_INITIALIZER;
 static int hold, entered, fail_view;
 static struct {
-    char type[48];
+    char type[48], url[128];
     int value, session;
     uint64_t time;
 } sent[512];
@@ -67,14 +69,14 @@ static void *make_string(void *a, const char *text, unsigned encoding) {
     snprintf(p->text, sizeof(p->text), "%s", text);
     return p;
 }
-static void *make_dict(void *a, long n, const void *k, const void *v) {
+static void *make_dict(void *a, int n, const void *k, const void *v) {
     (void)a;
     (void)n;
     (void)k;
     (void)v;
     return make_object();
 }
-static void *make_array(void *a, long n, const void *cb) {
+static void *make_array(void *a, int n, const void *cb) {
     (void)a;
     (void)n;
     (void)cb;
@@ -119,6 +121,10 @@ int altav_take_failure(uint32_t gen) {
 }
 void altav_note_input_loss(uint32_t gen) { assert(!"unexpected receiver input loss"); }
 void altav_shutdown_if_owner(uint32_t gen) { assert(!"unexpected receiver owner shutdown"); }
+uint8_t *hook_identify_grow(hook_context_t *ctx, size_t len, size_t new_len, size_t *out_cap) {
+    assert(!"unexpected identify grow");
+    return NULL;
+}
 static void dict_set(void *dict, const void *key, const void *value) {
     fake_cf_t *d = dict;
     const fake_cf_t *k = key, *v = value;
@@ -129,6 +135,20 @@ static void dict_set(void *dict, const void *key, const void *value) {
         snprintf(d->type, sizeof(d->type), "%.*s", (int)sizeof(d->type) - 1, v->text);
     else if (!strcmp(k->text, "uuid"))
         snprintf(d->uuid, sizeof(d->uuid), "%.*s", (int)sizeof(d->uuid) - 1, v->text);
+    else if (!strcmp(k->text, "url"))
+        snprintf(d->url, sizeof(d->url), "%.*s", (int)sizeof(d->url) - 1, v->text);
+    else if (!strcmp(k->text, "nightMode")) {
+        assert(cf_bool_true && cf_bool_false && (v == cf_bool_true || v == cf_bool_false));
+        d->value = (v == cf_bool_true) ? 1 : 0;
+    }
+}
+static uint8_t fake_getcstr(const void *cf, char *buf, int max, uint32_t enc) {
+    const fake_cf_t *f = cf;
+    (void)enc;
+    if (!f || !buf || max <= 0)
+        return 0;
+    snprintf(buf, (size_t)max, "%s", f->text);
+    return 1;
 }
 static int dict_integer(void *dict, const void *key, int64_t value) {
     fake_cf_t *d = dict;
@@ -139,8 +159,11 @@ static int dict_integer(void *dict, const void *key, int64_t value) {
     if (!number)
         return -6728;
     if (!strcmp(k->text, "zoomDirection") || !strcmp(k->text, "viewAreaIndex") ||
-        !strcmp(k->text, "nightMode"))
+        !strcmp(k->text, "nightMode")) {
+        if (!strcmp(k->text, "nightMode"))
+            assert(!cf_bool_true || !cf_bool_false);
         d->value = value;
+    }
     release_object(number);
     return 0;
 }
@@ -173,16 +196,19 @@ static int send_command(void *session, void *command, void *completion, void *ct
     assert(sent_count < 512);
     unsigned n = sent_count++;
     snprintf(sent[n].type, sizeof(sent[n].type), "%s", c->type);
+    snprintf(sent[n].url, sizeof(sent[n].url), "%s", c->params ? c->params->url : "");
     sent[n].value = c->params ? (int)c->params->value : 0;
     sent[n].session = s->session;
     sent[n].time = alt_timing_now_us();
-    if (!strcmp(c->type, "changeMapZoomLevel") || !strcmp(c->type, "forceKeyFrame"))
+    if (!strcmp(c->type, "changeMapZoomLevel") || !strcmp(c->type, "forceKeyFrame") ||
+        !strcmp(c->type, "showUI") || !strcmp(c->type, "setNightMode"))
         assert(c->params && !strcmp(c->params->uuid, CLUSTER_DISPLAY_UUID));
     if (!strcmp(c->type, "hold")) {
         entered = 1;
         pthread_cond_broadcast(&test_cond);
         while (hold)
             pthread_cond_wait(&test_cond, &test_lock);
+        entered = 0; /* left the hold: expect_show_ui_total waits for this */
     }
     int result = fail_view && !strcmp(c->type, "updateViewArea") ? -6729 : 0;
     if (result)
@@ -239,21 +265,14 @@ static void wait_zooms(unsigned target) {
     pthread_mutex_unlock(&test_lock);
 }
 static void schedule_state(unsigned kind) {
-    uint8_t appearance[] = {(uint8_t)(kind == 2), 1, 2};
     if (kind == 0)
         (void)zone_send_mode(1, 2, 250, NULL);
     else if (kind == 1)
-        (void)alt_send_cluster_night_mode(1, 1, "fault-test");
-    else if (kind == 2 || kind == 3)
-        appearance_on_cmd(0, 0, appearance, 3, NULL);
-    else if (kind == 4)
+        (void)alt_send_cluster_night_mode_seq(1, 1, "fault-test", ++test_night_seq);
+    else if (kind == 2)
         (void)alt_show_ui_for_mode(1, 0, "fault-test");
-    else if (kind == 5)
+    else
         (void)alt_send_cluster_idr_raw(1, "fault-test");
-    else {
-        const uint8_t url[] = "maps:/car/instrumentcluster";
-        uictx_on_cmd(0, 0, url, sizeof(url) - 1, NULL);
-    }
 }
 static void assert_preserved(void *previous, unsigned objects) {
     pthread_mutex_lock(&g_alt_cmd_lock);
@@ -265,16 +284,13 @@ static void assert_preserved(void *previous, unsigned objects) {
  * worker is blocked inside SDK send, so pending refs can be inspected safely.
  */
 static void state_construction_faults(void) {
-    const char *keys[7][8] = {
+    const char *keys[4][8] = {
         {"uuid", "viewAreaIndex", "animationDurationMillis", "adjacentViewAreas", "type", "params",
          NULL},
         {"uuid", "nightMode", "type", "params", NULL},
-        {"uuid", "appearanceMode", "appearanceSetting", "type", "params", NULL},
-        {"uuid", "appearanceMode", "appearanceSetting", "type", "params", NULL},
         {"uuid", "url", "type", "params", NULL},
-        {"uuid", "type", "params", NULL},
-        {"url", "type", "params", NULL}};
-    for (unsigned kind = 0; kind < 7; ++kind) {
+        {"uuid", "type", "params", NULL}};
+    for (unsigned kind = 0; kind < 4; ++kind) {
         schedule_state(kind);
         pthread_mutex_lock(&g_alt_cmd_lock);
         assert(g_alt_commands.count == 1);
@@ -287,15 +303,22 @@ static void state_construction_faults(void) {
             fail_string = NULL;
             assert_preserved(previous, objects);
         }
-        const char *numbers[4][3] = {{"viewAreaIndex", "animationDurationMillis", NULL},
-                                     {"nightMode", NULL},
-                                     {"appearanceMode", "appearanceSetting", NULL},
-                                     {"appearanceMode", "appearanceSetting", NULL}};
-        if (kind < 4)
+        const char *numbers[2][3] = {{"viewAreaIndex", "animationDurationMillis", NULL},
+                                     {"nightMode", NULL}};
+        if (kind < 2)
             for (unsigned k = 0; numbers[kind][k]; ++k) {
+                const void *saved_t = cf_bool_true, *saved_f = cf_bool_false;
+                if (kind == 1) {
+                    /* Exercise the set_i64 fallback fault path for nightMode. */
+                    cf_bool_true = cf_bool_false = NULL;
+                }
                 fail_number = numbers[kind][k];
                 schedule_state(kind);
                 fail_number = NULL;
+                if (kind == 1) {
+                    cf_bool_true = saved_t;
+                    cf_bool_false = saved_f;
+                }
                 assert_preserved(previous, objects);
             }
         if (kind == 0) {
@@ -335,18 +358,124 @@ static void state_construction_faults(void) {
             alt_command_dispose(&retired[i], -1, 0);
     }
 }
+static unsigned count_show_ui(void) {
+    unsigned count = 0;
+    for (unsigned i = 0; i < sent_count; ++i)
+        if (!strcmp(sent[i].type, "showUI"))
+            ++count;
+    return count;
+}
+/* Waits until `target` showUI commands have been sent; returns the URL of the last. */
+static const char *wait_show_ui(unsigned target) {
+    struct timespec until;
+    const char *url = "";
+    alt_deadline_after_ms(&until, 1500);
+    pthread_mutex_lock(&test_lock);
+    while (count_show_ui() < target)
+        assert(pthread_cond_timedwait(&test_cond, &test_lock, &until) != ETIMEDOUT);
+    for (unsigned i = sent_count; i-- > 0;)
+        if (!strcmp(sent[i].type, "showUI")) {
+            url = sent[i].url;
+            break;
+        }
+    pthread_mutex_unlock(&test_lock);
+    return url;
+}
+/* Quiescent point: the worker is parked in the hold command with nothing else
+ * queued.  Checks the total number of showUI sent so far (or reports it). */
+static void expect_show_ui_total(unsigned expected, unsigned *out) {
+    block_worker();
+    pthread_mutex_lock(&g_alt_cmd_lock);
+    assert(g_alt_commands.count == 0);
+    pthread_mutex_unlock(&g_alt_cmd_lock);
+    pthread_mutex_lock(&test_lock);
+    if (out)
+        *out = count_show_ui();
+    else
+        assert(count_show_ui() == expected);
+    pthread_mutex_unlock(&test_lock);
+    unblock_worker();
+    /* A new block_worker() before the worker has left this hold would park it for
+     * good (it would see hold set again), so wait until it is out. */
+    pthread_mutex_lock(&test_lock);
+    while (entered)
+        pthread_cond_wait(&test_cond, &test_lock);
+    pthread_mutex_unlock(&test_lock);
+}
+/* One accepted view-area switch: waits for its success ACK. */
+static void switch_zone(int mode) {
+    uint8_t area[3] = {(uint8_t)mode, 0, 0};
+    struct timespec until;
+    unsigned before;
+    pthread_mutex_lock(&test_lock);
+    before = ack_count;
+    pthread_mutex_unlock(&test_lock);
+    zone_on_cmd(0, 0, area, 3, NULL);
+    alt_deadline_after_ms(&until, 1500);
+    pthread_mutex_lock(&test_lock);
+    while (ack_count == before)
+        assert(pthread_cond_timedwait(&test_cond, &test_lock, &until) != ETIMEDOUT);
+    assert(acks[ack_count - 1].mode == mode && acks[ack_count - 1].status == 0);
+    pthread_mutex_unlock(&test_lock);
+}
+static void cluster_url_policy(void) {
+    /* Assert protocol values independently of the production URL constants.
+     * In particular, maneuverLayout=no means AUTO, not hidden cards. */
+    static const struct {
+        int layout;
+        const char *url;
+    } visible[] = {
+        {ALT_LAYOUT_LEFT, "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=leftAligned&showSpeedLimit=no"},
+        {ALT_LAYOUT_CENTER, "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=topAligned&showSpeedLimit=no"},
+        {ALT_LAYOUT_RIGHT, "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=rightAligned&showSpeedLimit=no"}
+    };
+    const char *hidden = "maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no";
+    const int policies[] = {ALT_URL_MODE_MAP_WHEN_RGI, ALT_URL_MODE_CARDS_ALWAYS};
+    const int rgi_edges[] = {0, 1, 0};
+    const int zones[] = {ALT_ZONE_FULLSCREEN, ALT_ZONE_SPORTSCREEN,
+                         ALT_ZONE_CLASSICSCREEN, ALT_ZONE_FULLSCREEN};
+    for (unsigned l = 0; l < sizeof(visible) / sizeof(visible[0]); ++l) {
+        alt_layout_set(visible[l].layout);
+        for (unsigned p = 0; p < sizeof(policies) / sizeof(policies[0]); ++p) {
+            alt_url_mode_set(policies[p]);
+            for (unsigned r = 0; r < sizeof(rgi_edges) / sizeof(rgi_edges[0]); ++r) {
+                alt_rgi_active_set(rgi_edges[r]);
+                for (unsigned z = 0; z < sizeof(zones) / sizeof(zones[0]); ++z) {
+                    const char *expected = zones[z] == ALT_ZONE_FULLSCREEN
+                        ? visible[l].url : visible[1].url;
+                    if (policies[p] == ALT_URL_MODE_MAP_WHEN_RGI && rgi_edges[r])
+                        expected = hidden;
+                    alt_zone_mode_set(zones[z]);
+                    assert(!strcmp(alt_cluster_url(), expected));
+                    assert(alt_layout_get() == visible[l].layout);
+                }
+            }
+        }
+    }
+    alt_rgi_active_set(0);
+    alt_url_mode_set(ALT_URL_MODE_MAP_WHEN_RGI);
+    alt_layout_set(ALT_LAYOUT_RIGHT);
+    alt_zone_mode_set(ALT_ZONE_FULLSCREEN);
+}
+
 int main(void) {
     alarm(10);
+    cluster_url_policy();
     cf_ok = 1;
+    alt_enabled = 1;
+    alt_syms_ok = 1;
     cf_ret = retain_object;
     cf_rel = release_object;
     cf_str = make_string;
+    cf_getcstr = fake_getcstr;
     cf_dictm = make_dict;
     cf_dictset = dict_set;
     cf_dictseti = dict_integer;
     cf_arrm = make_array;
     cf_arrappi64 = array_append;
     dict_keycb = dict_valcb = arr_cb = (void *)1;
+    cf_bool_true = &fake_bool_true;
+    cf_bool_false = &fake_bool_false;
     sess_sendcmd = send_command;
     fake_cf_t *one = make_object(), *two = make_object();
     one->session = 1;
@@ -374,7 +503,7 @@ int main(void) {
     uint8_t steps = 8;
     zoom_on_cmd(0, 0, &steps, 1, NULL);
     for (int i = 0; i < 3; ++i)
-        assert(!alt_send_cluster_night_mode(1, i == 2, "test"));
+        assert(!alt_send_cluster_night_mode_seq(1, i == 2, "test", ++test_night_seq));
     for (int i = 1; i <= 3; ++i) {
         uint8_t area[3] = {(uint8_t)(i % 3), 250, 0};
         zone_on_cmd(0, 0, area, 3, NULL);
@@ -433,6 +562,139 @@ int main(void) {
         assert(pthread_cond_timedwait(&test_cond, &test_lock, &until) != ETIMEDOUT);
     assert(acks[ack_count - 1].mode == 1 && acks[ack_count - 1].status == -6729);
     pthread_mutex_unlock(&test_lock);
+    /* suggestUI control command interception and showUI dispatch. */
+    {
+        fake_cf_t *cmd_other = make_string(NULL, "updateFeedback", 0);
+        fake_cf_t *cmd_suggest = make_string(NULL, "suggestUI", 0);
+        void *resp_ptr = (void *)0xdeadbeef;
+        hook_control_ctx_t ctrl = {0};
+
+        ctrl.session = one;
+        ctrl.command = cmd_other;
+        ctrl.response_out = &resp_ptr;
+        alt_on_control(&ctrl);
+        assert(!ctrl.handled && resp_ptr == (void *)0xdeadbeef);
+
+        /* Uncommitted session two: suggestUI is claimed/acked, no showUI queued. */
+        memset(&ctrl, 0, sizeof(ctrl));
+        resp_ptr = (void *)0xdeadbeef;
+        ctrl.session = two;
+        ctrl.command = cmd_suggest;
+        ctrl.response_out = &resp_ptr;
+        block_worker();
+        alt_on_control(&ctrl);
+        assert(ctrl.handled && ctrl.result == 0 && resp_ptr == NULL);
+        pthread_mutex_lock(&g_alt_cmd_lock);
+        assert(g_alt_commands.count == 0);
+        pthread_mutex_unlock(&g_alt_cmd_lock);
+
+        /* Active session one: suggestUI claims/acks and queues showUI with current RGI URL. */
+        alt_rgi_active_set(1);
+        memset(&ctrl, 0, sizeof(ctrl));
+        resp_ptr = (void *)0xdeadbeef;
+        ctrl.session = one;
+        ctrl.command = cmd_suggest;
+        ctrl.response_out = &resp_ptr;
+        alt_on_control(&ctrl);
+        assert(ctrl.handled && ctrl.result == 0 && resp_ptr == NULL);
+        pthread_mutex_lock(&g_alt_cmd_lock);
+        assert(g_alt_commands.count == 1 &&
+               g_alt_commands.items[0].key == ALT_COMMAND_SHOW_UI);
+        pthread_mutex_unlock(&g_alt_cmd_lock);
+        unblock_worker();
+
+        alt_deadline_after_ms(&until, 1500);
+        pthread_mutex_lock(&test_lock);
+        for (;;) {
+            int found = 0;
+            for (unsigned i = 0; i < sent_count; ++i) {
+                if (!strcmp(sent[i].type, "showUI") &&
+                    !strcmp(sent[i].url, "maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no")) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (found)
+                break;
+            assert(pthread_cond_timedwait(&test_cond, &test_lock, &until) != ETIMEDOUT);
+        }
+        pthread_mutex_unlock(&test_lock);
+        alt_rgi_active_set(0);
+        release_object(cmd_other);
+        release_object(cmd_suggest);
+    }
+    /* View-area switches and showUI.  A switch that keeps the URL sends nothing more:
+     * the compact safe area is off centre, so the phone lays the card out again by
+     * itself.  A switch that changes the URL sends the new URL once.  The URLs are
+     * spelled out here, independently of the production constants. */
+    {
+        const char *off_center = "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=topAligned&showSpeedLimit=no";
+        const char *off_right = "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=rightAligned&showSpeedLimit=no";
+        const char *map_center = "maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no";
+        unsigned shown;
+        /* two safe areas with one centre x leave a third-party card misplaced */
+        assert(2 * CLASSICSCREEN_SAFE_X + CLASSICSCREEN_SAFE_W != 2 * FULL_SAFE_X + FULL_SAFE_W);
+        assert(2 * SMALLSCREEN_SAFE_X + SMALLSCREEN_SAFE_W != 2 * FULL_SAFE_X + FULL_SAFE_W);
+        assert(CLASSICSCREEN_SAFE_X == 538 && CLASSICSCREEN_SAFE_W == 360);
+
+        expect_show_ui_total(0, &shown); /* quiescent: nothing pending */
+        alt_layout_set(ALT_LAYOUT_CENTER);
+        assert(!alt_show_ui_for_mode(1, alt_zone_mode_get(), "test"));
+        assert(!strcmp(wait_show_ui(++shown), off_center));
+
+        /* Centre keeps its URL in every zone: no showUI follows a switch */
+        switch_zone(ALT_ZONE_CLASSICSCREEN);
+        expect_show_ui_total(shown, NULL);
+        switch_zone(ALT_ZONE_FULLSCREEN);
+        expect_show_ui_total(shown, NULL);
+        switch_zone(ALT_ZONE_SPORTSCREEN);
+        expect_show_ui_total(shown, NULL);
+        switch_zone(ALT_ZONE_FULLSCREEN);
+        expect_show_ui_total(shown, NULL);
+
+        /* map only (cards hidden during guidance): one URL for every zone and layout */
+        alt_rgi_active_set(1);
+        assert(!alt_show_ui_for_mode(1, alt_zone_mode_get(), "test"));
+        assert(!strcmp(wait_show_ui(++shown), map_center));
+        switch_zone(ALT_ZONE_CLASSICSCREEN);
+        switch_zone(ALT_ZONE_FULLSCREEN);
+        expect_show_ui_total(shown, NULL);
+        alt_rgi_active_set(0);
+        assert(!alt_show_ui_for_mode(1, alt_zone_mode_get(), "test"));
+        assert(!strcmp(wait_show_ui(++shown), off_center));
+
+        /* a failed switch sends no showUI */
+        {
+            uint8_t area[3] = {ALT_ZONE_CLASSICSCREEN, 0, 0};
+            unsigned failed_before;
+            pthread_mutex_lock(&test_lock);
+            fail_view = 1;
+            failed_before = ack_count;
+            pthread_mutex_unlock(&test_lock);
+            zone_on_cmd(0, 0, area, 3, NULL);
+            alt_deadline_after_ms(&until, 1500);
+            pthread_mutex_lock(&test_lock);
+            while (ack_count == failed_before)
+                assert(pthread_cond_timedwait(&test_cond, &test_lock, &until) != ETIMEDOUT);
+            assert(acks[ack_count - 1].mode == ALT_ZONE_CLASSICSCREEN &&
+                   acks[ack_count - 1].status == -6729);
+            fail_view = 0;
+            pthread_mutex_unlock(&test_lock);
+            expect_show_ui_total(shown, NULL);
+            switch_zone(ALT_ZONE_FULLSCREEN);
+            expect_show_ui_total(shown, NULL);
+        }
+
+        /* Left and Right change on the way in: one showUI each way */
+        alt_layout_set(ALT_LAYOUT_RIGHT);
+        assert(!alt_show_ui_for_mode(1, alt_zone_mode_get(), "test"));
+        assert(!strcmp(wait_show_ui(++shown), off_right));
+        switch_zone(ALT_ZONE_CLASSICSCREEN);
+        assert(!strcmp(wait_show_ui(++shown), off_center));
+        switch_zone(ALT_ZONE_FULLSCREEN);
+        assert(!strcmp(wait_show_ui(++shown), off_right));
+        expect_show_ui_total(shown, NULL);
+    }
     /* Concurrent rapid area changes exercise real completion/state reads. */
     for (unsigned i = 0; i < 24; ++i) {
         uint8_t area[3] = {(uint8_t)(i % 3), 0, 0};
@@ -442,7 +704,7 @@ int main(void) {
     block_worker();
     steps = 8;
     zoom_on_cmd(0, 0, &steps, 1, NULL);
-    assert(!alt_send_cluster_night_mode(1, 0, "old"));
+    assert(!alt_send_cluster_night_mode_seq(1, 0, "old", ++test_night_seq));
     publish_owner(two, 2);
     alt_command_revoke(1);
     steps = 1;

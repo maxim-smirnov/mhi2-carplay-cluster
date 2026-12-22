@@ -47,7 +47,8 @@ fn header_pack_matches_reference() {
 #[test]
 fn lsp_pack_matches_reference() {
     let e = LinkEngine::new(LinkConfig::default());
-    assert_eq!(e.lsp.pack(), hex("011effff0fa001f404030a00010b02010c0102"));
+    // max_len 4096 (0x1000) since 9bed7097: album-art bursts must not kill the link.
+    assert_eq!(e.lsp.pack(), hex("011e10000fa001f404030a00010b02010c0102"));
     assert_eq!(LinkSynchronizationPayload::parse(&e.lsp.pack()), Some(e.lsp.clone()));
 }
 
@@ -57,7 +58,7 @@ fn initiator_start_emits_marker_and_syn() {
     e.start(true, 0);
     let mut expected = IAP2_MARKER.to_vec();
     expected.extend_from_slice(&hex(
-        "ff5a001d80630000a7011effff0fa001f404030a00010b02010c010210",
+        "ff5a001d80630000a7011e10000fa001f404030a00010b02010c0102fe",
     ));
     assert_eq!(e.take_output(), expected);
     assert_eq!(e.state(), LinkState::Negotiate);
@@ -193,6 +194,25 @@ fn resync_skips_garbage() {
     noisy.extend_from_slice(&frame(0x40, 0x2B, 100, 10, Some(b"x")));
     e.feed(&noisy, 0);
     assert_eq!(e.poll_event(), Some(Event::Control(b"x".to_vec())));
+}
+
+#[test]
+fn duplicate_out_of_order_packet_is_delivered_once() {
+    let mut e = handshaken();
+    e.feed(&frame(0x40, 0x2C, 99, 10, Some(b"two")), 0);
+    e.feed(&frame(0x40, 0x2C, 99, 10, Some(b"two")), 1);
+    e.feed(&frame(0x40, 0x2B, 99, 10, Some(b"one")), 2);
+    assert_eq!(e.poll_event(), Some(Event::Control(b"one".to_vec())));
+    assert_eq!(e.poll_event(), Some(Event::Control(b"two".to_vec())));
+    assert_eq!(e.poll_event(), None);
+}
+
+#[test]
+fn reset_with_ack_bit_does_not_emit_after_bailout() {
+    let mut e = handshaken();
+    e.feed(&frame(0x50, 0x2B, 99, 10, Some(b"nope")), 0);
+    assert_eq!(e.state(), LinkState::Dead);
+    assert!(e.take_output().is_empty());
 }
 
 fn hex(s: &str) -> Vec<u8> {

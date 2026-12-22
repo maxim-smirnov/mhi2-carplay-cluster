@@ -20,6 +20,15 @@ public final class AltScreenStartupTest {
         f.setAccessible(true);
         return f;
     }
+    /* This test isolates the context worker. Transport/lifecycle validation is
+     * exercised with the real module in AltscreenControlTransportTest. */
+    private static void setRendererReady(boolean ready) throws Exception {
+        Object lock = field("LOCK").get(null);
+        synchronized (lock) {
+            field("rendererReady").setBoolean(null, ready);
+            lock.notifyAll();
+        }
+    }
     private static final class Display implements InvocationHandler {
         final LinkedBlockingQueue<Integer> writes = new LinkedBlockingQueue<Integer>();
         final CountDownLatch bounce = new CountDownLatch(1);
@@ -27,6 +36,7 @@ public final class AltScreenStartupTest {
         volatile boolean holdBounce;
         volatile int current = 74;
         volatile int rate = 30;
+        volatile int rateCalls = 0;
 
         public Object invoke(Object proxy, Method method, Object[] args) throws Exception {
             String name = method.getName();
@@ -39,6 +49,7 @@ public final class AltScreenStartupTest {
                 }
             } else if ("setUpdateRate".equals(name)) {
                 rate = ((Integer)args[1]).intValue();
+                rateCalls++;
             } else if ("getCurrentContextID".equals(name)) {
                 return Integer.valueOf(current);
             }
@@ -58,25 +69,24 @@ public final class AltScreenStartupTest {
                 "physical context changed before a renderer frame was ready");
         }
     }
-    private static void publishStop() throws Exception {
-        Object lock = field("LOCK").get(null);
-        synchronized (lock) {
-            field("connected").setBoolean(null, false);
-            field("desiredCtx").setInt(null, 74);
-            lock.notifyAll();
-        }
+    private static void publishStop(AltScreenModule module) throws Exception {
+        field("enabled").setBoolean(module, true);
+        module.stop();
+        check(!field("rendererReady").getBoolean(null), "stop retained the previous session's readiness");
     }
     public static void main(String[] args) throws Exception {
         Log.setLevel(-1);
         final AltScreenModule module = new AltScreenModule();
         Display display = new Display();
         String scenario = args[0];
+        boolean fpkNoRate = "fpk-no-rate".equals(scenario);
+        field("useMostEncoderRate").setBoolean(null, !fpkNoRate);
         display.holdBounce = "bounce-loss".equals(scenario);
         field("dm").set(module, display.manager());
         field("connected").setBoolean(null, true);
         field("desiredCtx").setInt(null, 81);
-        if ("warm".equals(scenario) || display.holdBounce)
-            AltScreenModule.setRendererReady(true);
+        if ("warm".equals(scenario) || fpkNoRate || display.holdBounce)
+            setRendererReady(true);
         final CountDownLatch started = new CountDownLatch(1);
         Thread worker = new Thread(new Runnable() {
             public void run() {
@@ -96,7 +106,7 @@ public final class AltScreenStartupTest {
 
         if ("stop".equals(scenario)) {
             display.expectQuiet();
-            publishStop();
+            publishStop(module);
             display.expect(74);
             display.expectQuiet();
             check(display.rate == 30, "stock frame rate was not restored");
@@ -104,25 +114,30 @@ public final class AltScreenStartupTest {
             if ("cold".equals(scenario)) {
                 display.expectQuiet();
                 check(!field("videoAvailable").getBoolean(null), "unexpected video");
-                AltScreenModule.setRendererReady(true);
+                setRendererReady(true);
             } else if (display.holdBounce) {
                 check(display.bounce.await(3, TimeUnit.SECONDS), "bounce did not start");
                 display.expect(72);
-                AltScreenModule.setRendererReady(false);
+                setRendererReady(false);
                 display.holdBounce = false;
                 display.release.countDown();
                 display.expectQuiet();
-                AltScreenModule.setRendererReady(true);
+                setRendererReady(true);
             }
             display.expect(72);
             display.expect(81);
             check(!field("videoAvailable").getBoolean(null), "PRISM required decoded video");
             display.expectQuiet();
-            AltScreenModule.setRendererReady(false);
-            publishStop();
+            publishStop(module);
             display.expect(74);
             display.expectQuiet();
-            check(!AltScreenModule.isConnected() && display.rate == 30, "release failed");
+            if (fpkNoRate) {
+                check(!AltScreenModule.isConnected() && display.rateCalls == 0,
+                    "FPK direct-LVDS must never call setUpdateRate, got " + display.rateCalls);
+            } else {
+                check(!AltScreenModule.isConnected() && display.rate == 30 && display.rateCalls > 0,
+                    "release failed");
+            }
         }
         System.out.println("AltScreenStartupTest: " + scenario + " PASS");
     }

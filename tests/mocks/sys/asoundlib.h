@@ -22,12 +22,18 @@ typedef struct {
 } snd_pcm_channel_info_t;
 typedef struct { int channel, status; unsigned underrun; } snd_pcm_channel_status_t;
 #define SND_PCM_CHANNEL_PLAYBACK 0
+#define SND_PCM_CHANNEL_CAPTURE 1
 #define SND_PCM_MODE_BLOCK 1
 #define SND_PCM_SFMT_S16_LE 2
+#define SND_PCM_SFMT_S32_LE 12
 #define SND_PCM_OPEN_PLAYBACK 1
+#define SND_PCM_OPEN_CAPTURE 2
 #define SND_PCM_START_FULL 1
 #define SND_PCM_STOP_STOP 1
+#define SND_PCM_STATUS_READY 1
 #define SND_PCM_STATUS_RUNNING 4
 #define SND_PCM_STATUS_UNDERRUN 5
+#define SND_PCM_STATUS_ERROR 10000
+#define SND_PCM_STATUS_CHANGE 10001
 #define PLUGIN_DISABLE_MMAP 1
 #endif

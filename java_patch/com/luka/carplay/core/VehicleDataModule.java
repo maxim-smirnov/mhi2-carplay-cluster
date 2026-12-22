@@ -5,6 +5,7 @@
  *   speed           DSICarVehicleStates DynamicVehicleInfoHighFrequent (CAN wheel speed;
  *                   realVehicleSpeed preferred over the displayed vehicleSpeed)
  *   reverse gear    DSIGeneralVehicleStates updateReverseGear
+ *   parking brake   DSIGeneralVehicleStates updateParkingBrake (GEAR_PARK fallback at standstill)
  *   standstill      DSIGeneralVehicleStates updateVehicleStandstill (speed 0 while the car
  *                   stands, in case the speed stream only reports changes)
  *   fuel warning    DSIGeneralVehicleStates updateTankInfo
@@ -62,19 +63,22 @@ public final class VehicleDataModule implements Module {
     /* CarConstants / stock attribute ids. */
     private static final int ATTR_BCCURRENTRANGE1 = 8, ATTR_BCOUTSIDETEMPERATURE = 65,
                              ATTR_BCTOTALCURRENTRANGE = 69;
-    private static final int ATTR_TANKINFO = 4, ATTR_REVERSEGEAR = 20, ATTR_VEHICLESTANDSTILL = 22;
+    private static final int ATTR_TANKINFO = 4, ATTR_REVERSEGEAR = 20, ATTR_VEHICLESTANDSTILL = 22,
+                             ATTR_PARKINGBRAKE = 28, ATTR_AUTOMATICGEARSHIFTTRANSMODE = 32;
     private static final int ATTR_DYNAMICVEHICLEINFOHIGHFREQUENT = 14;
 
     /* hook/vehicle/vehicle_hook.h */
     static final int VALID_SPEED = 0x01, VALID_GEAR = 0x02, VALID_RANGE = 0x04,
                      VALID_TEMP = 0x08, VALID_WARNING = 0x10;
-    static final int GEAR_DRIVE = 1, GEAR_REVERSE = 2;
+    static final int GEAR_DRIVE = 1, GEAR_REVERSE = 2, GEAR_NEUTRAL = 3, GEAR_PARK = 4;
 
     /* Latest DSI values, written by DSI threads, read by the sender. */
     private final Object state = new Object();
     private int speedCms = -1;
     private long speedAt;
     private int reverse = -1;                               /* -1 unknown, 0 no, 1 yes */
+    private int transGear = -1;                             /* -1 unknown, else GEAR_* */
+    private int parkingBrake = -1;                          /* -1 unknown, 0 off, 1 on */
     private boolean standstill;
     private int rangeKmTotal = -1, rangeKm1 = -1;
     private int tempDc = Integer.MIN_VALUE;
@@ -85,6 +89,7 @@ public final class VehicleDataModule implements Module {
      * runtime) took the whole TerminalMode and Navi bundles down.  Here it only disables this
      * module. */
     private Binding kombi, general, dynamic;
+    private FrameworkRef activeFw;
     private boolean linkFailureLogged;
     private volatile boolean tempLogged;
 
@@ -103,7 +108,8 @@ public final class VehicleDataModule implements Module {
                     new int[] { ATTR_BCCURRENTRANGE1, ATTR_BCOUTSIDETEMPERATURE, ATTR_BCTOTALCURRENTRANGE });
                 general = new Binding("DSIGeneralVehicleStates", DSIGeneralVehicleStates.class,
                     DSIGeneralVehicleStatesListener.class, new GeneralListener(),
-                    new int[] { ATTR_TANKINFO, ATTR_REVERSEGEAR, ATTR_VEHICLESTANDSTILL });
+                    new int[] { ATTR_TANKINFO, ATTR_REVERSEGEAR, ATTR_VEHICLESTANDSTILL,
+                                ATTR_PARKINGBRAKE, ATTR_AUTOMATICGEARSHIFTTRANSMODE });
                 dynamic = new Binding("DSICarVehicleStates", DSICarVehicleStates.class,
                     DSICarVehicleStatesListener.class, new DynamicListener(),
                     new int[] { ATTR_DYNAMICVEHICLEINFOHIGHFREQUENT });
@@ -118,6 +124,7 @@ public final class VehicleDataModule implements Module {
         if (general.bind(fw)) bound++;
         if (dynamic.bind(fw)) bound++;
         if (bound == 0) return false;                       /* retried by CarPlayApp */
+        activeFw = fw;
         running = true;
         sender = new Thread(new Runnable() {
             public void run() { sendLoop(); }
@@ -129,8 +136,28 @@ public final class VehicleDataModule implements Module {
         return true;
     }
 
+    private synchronized void retryUnboundBindings() {
+        if (!running || activeFw == null || !activeFw.isReady()) return;
+        boolean newlyBound = false;
+        if (kombi != null && !kombi.isBound() && kombi.bind(activeFw)) newlyBound = true;
+        if (general != null && !general.isBound() && general.bind(activeFw)) newlyBound = true;
+        if (dynamic != null && !dynamic.isBound() && dynamic.bind(activeFw)) newlyBound = true;
+        if (newlyBound) {
+            Log.i(TAG, "vehicle data late bind: kombi=" + (kombi != null && kombi.isBound())
+                + " general=" + (general != null && general.isBound())
+                + " dynamic=" + (dynamic != null && dynamic.isBound()));
+        }
+    }
+
+    private synchronized boolean allBound() {
+        return kombi != null && kombi.isBound()
+            && general != null && general.isBound()
+            && dynamic != null && dynamic.isBound();
+    }
+
     public synchronized void stop() {
         running = false;
+        activeFw = null;
         Thread t = sender;
         sender = null;
         if (t != null) t.interrupt();
@@ -138,18 +165,33 @@ public final class VehicleDataModule implements Module {
         if (general != null) general.release();
         if (dynamic != null) dynamic.release();
         synchronized (state) {
-            speedCms = -1; reverse = -1; standstill = false; rangeKmTotal = -1; rangeKm1 = -1;
+            speedCms = -1; reverse = -1; transGear = -1; parkingBrake = -1; standstill = false;
+            rangeKmTotal = -1; rangeKm1 = -1;
             tempDc = Integer.MIN_VALUE; fuelWarning = -1;
+        }
+    }
+
+    boolean moving() {
+        synchronized (state) {
+            long age = System.currentTimeMillis() - speedAt;
+            return running && speedCms >= 84 && age >= 0 && age <= SPEED_FRESH_MS;
         }
     }
 
     private void sendLoop() {
         int loggedValid = -1;
         long nextLog = 0;
+        int ticks = 0;
         while (running) {
             try { Thread.sleep(PERIOD_MS); }
             catch (InterruptedException e) { return; }
             if (!running) return;
+            ticks++;
+            /* Retry unbound Car DSI services every 2 s for the first 60 s, then every 30 s
+             * (PERIOD_MS = 200 ms), using a monotonic tick counter immune to wall-clock jumps. */
+            if (!allBound() && ((ticks <= 300 && (ticks % 10) == 0) || (ticks > 300 && (ticks % 150) == 0))) {
+                try { retryUnboundBindings(); } catch (Throwable ignored) { }
+            }
             long now = System.currentTimeMillis();
             byte[] p = snapshot(now);
             /* Log what is valid when that changes, else once a minute (speed cm/s, range km, 0.1 C). */
@@ -170,15 +212,33 @@ public final class VehicleDataModule implements Module {
     byte[] snapshot(long now) {
         int valid = 0, speed = 0, gear = 0, range = 0, temp = 0, warn = 0;
         synchronized (state) {
-            if (speedCms >= 0 && now - speedAt <= SPEED_FRESH_MS) { valid |= VALID_SPEED; speed = speedCms; }
-            else if (standstill) valid |= VALID_SPEED;           /* stands: 0 m/s is live data */
-            if (reverse >= 0) { valid |= VALID_GEAR; gear = reverse == 1 ? GEAR_REVERSE : GEAR_DRIVE; }
+            if (speedCms >= 0 && now >= speedAt && now - speedAt <= SPEED_FRESH_MS) {
+                valid |= VALID_SPEED; speed = speedCms;
+            } else if (standstill) {
+                valid |= VALID_SPEED;                           /* stands: 0 m/s is live data */
+            }
+            if (reverse == 1) { valid |= VALID_GEAR; gear = GEAR_REVERSE; }
+            else if (transGear > 0) { valid |= VALID_GEAR; gear = transGear; }
+            else {
+                gear = resolveGear(reverse, parkingBrake, (valid & VALID_SPEED) != 0, speed);
+                if (gear != 0) valid |= VALID_GEAR;
+            }
             int r = rangeKmTotal >= 0 ? rangeKmTotal : rangeKm1;
             if (r >= 0) { valid |= VALID_RANGE; range = r; }
             if (tempDc != Integer.MIN_VALUE) { valid |= VALID_TEMP; temp = tempDc; }
             if (fuelWarning >= 0) { valid |= VALID_WARNING; warn = fuelWarning; }
         }
         return encode(valid, speed, gear, range, temp, warn, now);
+    }
+
+    /* Manual-transmission fallback used only when ATTR_AUTOMATICGEARSHIFTTRANSMODE
+     * is unavailable (transGear <= 0): report GEAR_PARK strictly when the parking
+     * brake is engaged AND a live/standstill speed reading confirms 0 cm/s. */
+    static int resolveGear(int reverse, int parkingBrake, boolean speedValid, int speedCms) {
+        if (reverse == 1) return GEAR_REVERSE;
+        if (parkingBrake == 1 && speedValid && speedCms == 0) return GEAR_PARK;
+        if (reverse == 0) return GEAR_DRIVE;
+        return 0;
     }
 
     static byte[] encode(int valid, int speedCms, int gear, int rangeKm, int tempDc, int warn, long now) {
@@ -312,6 +372,10 @@ public final class VehicleDataModule implements Module {
             synchronized (state) { reverse = valid == ATTR_VALID ? (on ? 1 : 0) : -1; }
         }
 
+        public void updateParkingBrake(boolean on, int valid) {
+            synchronized (state) { parkingBrake = valid == ATTR_VALID ? (on ? 1 : 0) : -1; }
+        }
+
         public void updateVehicleStandstill(boolean on, int valid) {
             synchronized (state) { standstill = valid == ATTR_VALID && on; }
         }
@@ -319,14 +383,32 @@ public final class VehicleDataModule implements Module {
         public void updateTankInfo(TankInfo t, int valid) {
             synchronized (state) { fuelWarning = valid == ATTR_VALID && t != null ? (t.fuelWarning ? 1 : 0) : -1; }
         }
+
+        public void updateAutomaticGearShiftTransMode(int mode, int valid) {
+            int g = -1;
+            if (valid == ATTR_VALID) {
+                if (mode == DSICarVehicleStates.GEARTRANSMISSIONMODE_POSITION_P) g = GEAR_PARK;
+                else if (mode == DSICarVehicleStates.GEARTRANSMISSIONMODE_POSITION_R) g = GEAR_REVERSE;
+                else if (mode == DSICarVehicleStates.GEARTRANSMISSIONMODE_POSITION_N) g = GEAR_NEUTRAL;
+                else if (mode >= DSICarVehicleStates.GEARTRANSMISSIONMODE_POSITION_D
+                        && mode <= DSICarVehicleStates.GEARTRANSMISSIONMODE_POSITION_OFFROAD) g = GEAR_DRIVE;
+            }
+            synchronized (state) { transGear = g; }
+        }
     }
 
     private final class DynamicListener implements DSICarVehicleStatesListener {
         public void updateDynamicVehicleInfoHighFrequent(DynamicVehicleInfoHighFrequent d, int valid) {
-            if (valid != ATTR_VALID || d == null) return;
+            if (valid != ATTR_VALID || d == null) {
+                synchronized (state) { speedCms = -1; }
+                return;
+            }
             CarBCSpeed s = d.realVehicleSpeed != null && d.realVehicleSpeed.speedValueState == BC_VALID
                 ? d.realVehicleSpeed : d.vehicleSpeed;
-            if (s == null || s.speedValueState != BC_VALID) return;
+            if (s == null || s.speedValueState != BC_VALID) {
+                synchronized (state) { speedCms = -1; }
+                return;
+            }
             synchronized (state) {
                 speedCms = speedToCms(s.speedValue, s.speedUnit);
                 speedAt = System.currentTimeMillis();

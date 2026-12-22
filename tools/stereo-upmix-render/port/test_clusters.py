@@ -30,7 +30,7 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 HOOK = os.path.join(ROOT, "hook", "audio")
 BUILD = os.path.join(ROOT, "build", "scene_port")
 import os as _os; _REPO = _os.path.normpath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '../../..')); _WS = _os.environ.get('AUDI_WORKSPACE', _os.path.expanduser('~/Desktop/AUDI_2'))  # sibling firmware/data dirs
-FIXTURES = _WS + "/upmix-data/scene_port_fixtures_2026-10-17"
+FIXTURES = _WS + "/upmix-data/scene_port_fixtures_2026-11-11"
 sys.path.insert(0, os.path.join(HERE, ".."))
 import scene_upmix  # noqa: E402  (the reference; never edited here)
 
@@ -43,7 +43,9 @@ def parse_header():
     text = open(os.path.join(HOOK, "scene_engine.h")).read()
     defs = {}
     for m in re.finditer(r"^#define[ \t]+(SCENE_\w+)[ \t]+([^\n]+?)[ \t]*(?:/\*[^\n]*)?$", text, re.M):
-        defs[m.group(1)] = int(eval(m.group(2), {}, dict(defs)))
+        # C float literals ("1000.0f", "(-0.15f)") parse too: strip the f suffix after digits;
+        # int-valued expressions stay int (the ctypes array dims below need them)
+        defs[m.group(1)] = eval(re.sub(r"(?<=[\d.])f(?![\w.])", "", m.group(2)), {}, dict(defs))
     types = {"int": ctypes.c_int, "float": ctypes.c_float, "uint32_t": ctypes.c_uint32}
     structs = {}
     for m in re.finditer(r"struct (\w+) \{([^}]*)\}", text, re.S):
@@ -73,8 +75,7 @@ def build_lib(path):
     lib = os.path.join(BUILD, "libscene_clusters.so") if path is None else path
     if path is None:
         subprocess.check_call(["cc", "-O2", "-std=gnu99", "-ffp-contract=off", "-Wall", "-Wextra", "-fPIC",
-                               "-shared", "-I" + HOOK, os.path.join(HOOK, "scene_clusters.c"),
-                               os.path.join(HOOK, "scene_engine_math.c"), "-lm", "-o", lib])
+                               "-shared", "-I" + HOOK, os.path.join(HOOK, "scene_clusters.c"), "-lm", "-o", lib])
     return ctypes.CDLL(lib)
 
 

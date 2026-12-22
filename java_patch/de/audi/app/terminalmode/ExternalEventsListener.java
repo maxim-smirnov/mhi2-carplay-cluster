@@ -50,6 +50,25 @@ public class ExternalEventsListener
 
     public static final int ACTION_PROXY_DEBOUNCE_TIME = 70;
     private static final String LOGCLASS = "ExternalEventsListener";
+    /* HFP active call state is pushed to wireless-daemon/SI via CarPlaySettingsServer (:19811). */
+    private static volatile boolean hfpCallActive;
+
+    public static boolean isHfpCallActive() {
+        return hfpCallActive;
+    }
+
+    private static void publishHfpCallActive(boolean active) {
+        hfpCallActive = active;
+        try {
+            com.luka.carplay.connectivity.CarPlaySettingsUi.setHfpCallActive(active);
+        } catch (Throwable t) {
+            /* best-effort mirror for native SI active-call protection */
+        }
+    }
+    /* keep line alignment intact for java_patch_cn/ExternalEventsListener.patch */
+    /* */
+    /* */
+    /* */
     private final LogChannel logger;
     private final IContext context;
     private volatile ServiceRegistration phoneServiceRegistration;
@@ -197,20 +216,22 @@ public class ExternalEventsListener
                         "<- [%1.updateTelState]",
                         LOGCLASS
                     );
+                    boolean callActive = telState.getCallActive();
+                    publishHfpCallActive(callActive);
                     ExternalEventsListener.this.context
                         .getCommandListHelper()
                         .create()
                         .addSingle(
                             new PhoneStateUpdate(
                                 ExternalEventsListener.this.context,
-                                telState.getCallActive(),
+                                callActive,
                                 ExternalEventsListener.this.stateHandler
                             )
                         )
                         .execute("ExternalEventsListener.updateTelState");
                     ExternalEventsListener.this.smartphoneProperties
                         .getPropertyMUHFPPhonecallActive()
-                        .accept(new Boolean(telState.getCallActive()));
+                        .accept(new Boolean(callActive));
                 }
             },
             new Hashtable(0)
@@ -231,6 +252,7 @@ public class ExternalEventsListener
         }
         this.lastActionProxyCall.accept(null);
         this.logger.log(1000000, "[%1.deinit]", LOGCLASS);
+        this.publishHfpCallActive(false);
         PdcSmallStageGuard.reset();
         this.context.removeActionProxyListener(this);
         this.eventBus.unregisterListener(this);

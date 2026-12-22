@@ -1,7 +1,7 @@
 /*
- * apac_bridge.h — the hook's C view of the APAC decoder.
+ * apac_bridge.h — the hook's C view of the APAC decoder port.
  *
- * Our decoder under apac_decoder/ is C++; the hook is C.  This is the whole seam
+ * The port under apac_decoder/ is C++; the hook is C.  This is the whole seam
  * between them: one opaque handle and a versioned C function table, with no
  * C++ types crossing over.  The table lets the main LD_PRELOAD hook dlopen the
  * decoder only when Spatial audio is enabled; ordinary CarPlay remains usable
@@ -42,14 +42,14 @@ enum {
     SPA_APAC_ERR_INIT = 5,          /* Decoder::Initialize refused the config */
     SPA_APAC_ERR_CHANNELS = 6,      /* outside the decoder's 1..16 channel capacity */
     SPA_APAC_ERR_FRAME_LENGTH = 7,  /* not 1024 samples per packet */
-    SPA_APAC_ERR_DECODE = 8,        /* one packet failed; see the decoder status */
+    SPA_APAC_ERR_DECODE = 8,        /* one packet failed; see the port status */
     SPA_APAC_ERR_OUTPUT_SPACE = 9
 };
 
 typedef struct spa_apac_decoder spa_apac_decoder_t;
 
 enum {
-    SPA_APAC_CODEC_ABI_VERSION = 1,
+    SPA_APAC_CODEC_ABI_VERSION = 5,
     SPA_APAC_MAX_CHANNELS = 16,
     SPA_APAC_FRAME_LENGTH = 1024
 };
@@ -59,6 +59,10 @@ typedef struct {
     uint32_t frameLength;
     uint32_t sampleRate;
     uint32_t channelLayoutTag; /* cookie GlobalConfig layout; 0 means unspecified */
+    uint8_t numElements;       /* codecConfigs[0].numElements (clamped to SPA_APAC_MAX_CHANNELS) */
+    uint8_t hasRemap;          /* codecConfigs[0].hasRemap (0 or 1) */
+    uint8_t elementTypes[SPA_APAC_MAX_CHANNELS]; /* 0=SCE, 1=CPE, 3=LFE */
+    uint8_t remap[SPA_APAC_MAX_CHANNELS];        /* output permutation when hasRemap != 0 */
 } spa_apac_stream_info_t;
 
 /* Parse `cookie` (the whole SETMAGICCOOKIE payload, atom chain and all) and
@@ -86,6 +90,14 @@ int spa_apac_decode_s16(spa_apac_decoder_t *decoder,
                         const uint8_t *packet, size_t length,
                         int16_t *out, size_t outCapacity, uint32_t *framesOut);
 
+/* Decode one APAC packet directly to IEEE-754 float32 (1.0f == 0 dBFS,
+ * unclipped on > 0 dBFS inter-sample peaks) in the decoder's own channel
+ * order, writing straight into `out` with zero bounce buffer.  Same capacity
+ * units and flush rule as spa_apac_decode_s16(). */
+int spa_apac_decode_f32(spa_apac_decoder_t *decoder,
+                        const uint8_t *packet, size_t length,
+                        float *out, size_t outCapacity, uint32_t *framesOut);
+
 /* APACDecoder::Reset — clears the filter banks' overlap-add memory only, which
  * is what a FLUSHBUFFERED has to do.  The next packet is then windowed against
  * silence rather than against the frame before the flush. */
@@ -105,6 +117,8 @@ typedef struct {
                   uint32_t *, uint32_t *, uint32_t *);
     int (*decodeS16)(spa_apac_decoder_t *, const uint8_t *, size_t,
                      int16_t *, size_t, uint32_t *);
+    int (*decodeF32)(spa_apac_decoder_t *, const uint8_t *, size_t,
+                     float *, size_t, uint32_t *);
     void (*reset)(spa_apac_decoder_t *);
     void (*destroy)(spa_apac_decoder_t *);
     int (*getInfo)(const spa_apac_decoder_t *, spa_apac_stream_info_t *);

@@ -3,7 +3,7 @@
 #
 # Replaces the old VM-SSH recipe (root@192.168.64.16 + stock ntoarmv7-gcc 4.4.2).
 # Now uses the self-contained image `qnx65-armv7-toolchain`
-# (https://github.com/luka-dev/qnx65-armv7-toolchain, GCC 8.5). No VM required.
+# (https://github.com/luka-dev/qnx65-armv7-toolchain, GCC 15.3 / 8.5). No VM required.
 #
 #   ./scripts/build_renderers.sh            # build both renderers
 #   ./scripts/build_renderers.sh grid       # maneuver_render with -DCR_DEBUG_GRID
@@ -20,9 +20,10 @@ set -e
 [ "$#" -le 1 ] || { echo "usage: ./scripts/build_renderers.sh [grid]"; exit 2; }
 [ "$#" -eq 0 ] || [ "$1" = "grid" ] || { echo "usage: ./scripts/build_renderers.sh [grid]"; exit 2; }
 
-IMG="qnx65-armv7-toolchain:${QNX_TOOLCHAIN_VARIANT:-latest}"   # QNX_TOOLCHAIN_VARIANT as in build_hook_common.sh
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+. "$SCRIPT_DIR/qnx_toolchain.sh"
+IMG="qnx65-armv7-toolchain:$(resolve_qnx_toolchain_variant)"
 GRID=""
 [ "$1" = "grid" ] && GRID="-DCR_DEBUG_GRID"
 
@@ -34,7 +35,12 @@ fi
 
 echo "=== Cluster Renderer Build (Docker $IMG) ==="
 
-docker run --rm --platform=linux/amd64 -v "$PROJECT_DIR":/src "$IMG" bash -c '
+DOCKER_USER_ARGS=()
+DOCKER_UID="$(resolve_docker_build_user)"
+[ -n "$DOCKER_UID" ] && DOCKER_USER_ARGS=(--user "$DOCKER_UID")
+rm -f "$PROJECT_DIR/build/maneuver_render" "$PROJECT_DIR/build/altscreen_render" "$PROJECT_DIR/build/libmaneuver_scene.a"
+
+docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" -v "$PROJECT_DIR":/src "$IMG" bash -c '
   set -e
   export PATH=/opt/qnx650/host/linux/x86/usr/bin:$PATH
   export QNX_HOST=/opt/qnx650/host/linux/x86 QNX_TARGET=/opt/qnx650/target/qnx6

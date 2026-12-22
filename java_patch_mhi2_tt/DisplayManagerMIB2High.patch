@@ -1,6 +1,6 @@
 --- a/de/audi/tghu/fwhmi/DisplayManagerMIB2High.java
 +++ b/de/audi/tghu/fwhmi/DisplayManagerMIB2High.java
-@@ -40,6 +40,8 @@
+@@ -45,6 +45,8 @@
      private static final int DC_SIZE_G24 = 158;   // stock + the +79 KDK-hoisted variants
      private static final int G24_KDK_CTX_OFFSET = 79;
      private int lastBlockedCarPlayContext = -1;
@@ -9,15 +9,15 @@
  
      public DisplayManagerMIB2High(IFrameworkAccess iframeworkaccess) {
          super(iframeworkaccess);
-@@ -179,6 +181,7 @@
-             this.dc[CTX_CARPLAY_MAP] = new DisplayContext(CTX_CARPLAY_MAP, new int[]{99});
+@@ -193,6 +195,7 @@
+             this.dc[CTX_CARPLAY_STOCK_MAP_NAV] = new DisplayContext(CTX_CARPLAY_STOCK_MAP_NAV, new int[]{98, 101, 102, 33});
          } else {
              this.defineContextsForG24();
 +            this.ttTile = TtKdkTile.install(this, this.dc, G24_KDK_CTX_OFFSET);
          }
  
          /* One-shot platform fingerprint.  The CarPlay cluster context is composed from the stock
-@@ -391,17 +394,40 @@
+@@ -407,17 +410,40 @@
  
      public void setKDKOpacity(int terminal, int opacity) {
          if (this.visibleKDKs[terminal] != DISPLAYABLE_NONE) {

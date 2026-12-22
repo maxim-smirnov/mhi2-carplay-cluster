@@ -1,4 +1,4 @@
-# Offline iAP2 bridge daemon prototype
+# Wireless iAP2 bootstrap daemon
 
 _MHI2Q wireless CarPlay — technical reference, integrated 2026-09-29._
 
@@ -6,7 +6,9 @@ _MHI2Q wireless CarPlay — technical reference, integrated 2026-09-29._
 
 [Wireless overview](README.md) · [Current stock210 lifecycle](STOCK210_RECEIVER_LIFECYCLE.md)
 
-Maintained technical reference. The evidence below distinguishes static analysis, local QNX tests and observations from the unit.
+The standard package includes the Rust daemon for Bluetooth bootstrap and session recovery. The early fixtures below document individual parts of that implementation. [Release build](../../scripts/build_wireless.sh) · [Vehicle and laboratory results](../carplay-lab/WIRELESS_COMPLETION_PLAN.md)
+
+The current SI-owned daemon also advertises RGI component 16 and vehicle/location services, forwards authenticated 5201/5202/5204 and status/location subscriptions, and handles artwork Start/Data/Success/Cancel on the negotiated file session. The bounded semantic worker uses CPRX v3 operations 9/10 with exact input replay and retained output ACKs. See [wireless production channels](WIRELESS_PRODUCTION_CHANNELS.md) for limits, native GPS routing, test commands and physical acceptance gaps. Earlier bootstrap-only descriptions below are historical.
 
 Implementation and local diagnostic paths in this record refer to the [original source directory](../../wireless/daemon/). Run `wireless/...` commands from the repository root; moving this note does not move binaries or logs.
 
@@ -51,6 +53,70 @@ interface, and answers Wi-Fi configuration and CarPlay availability after
 authentication. Tests cover fragmented bridge and CSM frames, generation
 changes, a synthetic iAP2 handshake, a phone Identify request carried through
 the bridge, and the control sequence with a synthetic MFi signer.
+
+The SI-owned build now also advertises `0x5000/0x5001` Now Playing support. After an admitted receiver starts, Rust subscribes to track/playback attributes. Updates are accepted only after identification and MFi authentication; both metadata queues are bounded at 16 frames, with a 4096-byte frame limit. The receiver worker rechecks native SI ownership and forwards CPRX v3 operation 8 outside the iAP2 timer thread. Reset/start clears pending updates. Native DIO merges track fields, and omitted playback fields retain their previous values. Two integrated QNX cycles verify Cyrillic titles, partial updates, app/state and elapsed DSI publications; [details and evidence limits](SI_STAGE2_OFFLINE.md#native-now-playing-and-hid).
+
+The [native Bluetooth API test on October 18](../archive/internal-reference-2026-10-29/carplay-lab/VPHONE_LAB.md#native-bluetooth-bootstrap-checkpoint-2026-10-18)
+found that iOS 26.6.2 rejects declaring the Identification exchange itself as
+capabilities: `1D01` in MessagesSentByAccessory and `1D00/1D02/1D03` in
+MessagesReceivedFromAccessory. These four declarations were removed; their
+protocol handlers remain unchanged. The matching test profile then received
+native `AA05`, `1D02` and Wi-Fi request `5702`. The subsequent
+[real QNX/native session](../carplay-lab/NATIVE_WIRELESS_QNX.md) exercises the
+ARM Rust daemon itself, answers `5702` and delivers `4301` after receiver
+readiness and identity IPC. The opt-in VM association adapter now enables
+native wireless PairSetup/PairVerify and media: independently decoded
+800×480 H.264 shows Maps. This uses virtual Ethernet and establishes no
+physical radio result. Its explicit
+`native-api-lab` build uses a public-fixture host signer and `ecm0` discovery;
+the default QNX build retains hardware MFi and `uap0`.
+
+### Factory identity and wireless capabilities
+
+The daemon reads the active stock DIO configuration at startup, including
+`--check-config`. It selects `IPL_CONFIG_DIR_DIO_MANAGER/dio_manager.json`,
+falls back to `IPL_CONFIG_DIR/dio_manager.json` when the DIO-specific variable
+is absent, and otherwise uses `/etc/eso/production/dio_manager.json`.
+An explicitly empty directory is an error. The factory `#`/`##` comments are
+supported; hashes and escaped quotes inside strings are preserved.
+
+| Identification field | Source |
+|---|---|
+| Name | `iap2.accessoryIdentification.displayName` |
+| Manufacturer | `iap2.accessoryIdentification.manufacturer` |
+| Firmware version | `iap2.accessoryIdentification.firmwareVersion` |
+| Model, serial, hardware version | Required `MHI2Q_CP_MODEL`, `MHI2Q_CP_SERIAL`, `MHI2Q_CP_HARDWARE`; these fields are absent from the reviewed MU1316 JSON |
+| Bluetooth transport and MAC | Daemon implementation and explicit `MHI2Q_CP_BT_MAC` |
+| Wireless transport and AP settings | Daemon implementation and verified per-unit AP configuration |
+| Message capability lists | Only messages supported by this daemon; the stock DIO lists are not copied |
+
+Legacy `MHI2Q_CP_NAME`, `MHI2Q_CP_MANUFACTURER` and `MHI2Q_CP_FIRMWARE`
+are ignored, including in older per-unit environment files. They cannot
+override the shared factory identity. There are no fallback identity strings
+when the file is missing, malformed or incomplete. Required JSON fields must
+be nonblank strings of at most 255 UTF-8 bytes without control characters;
+the file is limited to 1 MiB. Changes take effect on the next daemon launch.
+The stock JSON is read only and is never rewritten by the daemon.
+
+```mermaid
+flowchart LR
+    accTitle: Factory identity and wireless identification
+    accDescr: Stock DIO and the wireless daemon share the factory identity. The wireless daemon adds only its implemented transports and message capabilities.
+    factory_json["Active dio_manager.json"] --> stock_dio["Stock DIO"]
+    factory_json --> base_identity["Name, manufacturer, firmware"]
+    base_identity --> identification["Wireless iAP2 Identification"]
+    unit_config["Model, serial, hardware and AP config"] --> identification
+    daemon_capabilities["Daemon transports and supported messages"] --> identification
+```
+
+The file-loader/CSM regression checks conflicting legacy overrides, malformed
+and missing files, UTF-8, the size limit, and isolation from stock-only message
+lists. The minimal QNX phone fixture checks the three JSON values in the
+daemon's actual Identification response; this remains a synthetic phone test.
+The JSON parser is vendored for offline builds; see
+[vendor provenance](IAP2_VENDOR_PROVENANCE.md#-factory-configuration-parser).
+
+### Software MFi provider checks
 
 The opt-in host-only [software MFi tests](TEST_SOFTWARE_MFI.md) now generate
 synthetic RSA/SHA-1 and P-256/SHA-256 identities and verify the actual control
@@ -118,13 +184,11 @@ test-only preload redirects DNS-SD loading in the daemon process only.
 
 ## 🔐 MFi adapter and bus fault handling
 
-This is an **offline prototype**, not a complete CarPlay daemon. The actual
-QNX MFi adapter now uses `/dev/i2c8`, seven-bit address `0x11`, and QNX I²C
+The first offline prototype exercised the MFi adapter. The QNX implementation uses `/dev/i2c8`, seven-bit address `0x11`, and QNX I²C
 `devctlv` calls. It locks the bus while reading certificate blocks or signing a
 challenge. `MHI2Q_CP_MFI_PATH` and `MHI2Q_CP_MFI_ADDR` override the defaults.
 The register sequence has a mock-bus test and the QNX binary links the I²C
-and native process shims, but **no actual coprocessor transaction has been
-tested**. The sequence was checked against the exact MU1316 stock
+and native process shims, while that fixture used a simulated coprocessor. The sequence was checked against the exact MU1316 stock
 `libairplay.so` functions at `0x72ddc` (certificate) and `0x730b4`
 (signature). Both use `/dev/i2c8`, address `0x11`, I²C lock/unlock, a
 20-byte digest, 128-byte certificate chunks and two-second transfer
@@ -136,7 +200,8 @@ stock combined command. Both stock exports returned a synthetic certificate
 and signature in isolated QEMU (`receiver_bridge/out/qemu_stock_mfi_probe.log`).
 The ordinary daemon and combined receiver QEMU fixtures passed with the
 corrected shim. No physical MFi operation has been tested. Host builds still use
-`UnavailableAuth`.
+`UnavailableAuth`. Units without the hub coprocessor can import the owner's
+certificate and key files instead; see [imported MFi identity](FILE_MFI.md).
 The fault-injection QEMU run (`qemu_daemon_bridge.py --phone-probe --control-probe --mfi-retry-qemu`) makes the first combined read
 return a transient NACK and a later read report a zero transfer count. The
 ordinary daemon retried both, completed MFi authentication and reached
@@ -186,8 +251,8 @@ StartSession field 4 (the vendor codec calls it `public_key`) carries the
 receiver pairing **identifier `pi`**, not its Ed25519 `pk`. After START, the
 daemon obtains this identifier from the active receiver through IPC operation
 5 before sending StartSession. Missing/invalid identity releases the receiver
-generation and withholds StartSession. Optional `MHI2Q_CP_PAIRING_ID` is a pin
-checked against that response; obsolete `MHI2Q_CP_PUBLIC_KEY` is rejected.
+generation and withholds StartSession. Optional `CP_PAIRING_ID` is a pin
+checked against that response; obsolete `CP_PUBLIC_KEY` is rejected.
 The stock210 pairing module lives in `hook/wireless`; its media adapters and
 readiness contract now pass the [combined lifecycle test](STOCK210_RECEIVER_LIFECYCLE.md).
 The offline launcher reads a per-unit `wireless_carplay.env`; its bundled
@@ -294,8 +359,7 @@ configured by `MHI2Q_CP_AIRPLAY_PORT`. The bridge rejects a mismatched port;
 the accepted port must match the Bonjour registration and
 `CarPlayStartSession` field. The daemon requests START only when the phone's
 decoded `CarPlayAvailability` explicitly sets `wireless.available = true`.
-The current stock210 profile uses5000, as verified against the original
-receiver in QEMU; a physical phone session has not yet validated the complete path. If the bridge is absent or
+The current stock210 profile uses port 5000, verified against the original receiver in QEMU. If the bridge is absent or
 rejects START, no `CarPlayStartSession` is sent and
 the CarPlay Control worker is not started. A rejection now leaves the iAP2
 connection up so a later availability request can retry START. A successful generation is stopped
@@ -316,8 +380,7 @@ cover the later implementation and combined test.
 
 ## 🧪 Combined receiver test record
 
-The C receiver bridge now implements this gate and passes two generations in
-QEMU; it is not yet validated on the HU. A second QEMU test runs the actual
+The early QEMU receiver test exercised this gate across two generations. A second QEMU test runs the actual
 QNX/Rust `LoopbackReceiverControl` against that bridge inside stock
 `dio_manager`; two START/STOP generations and the receiver's readiness checks
 pass (`wireless/receiver_bridge/out/qemu_receiver_control.log`). This tests
@@ -341,8 +404,7 @@ with an eight-second deadline, while the iAP2 loop continues handling link
 traffic and timers. `CarPlayStartSession` is sent only after the worker reports
 a successful START for the current RFCOMM generation. A generation reset
 queues STOP behind any in-flight START; late results for old generations are
-ignored. Host tests cover a delayed START/reset and a rejected START. This
-worker path has not yet run with a real phone or receiver bridge on the HU.
+ignored. Host tests cover a delayed START/reset and a rejected START. These tests cover the worker’s behavior during a reset or rejection. The [vehicle record](../carplay-lab/WIRELESS_COMPLETION_PLAN.md) covers ordinary wireless playback.
 
 The daemon's AirPlay endpoint also needs inbound WLAN firewall access. The
 separate offline profiles in `wireless/firewall` add the factory-style CarPlay
