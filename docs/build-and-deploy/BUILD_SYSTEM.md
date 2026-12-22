@@ -195,7 +195,7 @@ Classes in the TT's MMI-in-cluster skin live in `hmi.evohighmmikombi` instead of
 bytecode patches.
 
 These are off on the TT: wireless CarPlay, the CarPlay settings menu, sound
-profiles and UpMix, console key remapping (the keys stay stock), preset shortcuts
+profiles and UpMix, preset shortcuts
 and the map on the cluster. The TT uses the stock maneuver tile; see
 [TT route guidance](../cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
 

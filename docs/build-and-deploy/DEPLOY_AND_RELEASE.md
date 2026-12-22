@@ -304,6 +304,12 @@ start):
 | `/mnt/app/carplay_tt_nokdk` | leave the stock maneuver tile alone (no tile layer) |
 | `/mnt/app/carplay_tt_rgi` | also request route guidance: `MHI2_RGI_SUBSCRIBE=1`, `MHI2_IAP2_DEVICE=/dev/ipod0` and `config=` pointed at `iap2-rgi.cfg` |
 | `/mnt/app/carplay_tt_norgi` | while requesting, send stop on the next timer tick; remove it to request again |
+| `/mnt/app/carplay_tt_keys` | console key shortcuts while CarPlay is connected, see below; works at once |
+
+With `carplay_tt_keys`, a short press of NAV opens CarPlay Maps, MEDIA opens Now
+Playing and TEL opens Phone. Hold the key for its Audi function: 0.6 s for MEDIA,
+about 1.1 s for NAV and TEL, whose press the HMI delays by 0.5 s because they also
+start the service key combinations. RADIO, MENU and BACK stay stock.
 
 Requests are off by default; passive capture comes first on the car. The CarLife
 config is never changed. `/dev/ipod0` is `mm-ipod`'s default node for the first

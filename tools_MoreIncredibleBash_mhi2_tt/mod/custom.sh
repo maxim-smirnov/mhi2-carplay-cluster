@@ -29,7 +29,7 @@ HOOKS=$APP/root/hooks
 ETC=/mnt/system/etc
 DMDT=$APP/eso/bin/apps/dmdt
 CARD=${D%/mod}
-KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk"
+KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk carplay_tt_keys"
 echo "custom.sh: CarPlay (MHI2 TT) tools"
 
 # ---- 1. markers ----

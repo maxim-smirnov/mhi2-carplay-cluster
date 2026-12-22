@@ -66,8 +66,9 @@ class ToolsTest(unittest.TestCase):
     def test_markers_logs_and_summary(self):
         (self.app / 'carplay_verbose').touch()
         out = self.run_card('# comment\n+carplay_tt_rgi\n-carplay_verbose\n+evil\n'
-                            '+../escape\n*carplay_tt_norgi\n')
+                            '+../escape\n*carplay_tt_norgi\n+carplay_tt_keys\n')
         self.assertTrue((self.app / 'carplay_tt_rgi').exists())
+        self.assertTrue((self.app / 'carplay_tt_keys').exists())
         self.assertFalse((self.app / 'carplay_verbose').exists())
         self.assertFalse((self.app / 'evil').exists())
         self.assertFalse((self.app.parent / 'escape').exists())

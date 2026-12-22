@@ -8,6 +8,7 @@
 #   carplay_tt_nocapture   run the stock mm-ipod (next phone plug)
 #   carplay_tt_norender    do not start the renderer (next phone plug)
 #   carplay_tt_nokdk       leave the stock maneuver tile alone (next restart)
+#   carplay_tt_keys        NAV, MEDIA and TEL keys open CarPlay (at once)
 #
 # Example: request route guidance with full logs
 #+carplay_verbose

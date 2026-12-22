@@ -18,7 +18,17 @@
      public static final int USB_CARPLAY_DEFAULT      = 1;
      public static final int WIFI_INTERNET_DEFAULT    = 0;
  
-@@ -877,9 +877,7 @@
+@@ -790,8 +790,7 @@
+ 
+     /** The action of a console key (ConsoleKeyCarPlay.KEY_* -> ACTION_*). */
+     public static int keyAction(int key) {
+-        int[] actions = currentKeyActions;
+-        return ConsoleKeyCarPlay.validKey(key) ? actions[key] : ConsoleKeyCarPlay.ACTION_OFF;
++        return com.luka.carplay.tt.TtKeys.action(key);
+     }
+ 
+     /** True when holding a mapped key does its car function instead of the CarPlay action. */
+@@ -877,9 +876,7 @@
      public static void boot(IFrameworkAccess framework) {
          try {
              fw = framework;
@@ -29,11 +39,10 @@
              try {
                  FlushValuesDict.register(NAMESPACE, KEY_UPMIX);
                  FlushValuesDict.register(NAMESPACE, KEY_SPATIAL);
-@@ -906,18 +904,6 @@
-                 FlushValuesDict.register(NAMESPACE, KEY_KEY_HOLD);
+@@ -907,18 +904,6 @@
              } catch (Throwable t) {
                  Log.w(TAG, "flush key not registered: " + t);
--            }
+             }
 -            try {
 -                framework.getBundleCxt().registerService(AmplifierListener.class.getName(), new AmplifierListener() {
 -                    public void updateAmplifier(int type) {
@@ -45,19 +54,11 @@
 -                }, null);
 -            } catch (Throwable t) {
 -                Log.w(TAG, "amplifier not watched, audio controls remain disabled until detected: " + t);
-             }
+-            }
              currentLevel = read();
              currentSpatial = readSpatial();
-@@ -937,7 +923,7 @@
-             currentWifiInternet = readBounded(KEY_WIFI_INTERNET, WIFI_INTERNET_DEFAULT, 0, 1);
-             currentCursorSpeed = readBounded(KEY_CURSOR_SPEED, CURSOR_SPEED_DEFAULT,
-                 CURSOR_SPEED_VERY_SLOW, CURSOR_SPEED_FAST);
--            int[] keyActions = defaultKeyActions(readBounded(KEY_CONSOLE_KEYS, 1, 0, 1) != 0,
-+            int[] keyActions = defaultKeyActions(readBounded(KEY_CONSOLE_KEYS, 0, 0, 1) != 0,
-                 readBounded(KEY_RADIO_KEY, 0, 0, 1) != 0);
-             for (int k = 0; k < keyActions.length; k++) {
-                 keyActions[k] = keyActionFromStored(
-@@ -970,12 +956,6 @@
+             currentAltScreen = readBounded(KEY_ALTSCREEN, ALTSCREEN_DEFAULT, 0, 1);
+@@ -970,12 +955,6 @@
              try {
                  if (CarPlayApp.isActive()) ConsoleKeyCarPlay.install(fw);
              } catch (Throwable t) { Log.w(TAG, "console keys boot sync: " + t); }
