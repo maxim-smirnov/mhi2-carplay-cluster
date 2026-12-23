@@ -2,7 +2,7 @@
 # carplay-tt wireless daemon loop, started by the btstack wrapper.
 # Reads the unit's hotspot settings into a private file and keeps two programs running: the iAP2
 # daemon, which gives the phone the hotspot details over Bluetooth, and the unit's own CarPlay
-# receiver, which then talks to the phone over the hotspot (picture and controls, no sound yet).
+# receiver, which then talks to the phone over the hotspot (picture, controls and sound).
 PATH=/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin:/mnt/app/armle/usr/sbin
 export PATH
 HOOKS=/mnt/app/root/hooks/wireless

@@ -1,6 +1,7 @@
 {
     global:
         _ZnwjRKSt9nothrow_t;
+        AirPlayAudioFormatToASBD;
         AirPlayCopyServerInfo;
         AirPlayGetFeatures;
         AirPlayReceiverServerCreate;
@@ -17,6 +18,11 @@
         HTTPMessageReadMessage;
         HTTPServerCreate;
         HTTPServerSetDispatchQueue;
+        RTPJitterBufferFree;
+        RTPJitterBufferInit;
+        RTPJitterBufferPutBusyNode;
+        RTPJitterBufferRead;
+        RTPJitterBufferReset;
         sendto;
         SocketGetInterfaceInfo;
         SocketRecvFrom;

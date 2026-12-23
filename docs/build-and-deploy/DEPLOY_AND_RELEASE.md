@@ -316,7 +316,7 @@ install keeps them, an uninstall removes them:
 | Album art | `carplay_tt_cover` | the cover of the CarPlay song on the media tab, if cover art is coded: `MHI2_COVER_ART=1` and `MHI2_IAP2_DEVICE=/dev/ipod0` ([how it works](../altscreen-and-video/COVER_ART_PIPELINE.md#audi-tt)) |
 | CarPlay calls | `carplay_tt_calls` | CarPlay calls in the Virtual Cockpit: `MHI2_CALLS=1` and `MHI2_IAP2_DEVICE=/dev/ipod0` ([how it works](../cluster-and-rgi/CARPLAY_TELEPHONY.md#audi-tt)) |
 | Siri key | `carplay_tt_siri` | a short press of the voice key opens Siri while CarPlay is connected; works at once ([how it works](../connect-and-usb/VEHICLE_DATA_TO_PHONE.md#audi-tt-siri-key)) |
-| Wireless CarPlay (test) | `carplay_tt_wireless` | wireless CarPlay with picture and controls, no sound yet, [see below](#audi-tt-wireless-carplay). Applies after a restart |
+| Wireless CarPlay (test) | `carplay_tt_wireless` | wireless CarPlay, [see below](#audi-tt-wireless-carplay). Applies after a restart |
 
 The CarPlay keys and the Siri key work at once, wireless CarPlay after a restart, the others from the next phone plug on. The marker files for testing stay in
 `/mnt/app` and have no row. They are read from the next phone plug on too
@@ -386,7 +386,7 @@ messages.
 
 ### Audi TT: wireless CarPlay
 
-Wireless CarPlay on the TT has its picture and controls, but no sound yet. The iPhone finds the car
+Wireless CarPlay on the TT has its picture, controls and music. The iPhone finds the car
 over Bluetooth as a CarPlay car, the daemon identifies it, answers the authentication challenge with
 the unit's own chip (`/dev/i2c8`) and hands over the hotspot name, password and channel. The iPhone
 then connects over the hotspot to a second copy of the unit's own CarPlay receiver, `dio_manager`.
@@ -397,6 +397,11 @@ The HMI then offers CarPlay as it does for a cable, and its start command opens 
 right screen and controls. The first time, the iPhone waits until you have accepted CarPlay on the
 MMI. The receiver ends after every session, as it does with a cable, and `wireless-start.sh` starts
 it again.
+
+Music comes as AAC, which nothing on the TT can decode, so the library brings FAAD2 for it. It feeds
+the receiver's own buffer ([audio_stream.c](../../hook/wireless/audio_stream.c)), and the unit plays
+it on the same output as over the cable. The iPhone is offered what the receiver takes there: 48 kHz
+stereo for music and 16 kHz for Siri and calls. Voice has not been tested over Wi-Fi yet.
 
 The cable has priority: plugging in an iPhone stops the wireless receiver until the cable is out.
 

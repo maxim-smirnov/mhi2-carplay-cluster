@@ -1,9 +1,8 @@
 /*
  * The modules of the TT's dio_manager preload, and stand-ins for what it leaves out.
  *
- * Only pairing, the encrypted session, the picture and the controls are here. The other
- * features read iAP2 in mm-ipod (capture.c), which also owns the bus to Java, and sound
- * needs the TT's own output path, so the phone is not offered any wireless audio format.
+ * Pairing, the encrypted session, the picture, the controls and sound are here. The other
+ * features read iAP2 in mm-ipod (capture.c), which also owns the bus to Java.
  *
  * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
  */
@@ -18,16 +17,19 @@ const size_t hook_module_table_count = 1;
 hook_result_t bus_init(void) { return HOOK_OK; }
 void bus_shutdown(void) {}
 
-int cp_wireless_audio_enabled(void) { return 0; }
-uint64_t cp_audio_codec_formats(void) { return 0; }
-
-int cp_wireless_audio_receive(void* jitter, uint32_t timestamp, const void* au, size_t length) {
-    (void)jitter; (void)timestamp; (void)au; (void)length;
-    return -1;
+/* The build renames the full list in audio_codec.c. On a cable the TT's receiver takes 48 kHz
+ * stereo for music and 16 kHz for voice, in both directions, so nothing else is offered here:
+ * another rate would have to go through its audio driver untested. */
+uint64_t cp_audio_codec_formats_all(void);
+uint64_t cp_audio_codec_formats(void) {
+    return cp_audio_codec_formats_all() & (CP_AUDIO_AAC_48K | CP_AUDIO_OPUS_16K);
 }
 
-int cp_wireless_audio_encode(void* jitter, uint32_t timestamp, const uint8_t* pcm, size_t length,
-                             cp_audio_emit emit, void* context) {
-    (void)jitter; (void)timestamp; (void)pcm; (void)length; (void)emit; (void)context;
-    return -1;
+/* The receiver asks for the PCM layout of a stream format. The stock answer for AAC and Opus
+ * describes the packets; audio_stream.c hands it decoded sound. */
+HOOK_EXPORT uint32_t AirPlayAudioFormatToASBD(uint64_t format, uint32_t* asbd, uint32_t* bits) {
+    static uint32_t (*real)(uint64_t, uint32_t*, uint32_t*);
+    if (cp_wireless_audio_asbd(format, asbd, bits)) return 0;
+    if (!real) real = dlsym(RTLD_NEXT, "AirPlayAudioFormatToASBD");
+    return real ? real(format, asbd, bits) : (uint32_t)-6735; /* kUnsupportedErr */
 }

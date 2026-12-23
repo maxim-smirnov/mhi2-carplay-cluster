@@ -42,3 +42,7 @@ owners. This project is not affiliated with or endorsed by any of them.
 
 `maxim-smirnov/mhi2-carplay-cluster` ports this project to plain MHI2 (Tegra3) head units, starting
 with the Audi TT 8S. Its additions are under the same license, GPL-3.0-or-later ([LICENSE](LICENSE)).
+
+Its wireless receiver decodes music with [FAAD2](https://github.com/knik0/faad2) 2.11.4
+(GPL-2.0-or-later), which `hook/mhi2/build_faad.py` downloads and builds unchanged. Code from FAAD2
+is copyright (c) Nero AG, www.nero.com
