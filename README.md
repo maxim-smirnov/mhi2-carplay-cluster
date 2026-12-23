@@ -4,12 +4,7 @@
 
 Follow the route in your Virtual Cockpit while the centre screen shows what’s playing. One M.I.B. installer brings wireless CarPlay, cluster navigation, surround sound and touchpad controls to compatible Audi MHI2Q systems.
 
-This fork adds an experimental Audi TT 8S MHI2 variant. The Java tile bridge and
-native capture with opt-in route-guidance subscription and the maneuver renderer
-on OpenKODE are implemented, and the TT card installs all of them. None of it has
-been validated on the car yet. See the [TT build](docs/build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds),
-[installation](docs/build-and-deploy/DEPLOY_AND_RELEASE.md#audi-tt-installation) and
-[route-guidance path](docs/cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
+**This fork adds the Audi TT 8S** (MHI2, Virtual Cockpit only). It has its own cards and a smaller set of features: see [Audi TT 8S](#audi-tt). Everything else on this page describes the MHI2Q build.
 
 <p align="center">
   <img src="assets/gallery/vc_full_map.jpeg" alt="Google Maps fills the Audi Virtual Cockpit, with the next turn above the speedometer" width="840" />
@@ -28,8 +23,41 @@ been validated on the car yet. See the [TT build](docs/build-and-deploy/BUILD_SY
 
 <a id="contents"></a>
 
+- **This fork** · [Audi TT 8S](#audi-tt)
 - **Features** · [Wireless CarPlay](#wireless-carplay) · [Virtual Cockpit & HUD](#virtual-cockpit-and-hud) · [5.1 / 5.1.2 Audio & UpMix](#audio-and-upmix) · [Calls & App Shortcuts](#calls-and-controls) · [Touchpad & Console Keys](#mmi-touchpad-and-console-buttons)
 - **Setup & reference** · [Which ZIP?](#installation) · [Compatibility](#requirements) · [Charge-only USB](#charge-only-usb) · [5.1.2 Amp Upgrade](#amp-512-upgrade) · [Install](#install-with-mib) · [CarPlay Settings](#mmi-settings) · [Troubleshooting](#logging) · [Uninstall](#uninstall) · [Build & Docs](#build)
+
+<a id="audi-tt"></a>
+
+## 🏁 Audi TT 8S (MHI2)
+
+The TT has an older MMI than the MHI2Q cars (Tegra 3, firmware MU1339), and the Virtual Cockpit is its only screen. This build adds to the wired CarPlay the car already has:
+
+| Feature | What it does |
+|---|---|
+| **Route guidance** | The next turn from a CarPlay navigation app, drawn in Audi's own maneuver tile |
+| **Share with Audi** | Send a place from Apple Maps to Audi navigation |
+| **Car data to iPhone** | Wheel speed, range, outside temperature and fuel warning; petrol or diesel |
+| **CarPlay keys** | `NAV` opens Maps, `MEDIA` Now Playing and `TEL` Phone. Hold the key for its Audi function |
+
+All four are off after the install. Switch them in **Telephone → Options → Connection manager → Options → CarPlay settings**. The first three apply after you reconnect the iPhone, the keys at once.
+
+Wireless CarPlay, the CarPlay map in the cluster, UpMix and sound profiles, app presets and the touchpad cursor are not part of the TT build.
+
+**Status:** tested on the host and in an emulator running the TT firmware, not yet in a car.
+
+**Install:** there is no download yet, so build the cards yourself. You need the TT's stock HMI jar and the QNX toolchain, see [TT builds](docs/build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds).
+
+```sh
+# install, uninstall and tools cards in build/
+JXE2JAR=/path/to/jxe2jar QNX_TOOLCHAIN_VARIANT=8.5 make tt
+# host tests
+make test-tt
+```
+
+Copy the install card's `mod/` folder to an empty FAT32 card and run it from M.I.B. The installer accepts only `MHI2` units of the `AU43x` train, and the uninstall card puts the stock files back. The [installation guide](docs/build-and-deploy/DEPLOY_AND_RELEASE.md#audi-tt-installation) has the details, including the tools card, which collects logs.
+
+More: [route guidance on the TT](docs/cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance) · [Java changes](java_patch_mhi2_tt/README.md) · [rescue card](rescue_MoreIncredibleBash_mhi2_tt/README.md)
 
 <a id="gallery"></a>
 <a id="features"></a>

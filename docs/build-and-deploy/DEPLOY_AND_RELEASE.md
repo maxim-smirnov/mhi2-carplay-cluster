@@ -236,14 +236,14 @@ Merged originals were removed from the tree after this note absorbed them; they 
 
 The TT card installs `carplay_hook_mhi2_tt.jar`, the iAP2 capture
 (`libcarplay_iap2_capture.so`) and the maneuver renderer (`maneuver_render`).
-Build all three and write both cards:
+Build all three and write the cards:
 
 ```sh
 JXE2JAR=/path/to/jxe2jar QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/prepare_mhi2_tt_install.sh
 ```
 
-This writes `build/install_mhi2_tt/mod/` and `build/uninstall_mhi2_tt/mod/`, each
-with a zip next to it. `SKIP_BUILD=1` reuses what `build/` holds; `NO_CAPTURE=1`
+This (or `make tt`) writes `build/install_mhi2_tt/mod/`, `build/uninstall_mhi2_tt/mod/`
+and `build/tools_mhi2_tt/mod/`, each with a zip next to it. `SKIP_BUILD=1` reuses what `build/` holds; `NO_CAPTURE=1`
 or `NO_RENDERER=1` leaves that part off the card. The install card carries a
 `VERSION` (printed by the installer) and `SHA256SUMS`.
 
