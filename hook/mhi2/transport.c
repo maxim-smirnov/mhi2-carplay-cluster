@@ -45,7 +45,13 @@ static bool known_request(uint16_t id, size_t len) {
     case IAP2_MSG_ROUTE_GUIDANCE_START: return len == 24;
     case IAP2_MSG_ROUTE_GUIDANCE_STOP: return len == 12;
     case IAP2_MSG_DEST_INFO_START:
-    case IAP2_MSG_DEST_INFO_STOP: return len == 6;
+    case IAP2_MSG_DEST_INFO_STOP:
+    case MHI2_MSG_SWAP_CALLS: return len == 6;
+    case MHI2_MSG_ACCEPT_CALL:
+    case MHI2_MSG_END_CALL:
+    case MHI2_MSG_HOLD_STATUS:
+    case MHI2_MSG_MUTE_STATUS: return len == 11;
+    case IAP2_MSG_CALL_STATE_START: return len == 38;
     case IAP2_MSG_DEST_INFO_STATUS:
     case MHI2_MSG_VEHICLE_STATUS:
     case IAP2_MSG_LOCATION_INFO: return len > 6 && len <= 256;

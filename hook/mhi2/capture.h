@@ -2,7 +2,7 @@
  * iAP2 capture inside the MHI2 mm-ipod (docs/build-and-deploy/BUILD_SYSTEM.md, Audi TT builds).
  *
  * - detour.c hands over each complete frame the driver receives and the Identify it builds.
- * - capture.c feeds route guidance, destination sharing and vehicle data from them.
+ * - capture.c feeds route guidance, destination sharing, vehicle data and calls from them.
  * - cover.c fetches the artwork the driver has received for the song.
  * - subscription.c decides when to ask the phone for route guidance; transport.c sends.
  *
@@ -15,6 +15,14 @@
 
 /* Message ids that framework/iap2_protocol.h does not name. */
 #define MHI2_MSG_AUTH_FAILED        0xAA04
+#define MHI2_MSG_CALL_STATE         0x4155
+#define MHI2_MSG_COMMUNICATIONS     0x4158
+#define MHI2_MSG_ACCEPT_CALL        0x415B
+#define MHI2_MSG_END_CALL           0x415C
+#define MHI2_MSG_SWAP_CALLS         0x415D
+#define MHI2_MSG_HOLD_STATUS        0x415F
+#define MHI2_MSG_MUTE_STATUS        0x4160
+#define MHI2_MSG_POWER              0xAE01
 #define MHI2_MSG_START_VEHICLE      0xA100
 #define MHI2_MSG_VEHICLE_STATUS     0xA101
 #define MHI2_MSG_STOP_VEHICLE       0xA102

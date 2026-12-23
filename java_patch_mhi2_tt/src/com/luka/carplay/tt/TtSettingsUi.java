@@ -52,7 +52,7 @@ public final class TtSettingsUi {
 
     private static final String[] SWITCHES = {
         TtSettings.RGI, TtSettings.DEST, TtSettings.VEHICLE, TtSettings.DIESEL, TtSettings.KEYS,
-        TtSettings.CURSOR, TtSettings.COVER
+        TtSettings.CURSOR, TtSettings.COVER, TtSettings.CALLS
     };
     public static final int ROWS = SWITCHES.length;
     private static final int ROW_VEHICLE = 2;
@@ -68,7 +68,8 @@ public final class TtSettingsUi {
             "Engine", "Sent to the iPhone with the car data. Reconnect the iPhone to apply.",
             "CarPlay keys", "NAV, MEDIA and TEL open CarPlay. Hold a key for its Audi function.",
             "Touchpad cursor", "Move a cursor with the touchpad, press the knob to tap. Reconnect the iPhone to apply.",
-            "Album art", "Song cover on the media tab. Reconnect the iPhone to apply."
+            "Album art", "Song cover on the media tab. Reconnect the iPhone to apply.",
+            "CarPlay calls", "Calls in the Virtual Cockpit. Reconnect the iPhone to apply."
         };
         TEXTS[0] = "CarPlay settings";
         System.arraycopy(rows, 0, TEXTS, TEXT_ROW - TEXT_TITLE, rows.length);

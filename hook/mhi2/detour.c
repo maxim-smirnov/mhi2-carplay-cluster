@@ -136,12 +136,13 @@ static int identify_last(void* instance, void* packet) {
 /* ---------------- installation ---------------- */
 
 static bool requests_enabled(void) {
-    const char* rgi = getenv("MHI2_RGI_SUBSCRIBE");
-    const char* dest = getenv("MHI2_DEST_SHARE");
-    const char* vehicle = getenv("MHI2_VEHICLE_DATA");
-    const char* cover = getenv("MHI2_COVER_ART");
-    return (rgi && !strcmp(rgi, "1")) || (dest && !strcmp(dest, "1")) ||
-           (vehicle && !strcmp(vehicle, "1")) || (cover && !strcmp(cover, "1"));
+    static const char* const switches[] = {"MHI2_RGI_SUBSCRIBE", "MHI2_DEST_SHARE", "MHI2_VEHICLE_DATA",
+                                           "MHI2_COVER_ART", "MHI2_CALLS"};
+    for (size_t i = 0; i < sizeof(switches) / sizeof(switches[0]); ++i) {
+        const char* value = getenv(switches[i]);
+        if (value && !strcmp(value, "1")) return true;
+    }
+    return false;
 }
 
 static void install_subscription(const uint8_t* base, void* handle, size_t page_size) {

@@ -2,6 +2,7 @@
 """Exercise the TT card scripts against a temporary root and fake E2P reader."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -507,6 +508,29 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(env[2:], ['1', '/dev/ipod0', '', '1'])
                 self.assertIn(f'config={self.hooks}/iap2-rgi.cfg,', args[1])
                 (self.switches / 'carplay_tt_rgi').unlink()
+
+    def test_library_knows_every_switch(self):
+        """detour.c edits Identify and sends only when one of its switches is set."""
+        wrapper = (ROOT / 'install_MoreIncredibleBash_mhi2_tt/mod/mm-ipod-wrapper.sh').read_text()
+        detour = (ROOT / 'hook/mhi2/detour.c').read_text()
+        switches = set(re.findall(r'\b(MHI2_\w+)=1', wrapper)) - {'MHI2_MM_IPOD_CAPTURE'}
+        self.assertIn('MHI2_CALLS', switches)
+        for name in switches:
+            self.assertIn(f'"{name}"', detour)
+
+    def test_calls(self):
+        (self.hooks / 'libcarplay_iap2_capture.so').write_bytes(b'lib')
+        real = self.app / 'armle/usr/sbin/mm-ipod.orig'
+        real.write_text(real.read_text().replace('${MHI2_DEST_SHARE:-}"',
+                                                 '${MHI2_DEST_SHARE:-}|${MHI2_CALLS:-}"'))
+        for on in (False, True):
+            if on:
+                (self.switches / 'carplay_tt_calls').touch()
+            for shell in ('sh', 'ksh'):
+                with self.subTest(on=on, shell=shell):
+                    env, args = self.run_wrapper(shell=shell)
+                    self.assertEqual(env[2:], ['', '/dev/ipod0', '', '1'] if on else [''] * 4)
+                    self.assertEqual(args, self.ARGS)   # needs no other driver config
 
     def test_renderer_starts_once(self):
         lib = self.hooks / 'libcarplay_iap2_capture.so'

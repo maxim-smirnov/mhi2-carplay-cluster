@@ -31,6 +31,7 @@ docker run --rm --pull=never --platform=linux/amd64 -v "$ROOT":/src "$IMAGE" bas
         mhi2/capture.c mhi2/cover.c mhi2/zlib_unit.c mhi2/subscription.c mhi2/transport.c \
         mhi2/detour.c mhi2/trampoline.S \
         routeguidance/rgd_hook.c routeguidance/rgd_tlv.c destination/dest_hook.c vehicle/vehicle_hook.c \
+        telephony/tel_hook.c \
         coverart/coverart_hook.c coverart/coverart_stream.c coverart/jpeg_safety.c \
         framework/iap2_protocol.c framework/bus.c framework/signal_guard.c framework/logging.c \
         -Wl,--no-undefined -Wl,-soname,libcarplay_iap2_capture.so \

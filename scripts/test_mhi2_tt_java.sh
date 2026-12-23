@@ -1,6 +1,6 @@
 #!/bin/bash
-# Java tests of the TT build: the maneuver tile, console keys, settings page, touchpad cursor
-# and destination sharing. All but the tile need build/carplay_hook_mhi2_tt.jar and the TT stock HMI jar.
+# Java tests of the TT build: the maneuver tile, console keys, settings page, touchpad cursor,
+# calls and destination sharing. All but the tile need build/carplay_hook_mhi2_tt.jar and the TT stock HMI jar.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/java_env.sh"
@@ -14,11 +14,12 @@ JAR="$ROOT/build/carplay_hook_mhi2_tt.jar"
 STOCK="${MHI2_TT_STOCK_JAR:-$ROOT/java_stock/MHI2_TT_lsd.jar}"
 if [ -f "$JAR" ] && [ -f "$STOCK" ]; then
     "$JAVA8_HOME/bin/javac" -extdirs "" -source 1.4 -target 1.4 -Xlint:-options -cp "$JAR:$STOCK" \
-        -d "$OUT" "$ROOT/tests/TtKeysTest.java"
+        -d "$OUT" "$ROOT/tests/TtKeysTest.java" "$ROOT/tests/TtCallsTest.java"
     "$JAVA8_HOME/bin/javac" -encoding UTF-8 -Xlint:-options -cp "$JAR:$STOCK:$OSGI_CP" \
         -d "$OUT" "$ROOT/tests/StockPopup.java" "$ROOT/tests/DestinationSharingTest.java" \
         "$ROOT/tests/TtSettingsTest.java" "$ROOT/tests/TtCursorTest.java"
     "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" TtKeysTest
+    "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" TtCallsTest
     "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" com.luka.carplay.tt.TtSettingsTest
     "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" com.luka.carplay.tt.TtCursorTest
     # The stock TT jar lacks one eCall diagnosis interface the test proxies; borrow it.
@@ -26,5 +27,5 @@ if [ -f "$JAR" ] && [ -f "$STOCK" ]; then
         -cp "$OUT:$JAR:$STOCK:$ROOT/java_stock/CN_MU1003_lsd.jar:$OSGI_CP" \
         com.luka.carplay.core.DestinationSharingTest
 else
-    echo "SKIP TtSettingsTest, TtCursorTest, TtKeysTest, DestinationSharingTest (need the TT jar and java_stock/MHI2_TT_lsd.jar)"
+    echo "SKIP TtSettingsTest, TtCursorTest, TtKeysTest, TtCallsTest, DestinationSharingTest (need the TT jar and java_stock/MHI2_TT_lsd.jar)"
 fi

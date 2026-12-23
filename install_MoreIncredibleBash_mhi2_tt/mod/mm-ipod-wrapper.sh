@@ -17,6 +17,7 @@
 #   carplay_tt_diesel   the car is a diesel (Maps then looks for diesel)
 #   carplay_tt_cursor   the touchpad moves a cursor: start its window
 #   carplay_tt_cover    fetch the cover of the song from the phone for the media tab
+#   carplay_tt_calls    CarPlay calls in the Virtual Cockpit
 # A change takes effect on the next phone plug.
 REAL=/mnt/app/armle/usr/sbin/mm-ipod.orig
 HOOKS=/mnt/app/root/hooks
@@ -37,7 +38,7 @@ start_once() {
     # Its own environment: none of the capture variables, the library path of startup.sh
     # (libGLESv2 loads the shader compiler from /mnt/app/root/lib-target).
     (
-        unset LD_PRELOAD MHI2_MM_IPOD_CAPTURE MHI2_RGI_SUBSCRIBE MHI2_DEST_SHARE MHI2_VEHICLE_DATA MHI2_COVER_ART MHI2_IAP2_DEVICE
+        unset LD_PRELOAD MHI2_MM_IPOD_CAPTURE MHI2_RGI_SUBSCRIBE MHI2_DEST_SHARE MHI2_VEHICLE_DATA MHI2_COVER_ART MHI2_CALLS MHI2_IAP2_DEVICE
         LD_LIBRARY_PATH=/lib:/mnt/app/root/lib-target:/eso/lib:/mnt/app/usr/lib:/mnt/app/armle/lib:/mnt/app/armle/lib/dll:/mnt/app/armle/usr/lib
         export LD_LIBRARY_PATH
         # /tmp is RAM: keep this run's log and the previous one.
@@ -65,6 +66,10 @@ DEVICE=${MHI2_IAP2_DEVICE:-/dev/ipod0}
 if [ -e $SWITCHES/carplay_tt_cover ]; then
     MHI2_COVER_ART=1 MHI2_IAP2_DEVICE=$DEVICE
     export MHI2_COVER_ART MHI2_IAP2_DEVICE
+fi
+if [ -e $SWITCHES/carplay_tt_calls ]; then
+    MHI2_CALLS=1 MHI2_IAP2_DEVICE=$DEVICE
+    export MHI2_CALLS MHI2_IAP2_DEVICE
 fi
 
 WANT=

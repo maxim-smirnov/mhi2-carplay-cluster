@@ -54,7 +54,7 @@ class CoverTest(unittest.TestCase):
             executable = str(self.tmp / 'fixture')
             sources = ['tests/mhi2_cover_fixture.c', 'hook/mhi2/capture.c', 'hook/mhi2/cover.c',
                        'hook/mhi2/subscription.c', 'hook/destination/dest_hook.c',
-                       'hook/vehicle/vehicle_hook.c',
+                       'hook/vehicle/vehicle_hook.c', 'hook/telephony/tel_hook.c',
                        'hook/coverart/coverart_hook.c', 'hook/coverart/coverart_stream.c',
                        'hook/coverart/jpeg_safety.c',
                        'hook/routeguidance/rgd_hook.c', 'hook/routeguidance/rgd_tlv.c',

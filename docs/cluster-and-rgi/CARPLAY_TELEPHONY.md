@@ -223,6 +223,20 @@ Needs the new jar, the new hook and the new `dio_manager.json` IDs; the jar only
 - [ ] Navigation/RGI, cover art, music and altScreen unchanged.
 - [ ] Reconnecting the phone refreshes lists and calls; nothing stale remains.
 
+## Audi TT
+
+`hook/telephony/tel_hook.c` runs in the capture library of the TT, and the Java side is the same with one patch (`java_patch_mhi2_tt/GatedPhoneService.patch`). What differs:
+
+- **Call state comes only from the hook.** The TT's iAP2 driver reads `CallStateUpdate` in an older form: status 1 active, 2 held, 3 connecting, direction 0 incoming. iOS now sends 2 for ringing, 4 for active and 1 for incoming, so stock would show a ringing call as held. The patch ignores `DSICarplay.updateCallState`. **[disasm]**
+- **StartCallStateUpdates is sent twice.** The driver's own `0x4154` asks for parameter 5 only. After its first answer the hook asks once more, for number, name, status, direction, id, label, conference and disconnect reason. Whether iOS lets the second request replace the first is not known. **[code]**
+- **Identify.** The driver declares `0x4154`, `0x4155`, `0x4157` and `0x4158` itself. The hook adds `0x415B`, `0x415C`, `0x415D`, `0x415F` and `0x4160` to the messages the car sends. If the phone rejects that, the driver's own Identify follows. The hook then sends no commands and reports no calls for that session, so the phone key stays with the stock software.
+- **No recents, favorites or dialing in the Virtual Cockpit.** `FunctionListPhoneEvo.initVariantMMIKombi` turns these functions off, so `ListUpdates` is not requested. Call state, accept, hang up, hold, resume, swap, mute, signal, carrier and battery are on. **[decompile]**
+- **Off means stock.** The switch is read when CarPlay connects. Without it the phone functions and the steering wheel's phone key go to the stock software unchanged.
+
+Off by default: **CarPlay settings → CarPlay calls**. Not tested in a car, and what the Virtual Cockpit draws for a CarPlay call is not known.
+
+Tests: `tests/test_mhi2_calls.py` (Identify, two calls, all commands, a rejected offer), `tests/TtCallsTest.java` (switch, call state, phone key).
+
 ## ❓ Open questions
 
 Settled statically on 2026-09-23: the hold/mute parameter, the recents type values, the string order in both lists, the Identify rules, the list split, what the VC needs for lists and mute, that 5 → 3 re-runs the VC's note rule, the PHONE op_State, and that the HU gets the steering-wheel keys. Left for the car:

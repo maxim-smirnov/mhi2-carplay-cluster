@@ -1,0 +1,41 @@
+--- a/com/luka/carplay/telephony/GatedPhoneService.java
++++ b/com/luka/carplay/telephony/GatedPhoneService.java
+@@ -22,6 +22,7 @@
+ 
+ import com.luka.carplay.bus.CarplayBus;
+ import com.luka.carplay.framework.Log;
++import com.luka.carplay.tt.TtSettings;
+ import com.luka.carplay.framework.HuTime;
+ import de.audi.atip.interapp.combi.bap.phone.CombiBAPServicePhone;
+ import de.audi.atip.interapp.combi.bap.phone.data.CallStartTime;
+@@ -132,6 +133,8 @@
+ 
+     final CombiBAPServicePhone real;
+     private boolean gated;
++    private boolean appleLink;          /* CarPlay is connected; the switch counts at its start */
++    private boolean callsOn;
+ 
+     /* Last stock values of the gated functions, replayed on gate-off. */
+     private FsgSetup stockFsg;
+@@ -220,9 +223,8 @@
+ 
+     /** From the patched CarplayDSILifecycleController (DSICarplay.updateCallState). */
+     public static void onCarPlayCalls(CallState[] cs) {
+-        GatedPhoneService g;
+-        synchronized (GatedPhoneService.class) { g = instance; }
+-        if (g != null) g.setDsiCalls(cs);
++        /* The TT's driver reads call state as an older iOS sent it: ringing arrives here as
++         * held. EVT_TEL_CALLS is the only source. */
+     }
+ 
+     /** True while at least one CarPlay call is ringing, dialing, active, or held. */
+@@ -640,6 +642,9 @@
+     public synchronized void updateFsgSetup(FsgSetup f) {
+         stockFsg = f;
+         boolean carplay = f != null && f.getMobileConnectionType() == MCT_APPLE_LINK;
++        if (carplay && !appleLink) callsOn = TtSettings.isOn(TtSettings.CALLS);
++        appleLink = carplay;
++        carplay = carplay && callsOn;
+         if (carplay != gated) {
+             gated = carplay;
+             final int seq = ++gateSeq;

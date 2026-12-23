@@ -199,8 +199,8 @@ and the map on the cluster. The CarPlay settings page has only the TT's own swit
 [TT route guidance](../cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
 
 The native build produces `build/mhi2_tt/libcarplay_iap2_capture.so`. It reuses
-the shared RGD parser, cache and TCP bus, and the destination sharing, vehicle data
-and cover art hooks. zlib is loaded when the first cover is written, so the library adds no
+the shared RGD parser, cache and TCP bus, and the destination sharing, vehicle data,
+telephony and cover art hooks. zlib is loaded when the first cover is written, so the library adds no
 dependency to `mm-ipod`. The build checks unresolved symbols, the exported entry points, TLS and unwanted platform dependencies.
 Capture is passive by default; Identify advertisement and start/stop negotiation
 require explicit opt-in. Target runtime validation remains pending.
@@ -231,7 +231,8 @@ capacity and message-list checks, start/stop bytes, retries, stale completions,
 blocked-send reset/shutdown, and the raw IPC header and timeout error paths.
 The destination test runs a phone session from Identify to the shared place on
 the bus and the reply. The vehicle test runs one from the bus values to the phone.
-The cover test runs one from the song announcement to the PNG.
+The cover test runs one from the song announcement to the PNG, the calls test one from
+Identify through ringing, hold, swap and hang-up.
 These share port 19810, so they run one at a time. The optional ARM test checks
 register preservation, stack alignment and continuation through the trampoline.
 

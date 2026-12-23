@@ -25,7 +25,7 @@ import java.lang.reflect.*;
 public final class TtSettingsTest {
     static final String[] NAMES = {TtSettings.RGI, TtSettings.DEST, TtSettings.VEHICLE,
         TtSettings.DIESEL, TtSettings.KEYS, TtSettings.CURSOR,
-        TtSettings.COVER};
+        TtSettings.COVER, TtSettings.CALLS};
 
     static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
 

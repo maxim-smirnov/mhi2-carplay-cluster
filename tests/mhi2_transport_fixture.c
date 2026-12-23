@@ -127,6 +127,25 @@ int main(void) {
     assert(mhi2_transport_send(vehicle, sizeof(vehicle)) == EINVAL);
     vehicle[5] = 0xFB;
     assert(mhi2_transport_send(vehicle, sizeof(vehicle)) == 0 && sends == 4);
+    /* Calls: a command has one byte, swapping none. */
+    const uint8_t commands[] = {0x5B, 0x5C, 0x5F, 0x60};
+    for (size_t i = 0; i < sizeof(commands); ++i) {
+        uint8_t command[11] = {0x40,0x40,0,11,0x41,commands[i],0,5,0,0,1};
+        reset();
+        expected_frame = command; expected_length = sizeof(command);
+        assert(mhi2_transport_send(command, sizeof(command)) == 0 && sends == 1);
+        command[3] = 6;
+        assert(mhi2_transport_send(command, 6) == EINVAL && sends == 1);
+    }
+    uint8_t swap[6] = {0x40,0x40,0,6,0x41,0x5D};
+    uint8_t calls[38] = {0x40,0x40,0,38,0x41,0x54};
+    reset();
+    expected_frame = swap; expected_length = sizeof(swap);
+    assert(mhi2_transport_send(swap, sizeof(swap)) == 0 && sends == 1);
+    swap[5] = 0x5A; /* InitiateCall is not ours */
+    assert(mhi2_transport_send(swap, sizeof(swap)) == EINVAL);
+    expected_frame = calls; expected_length = sizeof(calls);
+    assert(mhi2_transport_send(calls, sizeof(calls)) == 0 && sends == 2);
     expected_frame = stop; expected_length = sizeof(stop);
     reset();
     open_error = ENOENT;

@@ -13,6 +13,7 @@
 | `CursorPad.patch` | touchpad cursor behind its switch, any CarPlay window size, drawn by `TtCursor` |
 | `ClusterLayerController.patch` | the renderer's visible area follows the stock maneuver tile |
 | `DestinationSharingModule.patch` | opens Audi navigation after a shared place |
+| `GatedPhoneService.patch` | calls stay stock unless the switch is on when CarPlay connects; call state only from the capture library |
 | `DisplayManagerMIB2High.patch` | puts the renderer window into the maneuver tile through `TtKdkTile`; room for the cursor window in the CarPlay contexts |
 | `RgdModule.patch` | route guidance runs without the cluster map when the tile is there |
 
