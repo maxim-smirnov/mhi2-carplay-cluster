@@ -3,7 +3,7 @@
 # QNX 6.5 /bin/sh is ksh (pdksh); this script stays inside its portable subset.
 #
 # Each run:
-#   1. switches the marker files listed in mod/markers.txt (+name / -name) in /mnt/app;
+#   1. switches the marker files listed in mod/markers.txt (+name / -name);
 #   2. saves the unit's state, its configs, what the displaymanager reports (with a
 #      screenshot of the cluster) and the CarPlay logs to <card>/tt_logs/NNN/;
 #   3. prints a short summary on screen.
@@ -30,6 +30,14 @@ ETC=/mnt/system/etc
 DMDT=$APP/eso/bin/apps/dmdt
 CARD=${D%/mod}
 KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk carplay_tt_keys carplay_tt_dest carplay_tt_vehicle carplay_tt_diesel"
+# These have a row on the CarPlay settings page, which keeps them in persistent storage.
+SWITCHES=/mnt/persist/carplay_tt
+marker() {
+    case $1 in
+    carplay_tt_rgi|carplay_tt_dest|carplay_tt_vehicle|carplay_tt_diesel|carplay_tt_keys) echo "$SWITCHES/$1" ;;
+    *) echo "$APP/$1" ;;
+    esac
+}
 echo "custom.sh: CarPlay (MHI2 TT) tools"
 
 # ---- 1. markers ----
@@ -44,11 +52,12 @@ if [ -r "$D/markers.txt" ]; then
             echo "  skipped unknown line: $line"
             continue
         fi
-        [ $remounted = 1 ] || { mount -uw $APP 2>/dev/null; remounted=1; }
+        [ $remounted = 1 ] || { mount -uw $APP 2>/dev/null; remounted=1; mkdir -p "$SWITCHES"; }
+        file=$(marker "$name")
         if [ "$op" = + ]; then
-            : > "$APP/$name" && echo "  marker on:  $name" || echo "  FAILED marker on: $name"
+            : > "$file" && echo "  marker on:  $name" || echo "  FAILED marker on: $name"
         else
-            rm -f "$APP/$name" && echo "  marker off: $name" || echo "  FAILED marker off: $name"
+            rm -f "$file" && echo "  marker off: $name" || echo "  FAILED marker off: $name"
         fi
     done < "$D/markers.txt"
     sync
@@ -82,7 +91,7 @@ if can_write "$CARD"; then
     echo "date $(date 2>&1)" > "$OUT/info.txt"
     run train.txt cat /net/rcc/mnt/efs-persist/SWDL/CachedTrain.txt
     run e2p_train.txt on -f rcc /usr/apps/modifyE2P r 3A0 19
-    run files.txt ls -la "$SBIN" "$HOOKS" "$APP/eso/hmi/lsd/jars" "$APP"
+    run files.txt ls -la "$SBIN" "$HOOKS" "$APP/eso/hmi/lsd/jars" "$APP" "$SWITCHES"
     run pidin_ar.txt pidin ar
     run sloginfo.txt sloginfo
     run dev_ipod.txt ls -l /dev/ipod*
@@ -117,7 +126,7 @@ state() { [ -e "$1" ] && echo yes || echo no; }
 if grep -q 'carplay-tt mm-ipod wrapper' "$SBIN/mm-ipod" 2>/dev/null; then ipod=wrapper
 elif [ -e "$SBIN/mm-ipod" ]; then ipod=stock; else ipod=missing; fi
 on=
-for k in $KNOWN; do [ -e "$APP/$k" ] && on="$on $k"; done
+for k in $KNOWN; do [ -e "$(marker "$k")" ] && on="$on $k"; done
 echo "  jar:       $(state "$APP/eso/hmi/lsd/jars/carplay_hook_mhi2_tt.jar")"
 echo "  mm-ipod:   $ipod (mm-ipod.orig: $(state "$SBIN/mm-ipod.orig"))"
 echo "  capture:   $(state "$HOOKS/libcarplay_iap2_capture.so")  renderer: $(state "$HOOKS/maneuver_render")"

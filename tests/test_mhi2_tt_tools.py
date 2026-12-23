@@ -16,6 +16,8 @@ class ToolsTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.app = root / 'app'
+        self.persist = root / 'persist'
+        self.persist.mkdir()
         (self.app / 'eso/hmi/lsd/jars').mkdir(parents=True)
         (self.app / 'eso/hmi/lsd/jars/carplay_hook_mhi2_tt.jar').write_bytes(b'jar')
         sbin = self.app / 'armle/usr/sbin'
@@ -49,6 +51,7 @@ class ToolsTest(unittest.TestCase):
         self.card = root / 'card'
         (self.card / 'mod').mkdir(parents=True)
         text = (CARD / 'custom.sh').read_text().replace('/mnt/app', str(self.app))
+        text = text.replace('/mnt/persist', str(self.persist))
         text = text.replace('SRC=/tmp', f'SRC={self.logs}')
         text = text.replace('ETC=/mnt/system/etc', f'ETC={self.etc}')
         text = text.replace('PATH=/proc/boot:', f'PATH={self.bin}:/proc/boot:')
@@ -67,13 +70,16 @@ class ToolsTest(unittest.TestCase):
         (self.app / 'carplay_verbose').touch()
         out = self.run_card('# comment\n+carplay_tt_rgi\n-carplay_verbose\n+evil\n'
                             '+../escape\n*carplay_tt_norgi\n+carplay_tt_keys\n')
-        self.assertTrue((self.app / 'carplay_tt_rgi').exists())
-        self.assertTrue((self.app / 'carplay_tt_keys').exists())
+        self.assertTrue((self.persist / 'carplay_tt' / 'carplay_tt_rgi').exists())
+        self.assertTrue((self.persist / 'carplay_tt' / 'carplay_tt_keys').exists())
         self.assertFalse((self.app / 'carplay_verbose').exists())
         self.assertFalse((self.app / 'evil').exists())
         self.assertFalse((self.app.parent / 'escape').exists())
         self.assertFalse((self.app / 'carplay_tt_norgi').exists())
         self.assertEqual(out.count('skipped unknown line'), 3)
+        self.assertFalse((self.app / 'carplay_tt_rgi').exists())
+        self.run_card('-carplay_tt_keys\n')
+        self.assertFalse((self.persist / 'carplay_tt/carplay_tt_keys').exists())
 
         saved = self.card / 'tt_logs/001'
         self.assertEqual((saved / 'tmp/carplay_mm_ipod.log').read_text(),

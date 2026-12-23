@@ -298,20 +298,32 @@ with the same arguments, the library in `LD_PRELOAD` and
 start when `maneuver_render` is installed, so the tile needs the restart after
 the install.
 
-Marker files, read from the next phone plug on (`carplay_tt_nokdk` at HMI
-start):
+The optional features are off after an install. **CarPlay settings** switches them:
+Telephone, Options, Connection manager, then Options again. It takes the place of the
+stock "About CarPlay" page. Each switch is an empty file in `/mnt/persist/carplay_tt`,
+the unit's persistent storage, so the wrapper can read it before the HMI is up. An
+install keeps them, an uninstall removes them:
+
+| Row | File | Effect |
+|---|---|---|
+| Route guidance | `carplay_tt_rgi` | also request route guidance: `MHI2_RGI_SUBSCRIBE=1`, `MHI2_IAP2_DEVICE=/dev/ipod0` and `config=` pointed at `iap2-rgi.cfg` |
+| Share with Audi | `carplay_tt_dest` | offer "Share with Audi" in Apple Maps, see below: `MHI2_DEST_SHARE=1` and `config=` pointed at `iap2-dest.cfg`, or `iap2-rgi-dest.cfg` together with route guidance |
+| Car data to iPhone | `carplay_tt_vehicle` | also send vehicle data to the phone, see below: `MHI2_VEHICLE_DATA=1` and `config=` pointed at the matching `iap2-*vehicle.cfg` |
+| Engine | `carplay_tt_diesel` | with car data: tell the phone the car is a diesel; without the file, petrol |
+| CarPlay keys | `carplay_tt_keys` | console key shortcuts while CarPlay is connected, see below; works at once |
+
+All but the last apply from the next phone plug on. The marker files for testing stay in
+`/mnt/app` and have no row. They are read from the next phone plug on too
+(`carplay_tt_nokdk` at HMI start):
 
 | Marker | Effect |
 |---|---|
 | `/mnt/app/carplay_tt_nocapture` | run the stock `mm-ipod` as it is |
 | `/mnt/app/carplay_tt_norender` | do not start the renderer |
 | `/mnt/app/carplay_tt_nokdk` | leave the stock maneuver tile alone (no tile layer) |
-| `/mnt/app/carplay_tt_rgi` | also request route guidance: `MHI2_RGI_SUBSCRIBE=1`, `MHI2_IAP2_DEVICE=/dev/ipod0` and `config=` pointed at `iap2-rgi.cfg` |
 | `/mnt/app/carplay_tt_norgi` | while requesting, send stop on the next timer tick; remove it to request again |
-| `/mnt/app/carplay_tt_dest` | offer "Share with Audi" in Apple Maps, see below: `MHI2_DEST_SHARE=1` and `config=` pointed at `iap2-dest.cfg`, or `iap2-rgi-dest.cfg` together with `carplay_tt_rgi` |
-| `/mnt/app/carplay_tt_vehicle` | also send vehicle data to the phone, see below: `MHI2_VEHICLE_DATA=1` and `config=` pointed at the matching `iap2-*vehicle.cfg` |
-| `/mnt/app/carplay_tt_diesel` | with `carplay_tt_vehicle`: tell the phone the car is a diesel; without it, petrol |
-| `/mnt/app/carplay_tt_keys` | console key shortcuts while CarPlay is connected, see below; works at once |
+
+The tools card switches both kinds by name.
 
 With `carplay_tt_keys`, a short press of NAV opens CarPlay Maps, MEDIA opens Now
 Playing and TEL opens Phone. Hold the key for its Audi function: 0.6 s for MEDIA,
@@ -380,7 +392,7 @@ Ethernet adapter:
 
 - **Tools card** (`build/tools_mhi2_tt/mod/`, written by the package script).
   Each run switches the marker files listed in `mod/markers.txt` (`+name` to
-  create, `-name` to remove; only the markers in the table above and
+  create, `-name` to remove; only the switches and markers in the tables above and
   `carplay_verbose`), saves the train, file listings, `pidin ar`, `sloginfo` and
   the CarPlay logs to `<card>/tt_logs/NNN/`, and prints a summary: what is
   installed, which markers are on, what runs, and the key line of each log.

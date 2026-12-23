@@ -194,9 +194,9 @@ Classes in the TT's MMI-in-cluster skin live in `hmi.evohighmmikombi` instead of
 `hmi.evohigh`; the build renames them. The TT jar gets none of the stock-class
 bytecode patches.
 
-These are off on the TT: wireless CarPlay, the CarPlay settings menu, sound
-profiles and UpMix, preset shortcuts
-and the map on the cluster. The TT uses the stock maneuver tile; see
+These are off on the TT: wireless CarPlay, sound profiles and UpMix, preset shortcuts
+and the map on the cluster. The CarPlay settings page has only the TT's own switches
+(`com.luka.carplay.tt.TtSettingsUi`). The TT uses the stock maneuver tile; see
 [TT route guidance](../cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
 
 The native build produces `build/mhi2_tt/libcarplay_iap2_capture.so`. It reuses

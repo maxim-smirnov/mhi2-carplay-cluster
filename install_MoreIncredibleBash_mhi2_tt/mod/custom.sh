@@ -49,6 +49,8 @@ HOOKS=/mnt/app/root/hooks
 LIB=libcarplay_iap2_capture.so
 RENDERER=maneuver_render
 ATLAS=flag_atlas.rgba
+# The switches of the CarPlay settings page; an install keeps them.
+SWITCHES=/mnt/persist/carplay_tt
 STOCK_IAP2=${STOCK_IAP2:-/etc/mm/iap2.cfg}
 
 is_elf() {
@@ -323,6 +325,7 @@ install)
     sync
     echo "DONE (install). Reboot the HU to load."
     [ $HAVE_RENDERER = 1 ] || echo "Note: the cluster maneuver tile stays off until the renderer is installed."
+    echo "      Switches: Connection manager, Options, CarPlay settings (all off at first)."
     echo "      'touch /mnt/app/carplay_tt_nokdk' disables the tile layer entirely."
     ;;
 uninstall)
@@ -330,6 +333,7 @@ uninstall)
     native_uninstall || exit 1
     rm -f "$DEST" "$JARS/._$JAR" || { echo "FAILED remove $DEST"; exit 1; }
     echo "  removed $DEST"
+    rm -rf "$SWITCHES" || echo "  could not remove $SWITCHES"
     for j in $OFF_JARS; do
         if [ -e "$JARS/$j$OFF" ] && [ ! -e "$JARS/$j" ]; then
             mv -f "$JARS/$j$OFF" "$JARS/$j" || { echo "FAILED switch on $JARS/$j"; exit 1; }

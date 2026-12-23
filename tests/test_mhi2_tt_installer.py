@@ -66,6 +66,7 @@ class InstallerTest(unittest.TestCase):
                          'install_MoreIncredibleBash_mhi2_tt') / 'mod/custom.sh'
         # Redirect only external paths; execute the actual decision/copy logic.
         text = source.read_text().replace('/mnt/app', str(self.app))
+        text = text.replace('/mnt/persist', str(self.root / 'persist'))
         text = text.replace('/tmp/carplay_e2p', str(self.root / 'e2p'))
         text = text.replace('PATH=/proc/boot:', f'PATH={self.bin}:/proc/boot:')
         script = self.card / 'custom.sh'
@@ -94,6 +95,20 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(self.dest.exists())
         self.assertEqual(self.conflict.read_bytes(), b'conflict')
         self.assertFalse(self.off.exists())
+
+    def test_switches_survive_an_install_only(self):
+        switch = self.root / 'persist/carplay_tt/carplay_tt_rgi'
+        other = self.root / 'persist/savedpreset.json'
+        for how in ({'uninstall': True}, {'action': 'uninstall'}):
+            with self.subTest(how=how):
+                switch.parent.mkdir(parents=True)
+                switch.touch()
+                other.touch()
+                self.assertEqual(self.run_card().returncode, 0)
+                self.assertTrue(switch.exists())
+                self.assertEqual(self.run_card(**how).returncode, 0)
+                self.assertFalse(switch.parent.exists())
+                self.assertTrue(other.exists())
 
     def test_card_uninstaller_switches_jars_back_on(self):
         self.assertEqual(self.run_card().returncode, 0)
@@ -356,6 +371,8 @@ class WrapperTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.app = Path(self.tmp.name) / 'app'
+        self.switches = Path(self.tmp.name) / 'persist/carplay_tt'
+        self.switches.mkdir(parents=True)
         sbin = self.app / 'armle/usr/sbin'
         sbin.mkdir(parents=True)
         self.hooks = self.app / 'root/hooks'
@@ -371,6 +388,7 @@ class WrapperTest(unittest.TestCase):
         self.proc = Path(self.tmp.name) / 'proc'
         self.wrapper = sbin / 'mm-ipod'
         self.wrapper.write_text(WRAPPER.read_text().replace('/mnt/app', str(self.app))
+                                .replace('/mnt/persist', str(self.switches.parent))
                                 .replace('/tmp/', str(self.tmpdir) + '/'))
         self.wrapper.chmod(0o755)
         self.pids = []
@@ -406,7 +424,7 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(env, ['1', str(lib), '', '', ''])
                 self.assertEqual(args, self.ARGS)
 
-                (self.app / 'carplay_tt_rgi').touch()
+                (self.switches / 'carplay_tt_rgi').touch()
                 env, args = self.run_wrapper(shell=shell)
                 self.assertEqual(env, ['1', str(lib), '', '', ''])
                 self.assertEqual(args, self.ARGS)  # no prepared config: requests stay off
@@ -423,8 +441,8 @@ class WrapperTest(unittest.TestCase):
                 env, args = self.run_wrapper(shell=shell)
                 self.assertEqual(env, ['', '', '', '', ''])
                 self.assertEqual(args, self.ARGS)
-                for marker in ('carplay_tt_rgi', 'carplay_tt_nocapture'):
-                    (self.app / marker).unlink()
+                (self.switches / 'carplay_tt_rgi').unlink()
+                (self.app / 'carplay_tt_nocapture').unlink()
                 cfg.unlink()
 
     def test_destination_sharing(self):
@@ -432,17 +450,17 @@ class WrapperTest(unittest.TestCase):
         lib.write_bytes(b'lib')
         for name in ('iap2-rgi.cfg', 'iap2-dest.cfg', 'iap2-rgi-dest.cfg'):
             (self.hooks / name).write_text('x')
-        (self.app / 'carplay_tt_dest').touch()
+        (self.switches / 'carplay_tt_dest').touch()
         for shell in ('sh', 'ksh'):
             with self.subTest(shell=shell):
                 env, args = self.run_wrapper(shell=shell)
                 self.assertEqual(env, ['1', str(lib), '', '/dev/ipod0', '1'])
                 self.assertIn(f'config={self.hooks}/iap2-dest.cfg,', args[1])
-                (self.app / 'carplay_tt_rgi').touch()
+                (self.switches / 'carplay_tt_rgi').touch()
                 env, args = self.run_wrapper(shell=shell)
                 self.assertEqual(env, ['1', str(lib), '1', '/dev/ipod0', '1'])
                 self.assertIn(f'config={self.hooks}/iap2-rgi-dest.cfg,', args[1])
-                (self.app / 'carplay_tt_rgi').unlink()
+                (self.switches / 'carplay_tt_rgi').unlink()
 
     def test_vehicle_data(self):
         (self.hooks / 'libcarplay_iap2_capture.so').write_bytes(b'lib')
@@ -458,7 +476,7 @@ class WrapperTest(unittest.TestCase):
                     (('dest',), '', '1', 'gasoline', 'dest-vehicle'),
                     (('rgi', 'dest', 'diesel'), '1', '1', 'diesel', 'rgi-dest-vehicle')):
                 with self.subTest(shell=shell, markers=markers):
-                    files = [self.app / f'carplay_tt_{m}' for m in ('vehicle', *markers)]
+                    files = [self.switches / f'carplay_tt_{m}' for m in ('vehicle', *markers)]
                     for f in files:
                         f.touch()
                     env, args = self.run_wrapper(shell=shell)
