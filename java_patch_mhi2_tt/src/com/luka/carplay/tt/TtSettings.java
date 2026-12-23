@@ -20,6 +20,7 @@ public final class TtSettings {
     public static final String DIESEL = "carplay_tt_diesel";
     public static final String KEYS = "carplay_tt_keys";
     public static final String CURSOR = "carplay_tt_cursor";
+    public static final String COVER = "carplay_tt_cover";
 
     private static final String DIR = "/mnt/persist/carplay_tt";
     private static String dir = DIR;

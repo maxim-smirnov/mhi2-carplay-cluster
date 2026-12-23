@@ -3,6 +3,7 @@
  *
  * - detour.c hands over each complete frame the driver receives and the Identify it builds.
  * - capture.c feeds route guidance, destination sharing and vehicle data from them.
+ * - cover.c fetches the artwork the driver has received for the song.
  * - subscription.c decides when to ask the phone for route guidance; transport.c sends.
  *
  * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
@@ -29,5 +30,8 @@ void mhi2_capture_enable_subscription(int (*send_frame)(const uint8_t*, size_t))
 size_t mhi2_capture_identify(uint8_t* params, size_t len, size_t capacity);
 void mhi2_capture_driver_frame(const uint8_t* data, size_t len, int authenticated);
 int mhi2_transport_send(const uint8_t* frame, size_t len);
+/* The artwork file of the current song: how many bytes the driver has, or, without a buffer,
+ * how many the phone announced. */
+int mhi2_transport_artwork(uint8_t* data, uint32_t capacity, uint32_t* count);
 
 #endif /* MHI2_CAPTURE_H */

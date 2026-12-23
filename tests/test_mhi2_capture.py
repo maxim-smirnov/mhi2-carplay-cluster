@@ -36,7 +36,9 @@ class CaptureTest(unittest.TestCase):
                        'hook/routeguidance/rgd_hook.c', 'hook/routeguidance/rgd_tlv.c',
                        'hook/destination/dest_hook.c', 'hook/vehicle/vehicle_hook.c',
                        'hook/framework/iap2_protocol.c', 'hook/framework/bus.c',
-                       'hook/framework/signal_guard.c']
+                       'hook/framework/signal_guard.c', 'hook/mhi2/cover.c',
+                       'hook/coverart/coverart_hook.c', 'hook/coverart/coverart_stream.c',
+                       'hook/coverart/jpeg_safety.c', '-lz']
             subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu99', '-O1', '-g',
                             '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                             '-Wno-unused-variable', '-Wno-unused-but-set-variable',

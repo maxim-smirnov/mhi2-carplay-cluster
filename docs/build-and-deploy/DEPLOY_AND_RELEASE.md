@@ -312,6 +312,7 @@ install keeps them, an uninstall removes them:
 | Engine | `carplay_tt_diesel` | with car data: tell the phone the car is a diesel; without the file, petrol |
 | CarPlay keys | `carplay_tt_keys` | console key shortcuts while CarPlay is connected, see below; works at once |
 | Touchpad cursor | `carplay_tt_cursor` | the touchpad moves a cursor over CarPlay, see below: starts `touch_cursor` |
+| Album art | `carplay_tt_cover` | the cover of the CarPlay song on the media tab, if cover art is coded: `MHI2_COVER_ART=1` and `MHI2_IAP2_DEVICE=/dev/ipod0` ([how it works](../altscreen-and-video/COVER_ART_PIPELINE.md#audi-tt)) |
 
 All but the CarPlay keys apply from the next phone plug on. The marker files for testing stay in
 `/mnt/app` and have no row. They are read from the next phone plug on too

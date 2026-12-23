@@ -34,7 +34,9 @@ class SubscriptionTest(unittest.TestCase):
             'hook/mhi2/subscription.c', 'hook/routeguidance/rgd_hook.c',
             'hook/routeguidance/rgd_tlv.c', 'hook/destination/dest_hook.c',
             'hook/vehicle/vehicle_hook.c', 'hook/framework/iap2_protocol.c',
-            'hook/framework/signal_guard.c'])
+            'hook/framework/signal_guard.c', 'hook/mhi2/cover.c',
+                       'hook/coverart/coverart_hook.c', 'hook/coverart/coverart_stream.c',
+                       'hook/coverart/jpeg_safety.c', '-lz'])
 
     def test_transport(self):
         self.compile_run('tests/mhi2_transport_fixture.c', headers=[

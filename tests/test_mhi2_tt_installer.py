@@ -490,6 +490,24 @@ class WrapperTest(unittest.TestCase):
                     for f in files:
                         f.unlink()
 
+    def test_album_art(self):
+        (self.hooks / 'libcarplay_iap2_capture.so').write_bytes(b'lib')
+        (self.hooks / 'iap2-rgi.cfg').write_text('x')
+        real = self.app / 'armle/usr/sbin/mm-ipod.orig'
+        real.write_text(real.read_text().replace('${MHI2_DEST_SHARE:-}"',
+                                                 '${MHI2_DEST_SHARE:-}|${MHI2_COVER_ART:-}"'))
+        (self.switches / 'carplay_tt_cover').touch()
+        for shell in ('sh', 'ksh'):
+            with self.subTest(shell=shell):
+                env, args = self.run_wrapper(shell=shell)
+                self.assertEqual(env[2:], ['', '/dev/ipod0', '', '1'])
+                self.assertEqual(args, self.ARGS)       # needs no other driver config
+                (self.switches / 'carplay_tt_rgi').touch()
+                env, args = self.run_wrapper(shell=shell)
+                self.assertEqual(env[2:], ['1', '/dev/ipod0', '', '1'])
+                self.assertIn(f'config={self.hooks}/iap2-rgi.cfg,', args[1])
+                (self.switches / 'carplay_tt_rgi').unlink()
+
     def test_renderer_starts_once(self):
         lib = self.hooks / 'libcarplay_iap2_capture.so'
         lib.write_bytes(b'lib')

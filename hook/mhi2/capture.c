@@ -1,7 +1,8 @@
 /*
  * iAP2 capture - see capture.h.
  *
- * Supplies only the framework services reached by rgd_hook.c, dest_hook.c and vehicle_hook.c.
+ * Supplies only the framework services reached by rgd_hook.c, dest_hook.c, vehicle_hook.c
+ * and coverart_hook.c.
  * The shipping MHI2Q framework and its interposers are deliberately absent from this DSO.
  *
  * Threads:
@@ -14,11 +15,13 @@
  *     not hold up the bus.
  *   - dest_hook.c has its own lock and worker, and sends with no lock held: from the frame
  *     worker or its own, never on the packet thread.
+ *   - cover worker  : cover.c, asks the driver for the artwork file.
  *
  * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
  */
 #include "capture.h"
 
+#include "cover.h"
 #include "subscription.h"
 #include "../routeguidance/rgd_hook.h"
 #include "../destination/dest_hook.h"
@@ -376,7 +379,7 @@ size_t mhi2_capture_identify(uint8_t* params, size_t len, size_t capacity) {
             len = dest_identify(params, len, capacity);
             LOG_INFO(LOG_MODULE, "TT Identify destination sharing=%d", g_dest_prepared);
         }
-        if (g_subscription.prepared || g_dest_prepared || g_vehicle_prepared) {
+        if (g_subscription.prepared || g_dest_prepared || g_vehicle_prepared || mhi2_cover_on()) {
             /* Once per process; the bus must run before the phone answers. */
             g_rgd_seen = g_rgd_seen || g_subscription.prepared;
             pthread_mutex_lock(&g_rgd_lock);
@@ -409,6 +412,10 @@ void mhi2_capture_log_init(void) {
 
 hook_context_t* hook_framework_get_context(void) { return &g_ctx; }
 bool hook_is_ready(void) { return false; }
+/* coverart_hook.c: is this the process with the phone link? */
+int hook_process_is_dio_manager(void) {
+    return !capture_owner() || capture_owner() == (int)getpid();
+}
 
 hook_result_t hook_inject_message(uint16_t id, const uint8_t* data, size_t len) {
     if (id == MHI2_MSG_VEHICLE_STATUS || id == IAP2_MSG_LOCATION_INFO) return vehicle_queue(id, data, len);
@@ -564,8 +571,24 @@ static void process_destination(queued_t* item) {
     dest_module_def.on_message(&g_dest_ctx, &frame);
 }
 
+static void process_cover(queued_t* item) {
+    if (item->session) {
+        if (item->session != IAP2_MSG_IDENTIFY_ACCEPTED && item->session != IAP2_MSG_AUTH_COMPLETE)
+            mhi2_cover_reset();
+        return;
+    }
+    pthread_mutex_lock(&g_rgd_lock);
+    start_bus_locked();
+    pthread_mutex_unlock(&g_rgd_lock);
+    mhi2_cover_message(item->data, item->len);
+}
+
 static void process(queued_t* item) {
     uint16_t message = item->len ? read_be16(item->data + 4) : 0;
+    if (mhi2_cover_on() && (item->session || message == IAP2_MSG_NOW_PLAYING_UPDATE)) {
+        process_cover(item);
+        if (!item->session) return;
+    }
     if (item->session || message == IAP2_MSG_DEST_INFO || vehicle_message(message)) {
         if (vehicle_on() && message != IAP2_MSG_DEST_INFO) process_vehicle(item);
         if (dest_on() && !vehicle_message(message)) process_destination(item);
@@ -644,8 +667,9 @@ void mhi2_capture_driver_frame(const uint8_t* data, size_t len, int authenticate
     bool rgd = id == IAP2_MSG_ROUTE_GUIDANCE_UPDATE ||
                id == IAP2_MSG_ROUTE_GUIDANCE_MANEUVER ||
                id == IAP2_MSG_ROUTE_GUIDANCE_LANE;
-    /* Requests one of the modules answers. */
-    bool request = (id == IAP2_MSG_DEST_INFO && dest_on()) || (vehicle_message(id) && vehicle_on());
+    /* Messages one of the optional modules handles. */
+    bool request = (id == IAP2_MSG_DEST_INFO && dest_on()) || (vehicle_message(id) && vehicle_on()) ||
+                   (id == IAP2_MSG_NOW_PLAYING_UPDATE && mhi2_cover_on() && mhi2_cover_wants(data, len));
     bool reset = id == IAP2_MSG_IDENTIFY_START ||
                  id == IAP2_MSG_IDENTIFY_END || id == IAP2_MSG_AUTH_REQ_CERT ||
                  id == MHI2_MSG_AUTH_FAILED;
@@ -664,7 +688,8 @@ void mhi2_capture_driver_frame(const uint8_t* data, size_t len, int authenticate
     bool clear = reset && g_rgd_seen;
     /* The phone's answer to an Identify without the offer is not ours. The
      * driver can authenticate first, so its auth bit counts at the start. */
-    bool session = !rgd && !request && g_send_frame && (dest_on() || vehicle_on()) &&
+    bool session = !rgd && !request && g_send_frame &&
+                   (dest_on() || vehicle_on() || mhi2_cover_on()) &&
                    (id != IAP2_MSG_IDENTIFY_ACCEPTED || g_dest_prepared);
     bool authed = session && id == IAP2_MSG_IDENTIFY_ACCEPTED && g_subscription.authenticated;
     if (id == IAP2_MSG_IDENTIFY_END) g_dest_prepared = g_vehicle_prepared = false;
@@ -711,6 +736,7 @@ void mhi2_capture_shutdown(void) {
         vehicle_module_def.on_shutdown();
         vehicle_discard(true);
     }
+    if (mhi2_cover_on()) mhi2_cover_stop();
 
     /* Waits for a frame the worker is processing; later ones are skipped. */
     pthread_mutex_lock(&g_rgd_lock);

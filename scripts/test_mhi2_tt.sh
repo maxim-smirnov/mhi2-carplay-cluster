@@ -4,7 +4,7 @@
 #   ./scripts/test_mhi2_tt.sh
 #   MHI2_TT_FIRMWARE=<extracted firmware> ./scripts/test_mhi2_tt.sh   # installer on the unit's files
 #
-# One at a time: the capture, subscription, destination and vehicle tests share port 19810.
+# One at a time: the capture, subscription, destination, vehicle and cover tests share port 19810.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -19,7 +19,7 @@ cc -std=c99 -D_DEFAULT_SOURCE -DENABLE_LOGGING=0 -fsanitize=address,undefined \
 "$T/touch_cursor"
 
 for name in mhi2_tt_installer mhi2_tt_package mhi2_tt_tools mhi2_capture mhi2_subscription \
-            mhi2_destination mhi2_vehicle mhi2_iap2_config; do
+            mhi2_destination mhi2_vehicle mhi2_cover mhi2_iap2_config; do
     printf '%-32s ' "${name}_test"
     python3 -I "tests/test_$name.py"
 done

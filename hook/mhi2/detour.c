@@ -9,7 +9,9 @@
  * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
  */
 #include "capture.h"
+#include "cover.h"
 #include "driver_profile.h"
+#include "../framework/iap2_protocol.h"
 #include "../framework/logging.h"
 
 #include <process.h>
@@ -30,6 +32,7 @@ static pthread_once_t g_loader_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
 static void* g_pinned_driver;
 static int (*g_identify_last)(void*, void*);
+static int (*g_nowplay)(void*, const uint8_t*, uint32_t);
 
 static void resolve_loader(void) {
     g_real_dlopen = (void* (*)(const char*, int))dlsym(RTLD_NEXT, "dlopen");
@@ -85,8 +88,21 @@ static void capture_packet(const uint8_t* packet, const uint8_t* instance) {
     memcpy(&len, packet + 0x28, sizeof(len));
     uint32_t flags;
     memcpy(&flags, instance + 0x5c, sizeof(flags));
-    mhi2_capture_driver_frame((const uint8_t*)(uintptr_t)address, len, flags & 1u);
+    const uint8_t* frame = (const uint8_t*)(uintptr_t)address;
+    if (!g_nowplay || len < 6 || read_be16(frame + 4) != IAP2_MSG_NOW_PLAYING_UPDATE)
+        mhi2_capture_driver_frame(frame, len, flags & 1u);
     errno = saved_errno;
+}
+
+/* The driver's worker threads take packets in parallel. It forgets an artwork file whose
+ * Setup it handles before the song that names the file, so nothing of ours may run between
+ * the packet's arrival and the driver's own work. Same arguments and result as stock. */
+static int now_playing(void* instance, const uint8_t* payload, uint32_t len) {
+    int rc = g_nowplay(instance, payload, len);
+    int saved_errno = errno;
+    mhi2_capture_driver_frame(payload - 6, len + 6, -1);
+    errno = saved_errno;
+    return rc;
 }
 
 /* Last stock Identify builder; parameter lengths exclude the six-byte header.
@@ -123,8 +139,9 @@ static bool requests_enabled(void) {
     const char* rgi = getenv("MHI2_RGI_SUBSCRIBE");
     const char* dest = getenv("MHI2_DEST_SHARE");
     const char* vehicle = getenv("MHI2_VEHICLE_DATA");
+    const char* cover = getenv("MHI2_COVER_ART");
     return (rgi && !strcmp(rgi, "1")) || (dest && !strcmp(dest, "1")) ||
-           (vehicle && !strcmp(vehicle, "1"));
+           (vehicle && !strcmp(vehicle, "1")) || (cover && !strcmp(cover, "1"));
 }
 
 static void install_subscription(const uint8_t* base, void* handle, size_t page_size) {
@@ -156,8 +173,22 @@ static void install_subscription(const uint8_t* base, void* handle, size_t page_
     free(copy);
     g_identify_last = (int (*)(void*, void*))(uintptr_t)table[47];
     mhi2_capture_enable_subscription(mhi2_transport_send);
+    mhi2_cover_enable(mhi2_transport_artwork);
     table[47] = (uint32_t)(uintptr_t)identify_last;
     LOG_INFO(LOG_MODULE, "TT Identify additions and requests enabled");
+}
+
+/* Point the driver's call at now_playing(). A bl reaches 32 MB; out of reach the message is
+ * captured before the driver handles it, like the others. The caller syncs the page. */
+static void redirect_now_playing(const uint8_t* base, uint8_t* call) {
+    intptr_t offset = (intptr_t)now_playing - ((intptr_t)call + 8);
+    if (offset < -0x2000000 || offset > 0x1fffffc || (offset & 3)) {
+        LOG_WARN(LOG_MODULE, "NowPlaying call out of reach");
+        return;
+    }
+    uint32_t instruction = 0xeb000000u | (((uint32_t)offset >> 2) & 0xffffffu);
+    g_nowplay = (int (*)(void*, const uint8_t*, uint32_t))(uintptr_t)(base + MHI2_NOWPLAY_VA);
+    memcpy(call, &instruction, sizeof(instruction));
 }
 
 static int sync_code(void* page, size_t size) {
@@ -205,7 +236,7 @@ static void install_capture(void* handle, const char* filename, int mode) {
     uint8_t* site = (uint8_t*)base + MHI2_CAPTURE_VA;
     uint8_t* unknown_id = (uint8_t*)base + MHI2_UNKNOWN_ID_VA; /* below the capture site */
     uintptr_t start = (uintptr_t)unknown_id / (uintptr_t)page_size * (uintptr_t)page_size;
-    uintptr_t end = ((uintptr_t)site + 8 + (uintptr_t)page_size - 1) /
+    uintptr_t end = ((uintptr_t)base + MHI2_NOWPLAY_CALL_VA + 4 + (uintptr_t)page_size - 1) /
                     (uintptr_t)page_size * (uintptr_t)page_size;
     size_t span = (size_t)(end - start);
     if (start < (uintptr_t)base + MHI2_TEXT_VA ||
@@ -250,12 +281,17 @@ static void install_capture(void* handle, const char* filename, int mode) {
         g_pinned_driver = pin;
         return;
     }
+    uint8_t* nowplay_call = (uint8_t*)base + MHI2_NOWPLAY_CALL_VA;
+    uint32_t original_call;
     memcpy(original, site, sizeof(original));
+    memcpy(&original_call, nowplay_call, sizeof(original_call));
     memcpy(unknown_id, &accept, sizeof(accept));
     memcpy(site, branch, sizeof(branch));
+    if (mhi2_cover_on()) redirect_now_playing(base, nowplay_call);
     if (sync_code((void*)start, span)) {
         memcpy(site, original, sizeof(original));
         memcpy(unknown_id, &reject, sizeof(reject));
+        memcpy(nowplay_call, &original_call, sizeof(original_call));
         if (sync_code((void*)start, span))
             LOG_ERROR(LOG_MODULE, "Driver instruction-cache rollback failed errno=%d", errno);
         LOG_WARN(LOG_MODULE, "Capture code synchronization failed; restored original instructions");

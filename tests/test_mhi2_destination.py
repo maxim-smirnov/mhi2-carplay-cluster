@@ -23,7 +23,9 @@ class DestinationTest(unittest.TestCase):
                        'hook/vehicle/vehicle_hook.c',
                        'hook/routeguidance/rgd_hook.c', 'hook/routeguidance/rgd_tlv.c',
                        'hook/framework/iap2_protocol.c', 'hook/framework/bus.c',
-                       'hook/framework/signal_guard.c']
+                       'hook/framework/signal_guard.c', 'hook/mhi2/cover.c',
+                       'hook/coverart/coverart_hook.c', 'hook/coverart/coverart_stream.c',
+                       'hook/coverart/jpeg_safety.c', '-lz']
             # macOS has no monotonic condition clock; dest_hook.c then uses the wall clock.
             clock = ['-Dpthread_condattr_setclock(a,c)=(-1)'] if sys.platform == 'darwin' else []
             subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu99', '-O1', '-g', '-Wall',

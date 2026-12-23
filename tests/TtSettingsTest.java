@@ -24,7 +24,8 @@ import java.lang.reflect.*;
 /* The TT settings page on the TT's own stock screen and options drawer, without graphics. */
 public final class TtSettingsTest {
     static final String[] NAMES = {TtSettings.RGI, TtSettings.DEST, TtSettings.VEHICLE,
-        TtSettings.DIESEL, TtSettings.KEYS, TtSettings.CURSOR};
+        TtSettings.DIESEL, TtSettings.KEYS, TtSettings.CURSOR,
+        TtSettings.COVER};
 
     static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
 

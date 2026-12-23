@@ -24,6 +24,9 @@
 #define MHI2_UNKNOWN_ID_NEW 0xe3a00000u /* mov r0, #0 */
 #define MHI2_CAPTURE_VA     0x1340cu
 #define MHI2_RESUME_VA      0x13414u
+/* bl nowplay_update_recv(instance, payload, len): the driver's handling of a NowPlayingUpdate. */
+#define MHI2_NOWPLAY_CALL_VA 0x13708u
+#define MHI2_NOWPLAY_VA     0x1bb18u
 #define MHI2_IDENT_TABLE_VA 0xa9c40u
 #define MHI2_IDENT_LAST_VA  0x0abf8u
 

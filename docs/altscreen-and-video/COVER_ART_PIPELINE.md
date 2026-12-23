@@ -114,6 +114,21 @@ On the HU after the fix, single- and multi-packet JPEGs of 28,078 and 230,971 by
 
 Sources: `ALTSCREEN_COVERART_LIVE_REGRESSIONS`
 
+## Audi TT
+
+The TT's iAP2 driver receives the artwork file itself and keeps it for a client that asks. So `hook/mhi2/cover.c` does not reassemble link packets: when a Now Playing update announces artwork, its worker reads the file from the driver with message `0x2100` on `/dev/ipod0`. It asks for the size, then for the bytes until all have arrived, and looks again for ten seconds in case the phone replaces the image. The capture of a Now Playing update runs after the driver has handled it: the driver forgets a file whose start arrives before the song that names it, and cancels the transfer. The bytes then go through the same decoder, 256×256 PNG and bus event as above. **[code]**
+
+The Java side is the same as on the MHI2Q: `CoverArt` and `TerminalModeBapCombi` hand the path to the stock picture manager, which sends it to the Virtual Cockpit's media tab. `AbstractPictureManager.responseCoverArt` drops the picture in two cases: **[decompile]**
+
+- cover art is not coded in the MMI: adaptation `0x28`, bit 0 (`AdaptationImplHigh.isCoverartAvailable`), off without coding;
+- the Virtual Cockpit did not ask for cover pictures.
+
+The MMI's own screens cannot show it. The CarPlay song is in the entertainment drawer (`tERMINALAUDIO`), and `DrawerManagerEvoHigh` does not load that drawer at 1440 px width.
+
+Off by default: **CarPlay settings → Album art**. Not tested in a car.
+
+Tests: `tests/test_mhi2_cover.py` (slow and replaced transfers, skipped songs, a new session).
+
 ---
 
 ## 📚 Sources

@@ -14,6 +14,7 @@
 #   carplay_tt_diesel      with carplay_tt_vehicle: the car is a diesel, not petrol
 #   carplay_tt_keys        NAV, MEDIA and TEL keys open CarPlay (at once)
 #   carplay_tt_cursor      the touchpad moves a cursor over CarPlay (next phone plug)
+#   carplay_tt_cover       the cover of the CarPlay song on the media tab (next phone plug)
 #
 # Example: request route guidance with full logs
 #+carplay_verbose

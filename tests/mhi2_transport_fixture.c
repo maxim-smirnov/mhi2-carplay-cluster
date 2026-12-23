@@ -34,8 +34,28 @@ static int mock_open(const char *path, int flags) {
     errno = open_error;
     return open_error ? -1 : 27;
 }
-static int mock_send(int fd, const iov_t *iov, int count, void *reply, int size) {
-    assert(armed && fd == 27 && count == 2 && !reply && !size);
+/* The driver's artwork store: a byte count, then as much as fits. */
+static int32_t artwork_count;
+static uint32_t artwork_capacity;
+static int mock_artwork(const iov_t *iov, const iov_t *reply, int replies) {
+    const uint16_t header[] = {0x113,20,0x13,0x2100};
+    const uint32_t tail[] = {0,artwork_capacity,0};
+    assert(iov[0].len == 20 && !memcmp(iov[0].base, header, 8));
+    assert(!memcmp((uint8_t *)iov[0].base + 8, tail, 12));
+    assert(replies == (artwork_capacity ? 2 : 1) && reply[0].len == 4);
+    memcpy(reply[0].base, &artwork_count, 4);
+    if (artwork_capacity) {
+        assert(reply[1].len == artwork_capacity);
+        memset(reply[1].base, 0x5A, artwork_capacity);
+    }
+    ++sends;
+    errno = send_error;
+    return send_error ? -1 : 0;
+}
+static int mock_send(int fd, const iov_t *iov, int count, const iov_t *reply, int replies) {
+    assert(armed && fd == 27);
+    if (count == 1) return mock_artwork(iov, reply, replies);
+    assert(count == 2 && !reply && !replies);
     /* The raw client ABI is native endian, followed by the semantic frame. */
     const uint16_t header[] = {0x113,20,0x13,0x3000};
     const uint32_t tail[] = {0,(uint32_t)expected_length,0};
@@ -60,7 +80,7 @@ static int mock_detach(int fd) {
 }
 #define TimerTimeout mock_timeout
 #define open mock_open
-#define MsgSendvs mock_send
+#define MsgSendv mock_send
 #define close mock_close
 #define ConnectDetach mock_detach
 #include "../hook/mhi2/transport.c"
@@ -127,5 +147,23 @@ int main(void) {
         if (failure == 2) assert(opens == 1 && !sends && closes == 1);
         if (failure == 3) assert(sends == 1 && !closes && detaches == 1);
     }
+    uint8_t artwork[16];
+    uint32_t count = 7;
+    reset();
+    artwork_count = 48211;
+    assert(!mhi2_transport_artwork(NULL, 0, &count) && count == 48211 && closes == 1 && !armed);
+    artwork_capacity = sizeof(artwork);
+    artwork_count = 9;
+    assert(!mhi2_transport_artwork(artwork, sizeof(artwork), &count) && count == 9);
+    assert(artwork[8] == 0x5A);
+    artwork_count = 17; /* more than fits, or an error: not ours to use */
+    assert(mhi2_transport_artwork(artwork, sizeof(artwork), &count) == EIO && count == 9);
+    artwork_count = -1;
+    assert(mhi2_transport_artwork(artwork, sizeof(artwork), &count) == EIO);
+    send_error = EINVAL;
+    assert(mhi2_transport_artwork(artwork, sizeof(artwork), &count) == EINVAL && !armed);
+    assert(mhi2_transport_artwork(NULL, 16, &count) == EINVAL);
+    unsetenv("MHI2_IAP2_DEVICE");
+    assert(mhi2_transport_artwork(artwork, sizeof(artwork), &count) == EINVAL);
     return 0;
 }
