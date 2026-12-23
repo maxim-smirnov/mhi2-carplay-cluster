@@ -1,0 +1,55 @@
+--- a/com/luka/carplay/input/CursorPad.java
++++ b/com/luka/carplay/input/CursorPad.java
+@@ -3,6 +3,8 @@
+ import com.luka.carplay.connectivity.CarPlaySettingsUi;
+ import com.luka.carplay.core.CarPlayApp;
+ import com.luka.carplay.framework.Log;
++import com.luka.carplay.tt.TtCursor;
++import com.luka.carplay.tt.TtSettings;
+ import de.audi.app.terminalmode.ITerminalModeConfiguration;
+ import de.audi.app.terminalmode.dsi.carplay.DSICarplaySafe;
+ import de.audi.atip.base.IFrameworkAccess;
+@@ -50,7 +52,7 @@
+     private final PadGestures gestures;
+     private final HMIService hmi;
+     private final PinchTransport pinch = PinchTransport.get();
+-    private final NativeCursorTransport nativeCursor = NativeCursorTransport.get();
++    private final TtCursor nativeCursor;
+     private final int ox, oy;
+     private boolean captured, visible, wakePending, scheduled, failed, moving, knobPressConsumed;
+     private int wakeDownX, wakeDownY;
+@@ -62,6 +64,7 @@
+ 
+     private CursorPad(IFrameworkAccess f, ITerminalModeConfiguration c, DSICarplaySafe d) {
+         fw = f; hmi = f.getHMIService(); destination = d;
++        nativeCursor = new TtCursor(hmi.getDisplayManager());
+         ox = c.getScreenOffsetX(); oy = c.getScreenOffsetY();
+         boolean rhd = c.isRightHandDrive();
+         gestures = new PadGestures(c.getWindowResolutionX(), c.getWindowResolutionY(),
+@@ -129,9 +132,14 @@
+     public static synchronized boolean start(IFrameworkAccess fw, ITerminalModeConfiguration c, DSICarplaySafe d) {
+         if (current != null) stop(current.destination);
+         try {
+-            if (!c.hasTouchpad() || c.hasTouchscreen() || fw.getKombiType() == 4
+-                    || c.getTouchPadResolutionX() != 1024 || c.getTouchPadResolutionY() != 1024
+-                    || c.getWindowResolutionX() != 1024 || c.getWindowResolutionY() != 480) return false;
++            /* TT: any window size; off unless the CarPlay settings page switched it on. */
++            if (!TtSettings.isOn(TtSettings.CURSOR)) return false;
++            if (!c.hasTouchpad() || c.hasTouchscreen()
++                    || c.getTouchPadResolutionX() != 1024 || c.getTouchPadResolutionY() != 1024) {
++                Log.w("CursorPad", "No cursor: touchpad " + c.getTouchPadResolutionX() + "x"
++                    + c.getTouchPadResolutionY());
++                return false;
++            }
+             current = new CursorPad(fw, c, d);
+             return true;
+         } catch (RuntimeException e) {
+@@ -354,7 +362,7 @@
+         if (!CarPlayApp.isActive()) return null;
+         Screen screen = hmi.getRootWindow(0).getCurrentScreen();
+         if (screen == null || screen.getID() != 3200000
+-                || hmi.getDisplayManager().getCurrentContextID(0) != 78)
++                || hmi.getDisplayManager().getCurrentContextID(0) % 79 != 78) // 157: with the KDK in front
+             return null;
+         IScreenManager screens = hmi.getScreenManager(0);
+         if (screens.getCurrentConnectedScreen() != screen || screens.isScreenChangePending()

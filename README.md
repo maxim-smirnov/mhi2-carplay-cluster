@@ -39,10 +39,11 @@ The TT has an older MMI than the MHI2Q cars (Tegra 3, firmware MU1339), and the 
 | **Share with Audi** | Send a place from Apple Maps to Audi navigation |
 | **Car data to iPhone** | Wheel speed, range, outside temperature and fuel warning; petrol or diesel |
 | **CarPlay keys** | `NAV` opens Maps, `MEDIA` Now Playing and `TEL` Phone. Hold the key for its Audi function |
+| **Touchpad cursor** | Slide a finger to move a cursor over CarPlay, press the knob to tap, drag with two fingers |
 
-All four are off after the install. Switch them in **Telephone → Options → Connection manager → Options → CarPlay settings**. The first three apply after you reconnect the iPhone, the keys at once.
+All five are off after the install. Switch them in **Telephone → Options → Connection manager → Options → CarPlay settings**. The keys work at once, the others after you reconnect the iPhone.
 
-Wireless CarPlay, the CarPlay map in the cluster, UpMix and sound profiles, app presets and the touchpad cursor are not part of the TT build.
+Wireless CarPlay, the CarPlay map in the cluster, UpMix and sound profiles, and app presets are not part of the TT build.
 
 **Status:** tested on the host and in an emulator running the TT firmware, not yet in a car.
 

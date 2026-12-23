@@ -311,15 +311,16 @@ install keeps them, an uninstall removes them:
 | Car data to iPhone | `carplay_tt_vehicle` | also send vehicle data to the phone, see below: `MHI2_VEHICLE_DATA=1` and `config=` pointed at the matching `iap2-*vehicle.cfg` |
 | Engine | `carplay_tt_diesel` | with car data: tell the phone the car is a diesel; without the file, petrol |
 | CarPlay keys | `carplay_tt_keys` | console key shortcuts while CarPlay is connected, see below; works at once |
+| Touchpad cursor | `carplay_tt_cursor` | the touchpad moves a cursor over CarPlay, see below: starts `touch_cursor` |
 
-All but the last apply from the next phone plug on. The marker files for testing stay in
+All but the CarPlay keys apply from the next phone plug on. The marker files for testing stay in
 `/mnt/app` and have no row. They are read from the next phone plug on too
 (`carplay_tt_nokdk` at HMI start):
 
 | Marker | Effect |
 |---|---|
 | `/mnt/app/carplay_tt_nocapture` | run the stock `mm-ipod` as it is |
-| `/mnt/app/carplay_tt_norender` | do not start the renderer |
+| `/mnt/app/carplay_tt_norender` | do not start the renderer or the cursor |
 | `/mnt/app/carplay_tt_nokdk` | leave the stock maneuver tile alone (no tile layer) |
 | `/mnt/app/carplay_tt_norgi` | while requesting, send stop on the next timer tick; remove it to request again |
 
@@ -329,6 +330,12 @@ With `carplay_tt_keys`, a short press of NAV opens CarPlay Maps, MEDIA opens Now
 Playing and TEL opens Phone. Hold the key for its Audi function: 0.6 s for MEDIA,
 about 1.1 s for NAV and TEL, whose press the HMI delays by 0.5 s because they also
 start the service key combinations. RADIO, MENU and BACK stay stock.
+
+With `carplay_tt_cursor`, sliding a finger on the touchpad moves a ring over CarPlay and
+pressing the knob taps under it. Two fingers drag, turning the knob hides the ring.
+Pinch is not available. The switch off, the ring's window missing or a touchpad other
+than 1024 x 1024 leaves the touchpad a D-pad
+([how it works](../reference/MMI_TOUCH_CURSOR.md#audi-tt)).
 
 With `carplay_tt_dest`, the unit introduces itself to the iPhone as "Audi" for
 Apple Maps' share menu ([how it works](../cluster-and-rgi/DESTINATION_SHARING.md)).

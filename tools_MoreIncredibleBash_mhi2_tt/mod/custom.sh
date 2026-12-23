@@ -30,12 +30,12 @@ HOOKS=$APP/root/hooks
 ETC=/mnt/system/etc
 DMDT=$APP/eso/bin/apps/dmdt
 CARD=${D%/mod}
-KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk carplay_tt_keys carplay_tt_dest carplay_tt_vehicle carplay_tt_diesel"
+KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk carplay_tt_keys carplay_tt_dest carplay_tt_vehicle carplay_tt_diesel carplay_tt_cursor"
 # These have a row on the CarPlay settings page, which keeps them in persistent storage.
 SWITCHES=/mnt/persist/carplay_tt
 marker() {
     case $1 in
-    carplay_tt_rgi|carplay_tt_dest|carplay_tt_vehicle|carplay_tt_diesel|carplay_tt_keys) echo "$SWITCHES/$1" ;;
+    carplay_tt_rgi|carplay_tt_dest|carplay_tt_vehicle|carplay_tt_diesel|carplay_tt_keys|carplay_tt_cursor) echo "$SWITCHES/$1" ;;
     *) echo "$APP/$1" ;;
     esac
 }
@@ -115,7 +115,7 @@ if can_write "$CARD"; then
              "$HOOKS"/iap2-*.cfg; do
         [ -f "$f" ] && cp "$f" "$OUT/config/" 2>/dev/null
     done
-    for f in "$SRC"/carplay_* "$SRC"/maneuver_render.log* "$SRC"/iap2.log*; do
+    for f in "$SRC"/carplay_* "$SRC"/maneuver_render.log* "$SRC"/touch_cursor.log* "$SRC"/iap2.log*; do
         [ -f "$f" ] && cp "$f" "$OUT/tmp/" 2>/dev/null
     done
     sync
@@ -131,10 +131,10 @@ on=
 for k in $KNOWN; do [ -e "$(marker "$k")" ] && on="$on $k"; done
 echo "  jar:       $(state "$APP/eso/hmi/lsd/jars/carplay_hook_mhi2_tt.jar")"
 echo "  mm-ipod:   $ipod (mm-ipod.orig: $(state "$SBIN/mm-ipod.orig"))"
-echo "  capture:   $(state "$HOOKS/libcarplay_iap2_capture.so")  renderer: $(state "$HOOKS/maneuver_render")"
+echo "  capture:   $(state "$HOOKS/libcarplay_iap2_capture.so")  renderer: $(state "$HOOKS/maneuver_render")  cursor: $(state "$HOOKS/touch_cursor")"
 echo "  markers:  ${on:- none}"
 pidin ar 2>/dev/null > "$SRC/carplay_tt_pidin.$$"
-echo "  running:   mm-ipod: $(grep -c 'mm-ipod' "$SRC/carplay_tt_pidin.$$")  renderer: $(grep -c 'maneuver_render' "$SRC/carplay_tt_pidin.$$")"
+echo "  running:   mm-ipod: $(grep -c 'mm-ipod' "$SRC/carplay_tt_pidin.$$")  renderer: $(grep -c 'maneuver_render' "$SRC/carplay_tt_pidin.$$")  cursor: $(grep -c 'touch_cursor' "$SRC/carplay_tt_pidin.$$")"
 grep 'mm-ipod' "$SRC/carplay_tt_pidin.$$" | sed -n 's/.*config=\([^,]*\).*/  config:    \1/p' | sed -n 1p
 rm -f "$SRC/carplay_tt_pidin.$$"
 nodes=$(echo /dev/ipod*)
@@ -151,4 +151,7 @@ show "$SRC/carplay_mm_ipod.log" 'RGI send'
 show "$SRC/maneuver_render.log" 'realized'
 show "$SRC/maneuver_render.log" 'FAIL'
 show "$SRC/maneuver_render.log" 'platform_kd: OK'
+show "$SRC/touch_cursor.log" 'FAIL'
+show "$SRC/touch_cursor.log" 'touch_cursor: ready'
+show "$SRC/carplay_java.log" 'CursorPad'
 [ -n "$OUT" ] && echo "DONE: saved to $OUT" || echo "DONE (nothing saved)"

@@ -108,11 +108,11 @@ printf '%s\n' "$GEN_APP" >> "$SOURCES_LIST"
     -d "$OUTPUT_DIR" \
     -Xlint:-options \
     @"$SOURCES_LIST"
+"$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" TouchpadWidgetPatch "$STOCK_JAR" "$OUTPUT_DIR"
 # The TT keeps its stock device, audio, preset and speech classes: these patches serve
 # wireless CarPlay, the audio hook and the MHI2Q settings menu, which it does not have.
 if [ "$VARIANT" != mhi2_tt ]; then
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" TransportDevicePatch "$STOCK_JAR" "$OUTPUT_DIR"
-    "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" TouchpadWidgetPatch "$STOCK_JAR" "$OUTPUT_DIR"
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" AudioLatencyPatch "$STOCK_JAR" "$OUTPUT_DIR"
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" ThreeDModePatch "$STOCK_JAR" "$OUTPUT_DIR"
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" PresetPatch "$STOCK_JAR" "$OUTPUT_DIR"

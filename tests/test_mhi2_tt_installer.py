@@ -284,22 +284,27 @@ class InstallerTest(unittest.TestCase):
         atlas = self.card / 'carplay/flag_atlas.rgba'
         renderer.write_bytes(b'renderer')
         atlas.write_bytes(b'atlas')
+        cursor = self.card / 'carplay/touch_cursor'
+        cursor.write_bytes(b'cursor')
         result = self.run_card()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.hooks / 'maneuver_render').read_bytes(), b'renderer')
         self.assertTrue(os.access(self.hooks / 'maneuver_render', os.X_OK))
         self.assertEqual((self.hooks / 'flag_atlas.rgba').read_bytes(), b'atlas')
+        self.assertTrue(os.access(self.hooks / 'touch_cursor', os.X_OK))
         self.assertFalse((self.hooks / 'libcarplay_iap2_capture.so').exists())
         self.assertEqual(self.ipod.read_bytes(), WRAPPER.read_bytes())
 
         # Capture only: the renderer is removed, the wrapper stays.
         renderer.unlink()
         atlas.unlink()
+        cursor.unlink()
         self.add_lib()
         result = self.run_card()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((self.hooks / 'maneuver_render').exists())
         self.assertFalse((self.hooks / 'flag_atlas.rgba').exists())
+        self.assertFalse((self.hooks / 'touch_cursor').exists())
         self.assertTrue((self.hooks / 'libcarplay_iap2_capture.so').exists())
         self.assertEqual(self.ipod.read_bytes(), WRAPPER.read_bytes())
 
@@ -532,6 +537,33 @@ class WrapperTest(unittest.TestCase):
         self.run_wrapper()
         time.sleep(0.2)
         self.assertEqual(len(started.read_text().splitlines()), 2)
+
+    def test_cursor_starts_with_its_switch(self):
+        (self.hooks / 'libcarplay_iap2_capture.so').write_bytes(b'lib')
+        cursor = self.hooks / 'touch_cursor'
+        cursor.write_text('#!/bin/sh\nexec sleep 30\n')
+        cursor.chmod(0o755)
+        pidfile = self.tmpdir / 'carplay_touch_cursor.pid'
+        self.run_wrapper()
+        self.assertFalse(pidfile.exists())
+
+        (self.switches / 'carplay_tt_cursor').touch()
+        for shell in ('sh', 'ksh'):
+            with self.subTest(shell=shell):
+                env, args = self.run_wrapper(shell=shell)
+                self.assertEqual((env[0], args), ('1', self.ARGS))
+                pid = int(pidfile.read_text())
+                self.pids.append(pid)
+                os.kill(pid, 0)
+                (self.proc / str(pid)).mkdir(parents=True)
+                (self.proc / str(pid) / 'exefile').write_text(str(cursor))
+                self.run_wrapper(shell=shell)
+                self.assertEqual(int(pidfile.read_text()), pid)
+                pidfile.unlink()
+
+        (self.app / 'carplay_tt_norender').touch()
+        self.run_wrapper()
+        self.assertFalse(pidfile.exists())
 
 
 if __name__ == '__main__':

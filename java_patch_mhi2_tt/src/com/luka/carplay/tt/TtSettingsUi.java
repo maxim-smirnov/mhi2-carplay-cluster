@@ -9,6 +9,7 @@ package com.luka.carplay.tt;
 
 import com.luka.carplay.connectivity.CarPlaySettingsUi;
 import com.luka.carplay.framework.Log;
+import com.luka.carplay.input.CursorPad;
 import de.audi.atip.base.IFrameworkAccess;
 import de.audi.atip.hmi.IDrawerContextConnectivity;
 import de.audi.atip.hmi.model.ChoiceModel;
@@ -50,11 +51,13 @@ public final class TtSettingsUi {
     private static final int INTERNAL_ID_ROW = 2509960;
 
     private static final String[] SWITCHES = {
-        TtSettings.RGI, TtSettings.DEST, TtSettings.VEHICLE, TtSettings.DIESEL, TtSettings.KEYS
+        TtSettings.RGI, TtSettings.DEST, TtSettings.VEHICLE, TtSettings.DIESEL, TtSettings.KEYS,
+        TtSettings.CURSOR
     };
     public static final int ROWS = SWITCHES.length;
     private static final int ROW_VEHICLE = 2;
     private static final int ROW_DIESEL = 3;
+    private static final int ROW_CURSOR = 5;
 
     private static final String[] TEXTS = new String[TEXT_CHOICE + 2 - TEXT_TITLE];
     static {
@@ -63,7 +66,8 @@ public final class TtSettingsUi {
             "Share with Audi", "Send places from Apple Maps to Audi navigation. Reconnect the iPhone to apply.",
             "Car data to iPhone", "Speed, range, temperature, fuel warning. Reconnect the iPhone to apply.",
             "Engine", "Sent to the iPhone with the car data. Reconnect the iPhone to apply.",
-            "CarPlay keys", "NAV, MEDIA and TEL open CarPlay. Hold a key for its Audi function."
+            "CarPlay keys", "NAV, MEDIA and TEL open CarPlay. Hold a key for its Audi function.",
+            "Touchpad cursor", "Move a cursor with the touchpad, press the knob to tap. Reconnect the iPhone to apply."
         };
         TEXTS[0] = "CarPlay settings";
         System.arraycopy(rows, 0, TEXTS, TEXT_ROW - TEXT_TITLE, rows.length);
@@ -101,6 +105,7 @@ public final class TtSettingsUi {
             MenuItemController item = dieselItem;
             if (item != null) item.setEnabled(now);
         }
+        if (row == ROW_CURSOR) CursorPad.touchpadModeChanged();
     }
 
     static final class Bank extends ConnectivityModelBank {

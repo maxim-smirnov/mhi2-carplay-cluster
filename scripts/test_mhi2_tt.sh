@@ -12,6 +12,12 @@ cd "$ROOT"
 printf '%-32s ' mhi2_tt_java_test
 bash scripts/test_mhi2_tt_java.sh
 
+printf '%-32s ' touch_cursor_test
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+cc -std=c99 -D_DEFAULT_SOURCE -DENABLE_LOGGING=0 -fsanitize=address,undefined \
+    tests/touch_cursor_test.c -o "$T/touch_cursor" -lpthread -lm
+"$T/touch_cursor"
+
 for name in mhi2_tt_installer mhi2_tt_package mhi2_tt_tools mhi2_capture mhi2_subscription \
             mhi2_destination mhi2_vehicle mhi2_iap2_config; do
     printf '%-32s ' "${name}_test"

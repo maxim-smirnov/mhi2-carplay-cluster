@@ -1,11 +1,11 @@
 #!/bin/bash
 # Assemble the Audi TT M.I.B. cards from the current tree: an install card with the jar, the
-# iAP2 capture and the maneuver renderer, an uninstall card, and a tools card (logs and
+# iAP2 capture, the maneuver renderer and the touchpad cursor, an uninstall card, and a tools card (logs and
 # marker files, for a unit without a shell).
 #
 #   JXE2JAR=<jxe2jar checkout> QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/prepare_mhi2_tt_install.sh
 #   SKIP_BUILD=1 ./scripts/prepare_mhi2_tt_install.sh    # reuse what build/ holds
-#   NO_CAPTURE=1 / NO_RENDERER=1                          # leave that part off the card
+#   NO_CAPTURE=1 / NO_RENDERER=1                          # leave that part off the card (the cursor goes with the renderer)
 #
 # Output: build/install_mhi2_tt/mod/ + build/install_mhi2_tt.zip
 #         build/uninstall_mhi2_tt/mod/ + build/uninstall_mhi2_tt.zip
@@ -26,10 +26,12 @@ need() { [ -f "$1" ] || { echo "error: no $1${2:+ ($2)}" >&2; exit 1; }; }
 JAR="$BUILD/carplay_hook_mhi2_tt.jar"
 LIB="$BUILD/mhi2_tt/libcarplay_iap2_capture.so"
 RENDERER="$BUILD/mhi2_tt/maneuver_render"
+CURSOR="$BUILD/mhi2_tt/touch_cursor"
 ATLAS="$PROJECT_DIR/maneuver_render/resources/flag_atlas.rgba"
 need "$JAR" "build_java.sh needs java_stock/MHI2_TT_lsd.jar"
 [ -n "${NO_CAPTURE:-}" ] || need "$LIB" "run build_mhi2_capture.sh"
 [ -n "${NO_RENDERER:-}" ] || need "$RENDERER" "run build_mhi2_renderer.sh"
+[ -n "${NO_RENDERER:-}" ] || need "$CURSOR" "run build_mhi2_renderer.sh"
 
 INSTALL="$BUILD/install_mhi2_tt"
 UNINSTALL="$BUILD/uninstall_mhi2_tt"
@@ -41,7 +43,7 @@ SRC="$PROJECT_DIR/install_MoreIncredibleBash_mhi2_tt/mod"
 cp "$SRC/custom.sh" "$SRC/command.sh" "$SRC/mm-ipod-wrapper.sh" "$INSTALL/mod/"
 cp "$JAR" "$INSTALL/mod/carplay/"
 [ -n "${NO_CAPTURE:-}" ] || cp "$LIB" "$INSTALL/mod/carplay/"
-[ -n "${NO_RENDERER:-}" ] || cp "$RENDERER" "$ATLAS" "$INSTALL/mod/carplay/"
+[ -n "${NO_RENDERER:-}" ] || cp "$RENDERER" "$ATLAS" "$CURSOR" "$INSTALL/mod/carplay/"
 cp "$PROJECT_DIR/uninstall_MoreIncredibleBash_mhi2_tt/mod/custom.sh" \
    "$PROJECT_DIR/uninstall_MoreIncredibleBash_mhi2_tt/mod/command.sh" "$UNINSTALL/mod/"
 cp "$PROJECT_DIR/tools_MoreIncredibleBash_mhi2_tt/mod/"* "$TOOLS/mod/"

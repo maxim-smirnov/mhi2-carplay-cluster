@@ -1,3 +1,4 @@
+com/luka/carplay/input/NativeCursorTransport.java
 de/audi/app/data/core/online/ApplicationErrorHandlerHotspot.java
 de/audi/app/terminalmode/hmi/CurrentPlayingTrackHandler.java
 de/audi/app/terminalmode/statemachine/commands/ReleaseAudioFocus.java

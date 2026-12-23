@@ -210,7 +210,9 @@ of `platform_qnx.c` and `cluster_surface.c`. The SDP's GL libraries are named
 `*.so.1`, the unit's NVIDIA ones `libEGL.so`, `libGLESv2.so` and `libKD.so`, so
 it links import stubs with the unit's names, passed by path because the SDP's
 own `libKD.so` would win a `-l` search. The build fails on any other library
-dependency.
+dependency. The same script builds `build/mhi2_tt/touch_cursor`, the touchpad
+cursor's window: `platform_kd.c` as displayable 97 and the ring from
+`hook/touch_cursor/cursor_overlay.c`.
 
 Host checks:
 

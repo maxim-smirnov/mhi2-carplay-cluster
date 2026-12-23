@@ -20,6 +20,7 @@ class PackageTest(unittest.TestCase):
         (self.build / 'carplay_hook_mhi2_tt.jar').write_bytes(b'jar')
         (self.build / 'mhi2_tt/libcarplay_iap2_capture.so').write_bytes(b'lib')
         (self.build / 'mhi2_tt/maneuver_render').write_bytes(b'renderer')
+        (self.build / 'mhi2_tt/touch_cursor').write_bytes(b'cursor')
 
     def package(self, **extra):
         env = dict(os.environ, SKIP_BUILD='1', BUILD_DIR=str(self.build), **extra)
@@ -40,10 +41,11 @@ class PackageTest(unittest.TestCase):
             'mod/custom.sh', 'mod/command.sh', 'mod/mm-ipod-wrapper.sh',
             'mod/carplay/carplay_hook_mhi2_tt.jar', 'mod/carplay/libcarplay_iap2_capture.so',
             'mod/carplay/maneuver_render', 'mod/carplay/flag_atlas.rgba',
+            'mod/carplay/touch_cursor',
             'mod/carplay/VERSION', 'mod/carplay/SHA256SUMS'})
         self.assertEqual(renderer, b'renderer')
         self.assertIn(f'{hashlib.sha256(b"renderer").hexdigest()}  maneuver_render', sums)
-        self.assertEqual(len(sums.splitlines()), 5)
+        self.assertEqual(len(sums.splitlines()), 6)
         card = ROOT / 'install_MoreIncredibleBash_mhi2_tt/mod/custom.sh'
         self.assertEqual((self.build / 'install_mhi2_tt/mod/custom.sh').read_bytes(),
                          card.read_bytes())
@@ -60,11 +62,12 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(carplay, {'carplay_hook_mhi2_tt.jar', 'VERSION', 'SHA256SUMS'})
 
     def test_missing_output_fails(self):
-        (self.build / 'mhi2_tt/maneuver_render').unlink()
-        result = self.package()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('maneuver_render', result.stderr)
-        self.assertFalse((self.build / 'install_mhi2_tt.zip').exists())
+        for name in ('touch_cursor', 'maneuver_render'):
+            (self.build / 'mhi2_tt' / name).unlink()
+            result = self.package()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(name, result.stderr)
+            self.assertFalse((self.build / 'install_mhi2_tt.zip').exists())
 
 
 if __name__ == '__main__':

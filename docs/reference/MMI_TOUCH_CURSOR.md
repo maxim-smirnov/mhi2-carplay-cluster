@@ -40,6 +40,23 @@ The native QNX Screen overlay draws the ring on the head unit. DisplayManager pl
 between the CarPlay video and the Audi HMI so system pop-ups appear above it. Cursor
 input requires the overlay to be ready. [Cursor renderer](../../hook/touch_cursor/cursor_overlay.c) · [Display composition](../../java_patch/de/audi/tghu/fwhmi/DisplayManagerMIB2High.java).
 
+## Audi TT
+
+On the Audi TT the cursor is the **Touchpad cursor** switch in **CarPlay settings**, off
+by default. The gestures are the same, except that pinch is not available and there is no
+speed setting. It takes effect when the iPhone is connected again.
+
+The TT has no QNX Screen, so the ring is drawn differently. `touch_cursor` is a small
+OpenKODE program that owns window 97 and draws the ring once at rest and once pressed.
+`TtCursor` crops one of the two pictures, moves it and fades it through the TT's
+displaymanager. The display contexts with CarPlay (78, and 157 with the maneuver tile in
+front) hold window 97 between the Audi HMI and the CarPlay video. `touch_cursor` writes its
+process id to `/tmp/carplay_touch_cursor.ready` while the window is up; without it the
+touchpad works as a D-pad. Taps use the stock CarPlay DSI touch input, in pixels of the
+720 x 360 CarPlay area. [Window program](../../maneuver_render/touch_cursor.c) ·
+[TtCursor](../../java_patch_mhi2_tt/src/com/luka/carplay/tt/TtCursor.java) ·
+[Controller changes](../../java_patch_mhi2_tt/CursorPad.patch).
+
 ## Build and verification
 
 The standard Java and native builds include the touch cursor. For MU1316 the

@@ -28,6 +28,15 @@
      }
  
      /** True when holding a mapped key does its car function instead of the CarPlay action. */
+@@ -815,7 +814,7 @@
+ 
+     /** True when the MMI touchpad should drive the cursor; false = DPAD focus movement. */
+     public static boolean isTouchpadCursorMode() {
+-        return currentTouchpadMode == TOUCHPAD_MODE_CURSOR;
++        return com.luka.carplay.tt.TtCursor.selected();
+     }
+ 
+     /** Selected cursor speed index (0=Very Slow, 1=Slow, 2=Normal, 3=Fast). */
 @@ -877,9 +876,7 @@
      public static void boot(IFrameworkAccess framework) {
          try {

@@ -38,6 +38,11 @@ KD_API KDint KD_APIENTRY kdTerminateNV(void);
 /* The TT has a single display: the Virtual Cockpit, display 0. */
 #define KD_DISPLAY_ID 0
 
+/* touch_cursor.c builds this file with its own displayable. */
+#ifndef KD_DISPLAYABLE_ID
+#define KD_DISPLAYABLE_ID CR_DISPLAYABLE_ID
+#endif
+
 static EGLDisplay g_egl_display = EGL_NO_DISPLAY;
 static EGLSurface g_egl_surface = EGL_NO_SURFACE;
 static EGLContext g_egl_context = EGL_NO_CONTEXT;
@@ -78,7 +83,7 @@ static int create_window_and_egl_surface(void) {
         fprintf(stderr, "platform_kd: kdCreateWindow failed kd=%d\n", kdGetError());
         return -1;
     }
-    snprintf(caption, sizeof(caption), "%d", CR_DISPLAYABLE_ID);
+    snprintf(caption, sizeof(caption), "%d", KD_DISPLAYABLE_ID);
     if (kdSetWindowPropertycv(g_window, KD_WINDOWPROPERTY_CAPTION, caption) != 0) {
         fprintf(stderr, "platform_kd: caption \"%s\" failed kd=%d\n", caption, kdGetError());
         destroy_window();
@@ -138,7 +143,7 @@ void platform_release_displayable(void) {
     if (g_window) {
         destroy_window();
         fprintf(stderr, "platform_kd: window destroyed - displayable %d released\n",
-                CR_DISPLAYABLE_ID);
+                KD_DISPLAYABLE_ID);
     }
 }
 
@@ -173,7 +178,7 @@ int platform_init(int width, int height) {
     setvbuf(stderr, NULL, _IOLBF, 0);
 
     fprintf(stderr, "platform_kd: displayable=%d display=%d pid=%d ppid=%d\n",
-            CR_DISPLAYABLE_ID, KD_DISPLAY_ID, getpid(), getppid());
+            KD_DISPLAYABLE_ID, KD_DISPLAY_ID, getpid(), getppid());
     fprintf(stderr, "platform_kd: LD_LIBRARY_PATH=%s\n",
             getenv("LD_LIBRARY_PATH") ? getenv("LD_LIBRARY_PATH") : "(unset)");
 
@@ -289,7 +294,7 @@ void platform_get_framebuffer_size(int *width, int *height) {
 void platform_get_routing_ids(int *display_id, int *context_id, int *displayable_id) {
     if (display_id) *display_id = KD_DISPLAY_ID;
     if (context_id) *context_id = -1;   /* TT contexts are the stock G24 ones */
-    if (displayable_id) *displayable_id = CR_DISPLAYABLE_ID;
+    if (displayable_id) *displayable_id = KD_DISPLAYABLE_ID;
 }
 
 int platform_key_tap(int key) {

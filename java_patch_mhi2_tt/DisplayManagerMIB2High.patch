@@ -9,7 +9,18 @@
  
      public DisplayManagerMIB2High(IFrameworkAccess iframeworkaccess) {
          super(iframeworkaccess);
-@@ -193,6 +195,7 @@
+@@ -175,7 +177,9 @@
+             this.dc[CTX_MAIN_CARPLAY] = new DisplayContext(CTX_MAIN_CARPLAY,
+                 new int[]{16, DISPLAYABLE_CARPLAY_CURSOR, 59});
+         } else {
+-            this.dc[CTX_MAIN_CARPLAY] = new DisplayContext(CTX_MAIN_CARPLAY, new int[]{16, 59});
++            this.dc[CTX_MAIN_CARPLAY] = new DisplayContext(CTX_MAIN_CARPLAY,
++                new java.io.File(com.luka.carplay.tt.TtCursor.PROGRAM).exists()
++                    ? new int[]{16, DISPLAYABLE_CARPLAY_CURSOR, 59} : new int[]{16, 59});
+         }
+ 
+         /* --- CarPlay cluster: three custom contexts, A5-class only (not G24) ---
+@@ -193,6 +197,7 @@
              this.dc[CTX_CARPLAY_STOCK_MAP_NAV] = new DisplayContext(CTX_CARPLAY_STOCK_MAP_NAV, new int[]{98, 101, 102, 33});
          } else {
              this.defineContextsForG24();
@@ -17,7 +28,7 @@
          }
  
          /* One-shot platform fingerprint.  The CarPlay cluster context is composed from the stock
-@@ -407,17 +410,40 @@
+@@ -407,17 +412,40 @@
  
      public void setKDKOpacity(int terminal, int opacity) {
          if (this.visibleKDKs[terminal] != DISPLAYABLE_NONE) {

@@ -5,7 +5,7 @@
 #   carplay_verbose        INFO logs on the Java, capture and renderer side
 #   carplay_tt_norgi       while requesting, send stop (next timer tick)
 #   carplay_tt_nocapture   run the stock mm-ipod (next phone plug)
-#   carplay_tt_norender    do not start the renderer (next phone plug)
+#   carplay_tt_norender    do not start the renderer or the cursor (next phone plug)
 #   carplay_tt_nokdk       leave the stock maneuver tile alone (next restart)
 # The same switches as in Connection manager, Options, CarPlay settings:
 #   carplay_tt_rgi         route guidance from the phone (next phone plug)
@@ -13,6 +13,7 @@
 #   carplay_tt_vehicle     wheel speed, range, temperature, fuel warning to the phone (next plug)
 #   carplay_tt_diesel      with carplay_tt_vehicle: the car is a diesel, not petrol
 #   carplay_tt_keys        NAV, MEDIA and TEL keys open CarPlay (at once)
+#   carplay_tt_cursor      the touchpad moves a cursor over CarPlay (next phone plug)
 #
 # Example: request route guidance with full logs
 #+carplay_verbose

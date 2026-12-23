@@ -2,7 +2,7 @@
 # M.I.B. -> Advanced Settings -> Run Custom Script.  QNX 6.5 /bin/sh is ksh.
 # CarPlay uninstaller for the MHI2 TT.
 #   - put the stock mm-ipod back;
-#   - remove the files we added and own (jar, iAP2 capture, renderer, settings);
+#   - remove the files we added and own (jar, iAP2 capture, renderer, cursor, settings);
 #   - switch back on the jars the install renamed to *.carplay-off.
 # Idempotent: re-running is a no-op once everything is restored.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
@@ -38,7 +38,8 @@ if grep -q 'carplay-tt mm-ipod wrapper' "$SBIN/mm-ipod" 2>/dev/null; then
     mv -f "$SBIN/mm-ipod.orig" "$SBIN/mm-ipod" || { echo "FAILED restore $SBIN/mm-ipod"; exit 1; }
     echo "  restored the stock $SBIN/mm-ipod"
 fi
-rm -f "$HOOKS/$LIB" "$HOOKS"/iap2-*.cfg "$HOOKS/maneuver_render" "$HOOKS/flag_atlas.rgba" ||
+rm -f "$HOOKS/$LIB" "$HOOKS"/iap2-*.cfg "$HOOKS/maneuver_render" "$HOOKS/flag_atlas.rgba" \
+    "$HOOKS/touch_cursor" ||
     { echo "FAILED remove the native files"; exit 1; }
 rm -rf "$SWITCHES" || echo "  could not remove $SWITCHES"
 

@@ -3,9 +3,10 @@
 # The TT card installs this in place of /mnt/app/armle/usr/sbin/mm-ipod and keeps the stock
 # binary next to it as mm-ipod.orig. usblauncher starts it on every phone plug. It runs the
 # stock mm-ipod with all of its arguments, with the iAP2 capture library preloaded, and
-# starts the maneuver renderer once (it then keeps running).
+# starts the maneuver renderer and, when switched on, the touchpad cursor once (they then keep
+# running).
 #   /mnt/app/carplay_tt_nocapture  run the stock mm-ipod as it is
-#   /mnt/app/carplay_tt_norender   do not start the renderer
+#   /mnt/app/carplay_tt_norender   do not start the renderer or the cursor
 # Switches of the CarPlay settings page, files in /mnt/persist/carplay_tt:
 #   carplay_tt_rgi      also ask the phone for route guidance: advertise the route-guidance
 #                       message IDs through iap2-rgi.cfg
@@ -14,25 +15,24 @@
 #   carplay_tt_vehicle  also send wheel speed, range, outside temperature and the fuel warning
 #                       to the phone, through iap2*-vehicle.cfg
 #   carplay_tt_diesel   the car is a diesel (Maps then looks for diesel)
+#   carplay_tt_cursor   the touchpad moves a cursor: start its window
 # A change takes effect on the next phone plug.
 REAL=/mnt/app/armle/usr/sbin/mm-ipod.orig
 HOOKS=/mnt/app/root/hooks
 SWITCHES=/mnt/persist/carplay_tt
 LIB=$HOOKS/libcarplay_iap2_capture.so
 STOCK_CFG=/etc/mm/iap2.cfg
-RENDERER=$HOOKS/maneuver_render
-RENDERER_PID=/tmp/carplay_maneuver_render.pid
 PROC=${CARPLAY_PROC:-/proc}
 
-# QNX names a process's binary in /proc/<pid>/exefile; a reused pid is not ours.
-renderer_running() {
+# start_once <name>: a window program from $HOOKS, unless it already runs.
+start_once() {
+    PROGRAM=$HOOKS/$1 PIDFILE=/tmp/carplay_$1.pid LOG=/tmp/$1.log
+    [ -x "$PROGRAM" ] || return 0
+    # QNX names a process's binary in /proc/<pid>/exefile; a reused pid is not ours.
     pid=
-    [ -r "$RENDERER_PID" ] && read -r pid < "$RENDERER_PID"
+    [ -r "$PIDFILE" ] && read -r pid < "$PIDFILE"
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
-        [ "$(cat "$PROC/$pid/exefile" 2>/dev/null)" = "$RENDERER" ]
-}
-
-if [ -x "$RENDERER" ] && [ ! -e /mnt/app/carplay_tt_norender ] && ! renderer_running; then
+        [ "$(cat "$PROC/$pid/exefile" 2>/dev/null)" = "$PROGRAM" ] && return 0
     # Its own environment: none of the capture variables, the library path of startup.sh
     # (libGLESv2 loads the shader compiler from /mnt/app/root/lib-target).
     (
@@ -40,10 +40,15 @@ if [ -x "$RENDERER" ] && [ ! -e /mnt/app/carplay_tt_norender ] && ! renderer_run
         LD_LIBRARY_PATH=/lib:/mnt/app/root/lib-target:/eso/lib:/mnt/app/usr/lib:/mnt/app/armle/lib:/mnt/app/armle/lib/dll:/mnt/app/armle/usr/lib
         export LD_LIBRARY_PATH
         # /tmp is RAM: keep this run's log and the previous one.
-        mv -f /tmp/maneuver_render.log /tmp/maneuver_render.log.1 2>/dev/null
-        exec "$RENDERER" < /dev/null > /tmp/maneuver_render.log 2>&1
+        mv -f "$LOG" "$LOG.1" 2>/dev/null
+        exec "$PROGRAM" < /dev/null > "$LOG" 2>&1
     ) &
-    echo $! > "$RENDERER_PID"
+    echo $! > "$PIDFILE"
+}
+
+if [ ! -e /mnt/app/carplay_tt_norender ]; then
+    start_once maneuver_render
+    [ -e $SWITCHES/carplay_tt_cursor ] && start_once touch_cursor
 fi
 
 if [ -e /mnt/app/carplay_tt_nocapture ] || [ ! -r "$LIB" ]; then

@@ -8,8 +8,9 @@
 #   libcarplay_iap2_capture.so  the iAP2 capture, plus a route-guidance copy of iap2.cfg
 #   maneuver_render             the renderer in the cluster maneuver tile (+ flag_atlas.rgba);
 #                               DisplayManagerMIB2High arms the tile when it is installed
-# Either one puts a wrapper in place of mm-ipod (stock binary kept as mm-ipod.orig): it loads
-# the capture and starts the renderer. A part not on the card is removed from the unit.
+#   touch_cursor                the touchpad cursor's window
+# Any of them puts a wrapper in place of mm-ipod (stock binary kept as mm-ipod.orig): it loads
+# the capture and starts the window programs. A part not on the card is removed from the unit.
 # Reversible: uninstall removes what was added and puts the stock mm-ipod back.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
 set -u
@@ -50,6 +51,7 @@ HOOKS=/mnt/app/root/hooks
 LIB=libcarplay_iap2_capture.so
 RENDERER=maneuver_render
 ATLAS=flag_atlas.rgba
+CURSOR=touch_cursor
 # The switches of the CarPlay settings page; an install keeps them.
 SWITCHES=/mnt/persist/carplay_tt
 STOCK_IAP2=${STOCK_IAP2:-/etc/mm/iap2.cfg}
@@ -154,6 +156,11 @@ native_install() {
     else
         rm -f "$HOOKS/$RENDERER" "$HOOKS/$ATLAS" || { echo "FAILED remove the renderer"; return 1; }
     fi
+    if [ $HAVE_CURSOR = 1 ]; then
+        install_file "$CURSOR" 755 || return 1
+    else
+        rm -f "$HOOKS/$CURSOR" || { echo "FAILED remove the touchpad cursor"; return 1; }
+    fi
     if [ $HAVE_LIB = 1 ]; then
         install_capture || return 1
     else
@@ -181,7 +188,7 @@ native_uninstall() {
         mv -f "$SBIN/mm-ipod.orig" "$SBIN/mm-ipod" || { echo "FAILED restore $SBIN/mm-ipod"; return 1; }
         echo "  restored the stock $SBIN/mm-ipod"
     fi
-    rm -f "$HOOKS/$LIB" $IAP2_CFGS "$HOOKS/$RENDERER" "$HOOKS/$ATLAS" ||
+    rm -f "$HOOKS/$LIB" $IAP2_CFGS "$HOOKS/$RENDERER" "$HOOKS/$ATLAS" "$HOOKS/$CURSOR" ||
         { echo "FAILED remove the native files"; return 1; }
 }
 
@@ -257,8 +264,9 @@ install)
     [ -f "$RES/$JAR" ] || { echo "FAILED: $JAR not on the card (copy mod/ again)"; exit 1; }
     HAVE_LIB=0; [ -f "$RES/$LIB" ] && HAVE_LIB=1
     HAVE_RENDERER=0; [ -f "$RES/$RENDERER" ] && HAVE_RENDERER=1
+    HAVE_CURSOR=0; [ -f "$RES/$CURSOR" ] && HAVE_CURSOR=1
     NATIVE=0
-    if [ $HAVE_LIB = 1 ] || [ $HAVE_RENDERER = 1 ]; then
+    if [ $HAVE_LIB$HAVE_RENDERER$HAVE_CURSOR != 000 ]; then
         native_check || exit 1
         NATIVE=1
     fi
@@ -323,7 +331,7 @@ install)
     if [ $NATIVE = 1 ]; then
         native_install || { sync; echo "FAILED: the jar is installed, the native parts are not"; exit 1; }
     else
-        echo "  no $LIB or $RENDERER on the card: native parts not installed"
+        echo "  no $LIB, $RENDERER or $CURSOR on the card: native parts not installed"
         native_uninstall || { sync; echo "FAILED: the jar is installed, the old native parts remain"; exit 1; }
     fi
     sync
