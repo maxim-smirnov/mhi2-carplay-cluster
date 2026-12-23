@@ -19,9 +19,10 @@ D=$(cd "$D" && pwd) || exit 1
 
 # The logs live in the MMX's /tmp. Forward a manual RCC launch.
 if [ ! -d /mnt/app/eso/hmi/lsd ] && [ -d /net/mmx/mnt/app/eso/hmi/lsd ]; then
-    exec on -f mmx /bin/sh "$D/custom.sh" "$@"
+    exec on -f mmx /bin/sh "$D/custom.sh" ${1+"$@"}
 fi
 
+# ---- Paths -------------------------------------------------------------------
 APP=/mnt/app
 SRC=/tmp
 SBIN=$APP/armle/usr/sbin
@@ -40,7 +41,7 @@ marker() {
 }
 echo "custom.sh: CarPlay (MHI2 TT) tools"
 
-# ---- 1. markers ----
+# ---- 1. Markers --------------------------------------------------------------
 if [ -r "$D/markers.txt" ]; then
     remounted=0
     while read -r line; do
@@ -63,7 +64,8 @@ if [ -r "$D/markers.txt" ]; then
     sync
 fi
 
-# ---- 2. save to the card (it may be mounted read-only: remount the mount point) ----
+# ---- 2. Save to the card -----------------------------------------------------
+# It may be mounted read-only: remount the mount point.
 can_write() { : > "$1/.carplay_write_test" 2>/dev/null && rm -f "$1/.carplay_write_test"; }
 if ! can_write "$CARD"; then
     for m in "$CARD" /fs/sda0 /fs/sdb0 /fs/usb0_0 /net/mmx/fs/sda0 /net/mmx/fs/sdb0; do
@@ -121,7 +123,7 @@ else
     echo "  card not writable: summary only"
 fi
 
-# ---- 3. summary ----
+# ---- 3. Summary --------------------------------------------------------------
 state() { [ -e "$1" ] && echo yes || echo no; }
 if grep -q 'carplay-tt mm-ipod wrapper' "$SBIN/mm-ipod" 2>/dev/null; then ipod=wrapper
 elif [ -e "$SBIN/mm-ipod" ]; then ipod=stock; else ipod=missing; fi

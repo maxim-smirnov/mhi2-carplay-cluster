@@ -1,8 +1,14 @@
-/* Supported TT iAP2 driver code layout. Reject other layouts before patching. */
+/*
+ * Code layout of the supported iAP2 driver (ipod-drvr-iap2.so, MU1339). detour.c compares the
+ * text checksum first and leaves any other driver alone.
+ *
+ * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
+ */
 #ifndef MHI2_DRIVER_PROFILE_H
 #define MHI2_DRIVER_PROFILE_H
-#include <stdint.h>
+
 #include <stddef.h>
+#include <stdint.h>
 
 #define MHI2_ENTRY_VA       0x12e00u
 #define MHI2_TEXT_VA        0x04d54u
@@ -21,7 +27,7 @@
 #define MHI2_IDENT_TABLE_VA 0xa9c40u
 #define MHI2_IDENT_LAST_VA  0x0abf8u
 
-static inline uint32_t mhi2_crc32(const uint8_t *p, size_t n) {
+static inline uint32_t mhi2_crc32(const uint8_t* p, size_t n) {
     uint32_t crc = UINT32_MAX;
     for (size_t i = 0; i < n; ++i) {
         crc ^= p[i];
@@ -30,4 +36,5 @@ static inline uint32_t mhi2_crc32(const uint8_t *p, size_t n) {
     }
     return ~crc;
 }
-#endif
+
+#endif /* MHI2_DRIVER_PROFILE_H */

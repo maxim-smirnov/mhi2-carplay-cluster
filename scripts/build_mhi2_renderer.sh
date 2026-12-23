@@ -11,7 +11,7 @@
 # names, empty bodies, the unit's SONAME) so the binary binds to the unit's real libraries.
 # The stubs go to the linker by path: the SDP's own libKD.so would win a -l search.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VARIANT="${QNX_TOOLCHAIN_VARIANT:-latest}"
 case "$VARIANT" in latest|4.9|8.5) ;; *) echo "Invalid QNX_TOOLCHAIN_VARIANT" >&2; exit 2 ;; esac
 IMAGE="qnx65-armv7-toolchain:$VARIANT"

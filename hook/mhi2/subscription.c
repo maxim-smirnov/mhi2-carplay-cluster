@@ -1,8 +1,20 @@
+/*
+ * Route-guidance subscription - see subscription.h.
+ *
+ * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
+ */
 #include "subscription.h"
+
+#include "capture.h"
 #include "../routeguidance/rgd_tlv.h"
 #include "../framework/iap2_protocol.h"
 
-static void reset(mhi2_subscription_t *s, bool authenticated, bool rejected) {
+#define IDENT_LIST_SENT     6
+#define IDENT_LIST_RECV     7
+
+/* ---------------- pure helpers ---------------- */
+
+static void reset(mhi2_subscription_t* s, bool authenticated, bool rejected) {
     uint64_t generation = s->generation + 1;
     memset(s, 0, sizeof(*s));
     s->generation = generation;
@@ -10,7 +22,7 @@ static void reset(mhi2_subscription_t *s, bool authenticated, bool rejected) {
     s->rejected = rejected;
 }
 
-static bool valid_params(const uint8_t *p, size_t len) {
+static bool valid_params(const uint8_t* p, size_t len) {
     for (size_t off = 0; off < len;) {
         if (len - off < 4) return false;
         size_t n = read_be16(p + off);
@@ -20,13 +32,15 @@ static bool valid_params(const uint8_t *p, size_t len) {
     return true;
 }
 
-static bool has_id(const uint8_t *p, size_t len, uint16_t id) {
+static bool has_id(const uint8_t* p, size_t len, uint16_t id) {
     for (size_t off = 0; off + 2 <= len; off += 2)
         if (read_be16(p + off) == id) return true;
     return false;
 }
 
-size_t mhi2_subscription_identify(mhi2_subscription_t *s, uint8_t *p,
+/* ---------------- Identify ---------------- */
+
+size_t mhi2_subscription_identify(mhi2_subscription_t* s, uint8_t* p,
                                  size_t len, size_t capacity) {
     /* Each regenerated Identify invalidates acceptance of the previous one. */
     reset(s, s->authenticated, s->rejected);
@@ -37,15 +51,16 @@ size_t mhi2_subscription_identify(mhi2_subscription_t *s, uint8_t *p,
     for (size_t off = 0; off < len;) {
         size_t n = read_be16(p + off);
         uint16_t id = read_be16(p + off + 2);
-        const uint8_t *value = p + off + 4;
+        const uint8_t* value = p + off + 4;
         size_t bytes = n - 4;
-        if (id == 6) {
-            if (sent || bytes % 2 || !has_id(value, bytes, 0x5200) ||
-                !has_id(value, bytes, 0x5203)) return len;
+        if (id == IDENT_LIST_SENT) {
+            if (sent || bytes % 2 || !has_id(value, bytes, IAP2_MSG_ROUTE_GUIDANCE_START) ||
+                !has_id(value, bytes, IAP2_MSG_ROUTE_GUIDANCE_STOP)) return len;
             sent = true;
-        } else if (id == 7) {
-            if (received || bytes % 2 || !has_id(value, bytes, 0x5201) ||
-                !has_id(value, bytes, 0x5202) || !has_id(value, bytes, 0x5204)) return len;
+        } else if (id == IDENT_LIST_RECV) {
+            if (received || bytes % 2 || !has_id(value, bytes, IAP2_MSG_ROUTE_GUIDANCE_UPDATE) ||
+                !has_id(value, bytes, IAP2_MSG_ROUTE_GUIDANCE_MANEUVER) ||
+                !has_id(value, bytes, IAP2_MSG_ROUTE_GUIDANCE_LANE)) return len;
             received = true;
         } else if (id == IDENT_TLV_ROUTE_GUIDANCE_COMPONENT) {
             if (component || !valid_params(value, bytes)) return len;
@@ -82,7 +97,9 @@ size_t mhi2_subscription_identify(mhi2_subscription_t *s, uint8_t *p,
     return len;
 }
 
-void mhi2_subscription_observe(mhi2_subscription_t *s, uint16_t id, int auth) {
+/* ---------------- session ---------------- */
+
+void mhi2_subscription_observe(mhi2_subscription_t* s, uint16_t id, int auth) {
     switch (id) {
     case IAP2_MSG_AUTH_REQ_CERT:
         reset(s, false, false);
@@ -93,7 +110,7 @@ void mhi2_subscription_observe(mhi2_subscription_t *s, uint16_t id, int auth) {
     case IAP2_MSG_IDENTIFY_END: /* 0x1D03 is rejection, not acceptance. */
         reset(s, s->authenticated, true);
         break;
-    case 0xAA04:
+    case MHI2_MSG_AUTH_FAILED:
         reset(s, false, true);
         break;
     case IAP2_MSG_AUTH_COMPLETE:
@@ -113,7 +130,7 @@ void mhi2_subscription_observe(mhi2_subscription_t *s, uint16_t id, int auth) {
     }
 }
 
-size_t mhi2_subscription_next(mhi2_subscription_t *s, bool enabled, uint64_t now,
+size_t mhi2_subscription_next(mhi2_subscription_t* s, bool enabled, uint64_t now,
                              uint8_t frame[24]) {
     if (!s->prepared || !s->accepted || !s->authenticated || s->rejected) return 0;
     uint16_t id;
@@ -131,7 +148,7 @@ size_t mhi2_subscription_next(mhi2_subscription_t *s, bool enabled, uint64_t now
     return n;
 }
 
-void mhi2_subscription_complete(mhi2_subscription_t *s, uint64_t generation,
+void mhi2_subscription_complete(mhi2_subscription_t* s, uint64_t generation,
                                 uint16_t id, bool success, uint64_t now) {
     if (generation != s->generation) return;
     if (!success) { s->retry_at = now + 1000; return; }

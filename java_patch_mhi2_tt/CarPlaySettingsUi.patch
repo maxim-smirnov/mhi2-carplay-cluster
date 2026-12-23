@@ -35,7 +35,7 @@
 -            try { CarPlayPresetHandler.boot(framework); } catch (Throwable t) { Log.w(TAG, "preset boot: " + t); }
 -            try { com.luka.carplay.tone.SoundControlUi.setFramework(framework); } catch (Throwable ignored) { }
 -            try { SoundProcessingProfiles.setFramework(framework); } catch (Throwable ignored) { }
-+            /* TT: no settings menu and no audio hook, so sound, presets, app links and WLAN stay stock. */
++            /* TT: its own settings page (TtSettingsUi) and no audio hook: sound, presets, app links and WLAN stay stock. */
              try {
                  FlushValuesDict.register(NAMESPACE, KEY_UPMIX);
                  FlushValuesDict.register(NAMESPACE, KEY_SPATIAL);

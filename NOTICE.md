@@ -41,5 +41,4 @@ owners. This project is not affiliated with or endorsed by any of them.
 ## MHI2 port (this fork)
 
 `maxim-smirnov/mhi2-carplay-cluster` ports this project to plain MHI2 (Tegra3) head units, starting
-with the Audi TT 8S. Its additions are under the
-same license, GPL-3.0-or-later ([LICENSE](LICENSE)).
+with the Audi TT 8S. Its additions are under the same license, GPL-3.0-or-later ([LICENSE](LICENSE)).

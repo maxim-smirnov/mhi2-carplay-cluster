@@ -331,32 +331,7 @@ bash scripts/test_maneuver_reroute.sh
 printf '%-32s ' rgd_lane_cache_test
 python3 -I tests/test_rgd_lane_cache.py
 
-printf '%-32s ' mhi2_tt_tile_test
-bash scripts/test_mhi2_tt_tile.sh
-
-printf '%-32s ' mhi2_tt_installer_test
-python3 -I tests/test_mhi2_tt_installer.py
-
-printf '%-32s ' mhi2_tt_package_test
-python3 -I tests/test_mhi2_tt_package.py
-
-printf '%-32s ' mhi2_tt_tools_test
-python3 -I tests/test_mhi2_tt_tools.py
-
-printf '%-32s ' mhi2_capture_test
-python3 -I tests/test_mhi2_capture.py
-
-printf '%-32s ' mhi2_subscription_test
-python3 -I tests/test_mhi2_subscription.py
-
-printf '%-32s ' mhi2_destination_test
-python3 -I tests/test_mhi2_destination.py
-
-printf '%-32s ' mhi2_vehicle_test
-python3 -I tests/test_mhi2_vehicle.py
-
-printf '%-32s ' mhi2_iap2_config_test
-python3 -I tests/test_mhi2_iap2_config.py
+bash scripts/test_mhi2_tt.sh
 
 printf '%-32s ' rgd_tlv_test
 cc -std=c99 -O1 -Wall -Wextra -Werror -Wno-unused-variable -Wno-unused-function \

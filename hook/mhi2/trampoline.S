@@ -1,7 +1,13 @@
-/* Copied to an anonymous RX page. All addressing is relative to this template;
+/*
+ * Jump from the driver's packet handler to capture_packet() in detour.c.
+ *
+ * Copied to an anonymous RX page. All addressing is relative to this template;
  * the two literals are filled before it becomes executable. No relocations.
  * At 0x1340c r8 is still packet_obj. Capture after control-session/marker
- * checks, before the switch clobbers r8. Replay both displaced instructions. */
+ * checks, before the switch clobbers r8. Replay both displaced instructions.
+ *
+ * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
+ */
     .syntax unified
     .arm
     .fpu neon

@@ -1,19 +1,33 @@
-/* MHI2 iAP2 capture, optional route-guidance subscription, destination sharing and vehicle data. */
+/*
+ * iAP2 capture inside the MHI2 mm-ipod (docs/build-and-deploy/BUILD_SYSTEM.md, Audi TT builds).
+ *
+ * - detour.c hands over each complete frame the driver receives and the Identify it builds.
+ * - capture.c feeds route guidance, destination sharing and vehicle data from them.
+ * - subscription.c decides when to ask the phone for route guidance; transport.c sends.
+ *
+ * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
+ */
 #ifndef MHI2_CAPTURE_H
 #define MHI2_CAPTURE_H
 
 #include "../framework/common.h"
 
+/* Message ids that framework/iap2_protocol.h does not name. */
+#define MHI2_MSG_AUTH_FAILED        0xAA04
+#define MHI2_MSG_START_VEHICLE      0xA100
+#define MHI2_MSG_VEHICLE_STATUS     0xA101
+#define MHI2_MSG_STOP_VEHICLE       0xA102
+
 /* Borrowed, complete semantic frame: 40 40, BE16 length, BE16 message ID,
  * then TLVs. The caller keeps ownership; nothing retains this buffer. */
-HOOK_EXPORT void carplay_on_iap2_msg(const uint8_t *payload, size_t len);
+HOOK_EXPORT void carplay_on_iap2_msg(const uint8_t* payload, size_t len);
 
 /* Internal lifecycle, also used by the host integration fixture. */
 void mhi2_capture_log_init(void);
 void mhi2_capture_shutdown(void);
-void mhi2_capture_enable_subscription(int (*send_frame)(const uint8_t *, size_t));
-size_t mhi2_capture_identify(uint8_t *params, size_t len, size_t capacity);
-void mhi2_capture_driver_frame(const uint8_t *data, size_t len, int authenticated);
-int mhi2_transport_send(const uint8_t *frame, size_t len);
+void mhi2_capture_enable_subscription(int (*send_frame)(const uint8_t*, size_t));
+size_t mhi2_capture_identify(uint8_t* params, size_t len, size_t capacity);
+void mhi2_capture_driver_frame(const uint8_t* data, size_t len, int authenticated);
+int mhi2_transport_send(const uint8_t* frame, size_t len);
 
-#endif
+#endif /* MHI2_CAPTURE_H */

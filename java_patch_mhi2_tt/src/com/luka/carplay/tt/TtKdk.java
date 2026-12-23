@@ -1,14 +1,16 @@
-package com.luka.carplay.tt;
-
-/**
- * Route guidance and the TT's stock maneuver tile (KDK, displayable 20 on terminal 0).
+/*
+ * TtKdk - route guidance and the TT's stock maneuver tile (KDK, displayable 20 on terminal 0).
  *
  * AltScreenModule.setNavActive() reports CarPlay route guidance here. On start the display
  * manager (TtKdkTile) readies the renderer window in the tile, then the KDK handler makes the
  * stock HMI show the tile; on route end the handler hides it first. Route end is held a few
  * seconds so a waypoint does not blank the tile. The tile's visible crop comes back through
  * reportTileArea(); ClusterLayerController.maneuverViewport() hands it to the renderer.
+ *
+ * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
  */
+package com.luka.carplay.tt;
+
 public final class TtKdk {
     /** maneuver_render's window (CR_DISPLAYABLE_ID). */
     public static final int RENDERER_DISPLAYABLE = 98;

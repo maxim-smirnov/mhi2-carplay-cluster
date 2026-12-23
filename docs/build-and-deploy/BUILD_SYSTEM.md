@@ -184,12 +184,11 @@ QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_capture.sh
 QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_renderer.sh
 ```
 
-`scripts/prepare_mhi2_tt_install.sh` runs all of these and writes the install and
-uninstall cards; see [TT installation](DEPLOY_AND_RELEASE.md#audi-tt-installation).
+`make tt` (`scripts/prepare_mhi2_tt_install.sh`) builds the jar and both native parts and
+writes the install, uninstall and tools cards; see [TT installation](DEPLOY_AND_RELEASE.md#audi-tt-installation).
 
 `java_patch_mhi2_tt/` overlays the shared `java_patch/` sources, like the CN
-variant: remove entries in `remove.txt`, copy `src/`, apply patches with
-`patch -p1 -F0`, then compile. Output is `build/carplay_hook_mhi2_tt.jar`.
+variant; its [README](../../java_patch_mhi2_tt/README.md) lists every change. Output is `build/carplay_hook_mhi2_tt.jar`.
 Classes in the TT's MMI-in-cluster skin live in `hmi.evohighmmikombi` instead of
 `hmi.evohigh`; the build renames them. The TT jar gets none of the stock-class
 bytecode patches.
@@ -200,8 +199,8 @@ and the map on the cluster. The CarPlay settings page has only the TT's own swit
 [TT route guidance](../cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).
 
 The native build produces `build/mhi2_tt/libcarplay_iap2_capture.so`. It reuses
-the shared RGD parser, cache and TCP bus, and the destination sharing hook. The build checks unresolved symbols,
-the two exported entry points, TLS and unwanted platform dependencies.
+the shared RGD parser, cache and TCP bus, and the destination sharing and vehicle data
+hooks. The build checks unresolved symbols, the exported entry points, TLS and unwanted platform dependencies.
 Capture is passive by default; Identify advertisement and start/stop negotiation
 require explicit opt-in. Target runtime validation remains pending.
 
@@ -216,16 +215,9 @@ dependency.
 Host checks:
 
 ```sh
-bash scripts/test_mhi2_tt_tile.sh
-python3 -I tests/test_mhi2_tt_installer.py
-python3 -I tests/test_mhi2_tt_package.py
-python3 -I tests/test_mhi2_tt_tools.py
+make test-tt
 # Optional: the installer on the unit's own mm-ipod, iap2.cfg and jars/ names
 MHI2_TT_FIRMWARE=/path/to/extracted/firmware python3 -I tests/test_mhi2_tt_installer.py
-python3 -I tests/test_mhi2_capture.py
-python3 -I tests/test_mhi2_destination.py
-python3 -I tests/test_mhi2_subscription.py
-python3 -I tests/test_mhi2_iap2_config.py
 # Optional: ARM binutils and Python unicorn
 python3 tests/test_mhi2_trampoline.py
 ```
@@ -235,9 +227,8 @@ reconnect, state resets and malformed input. Subscription tests cover Identify
 capacity and message-list checks, start/stop bytes, retries, stale completions,
 blocked-send reset/shutdown, and the raw IPC header and timeout error paths.
 The destination test runs a phone session from Identify to the shared place on
-the bus and the reply. The capture, subscription and destination tests share
-port 19810: run them one at a time.
-The optional ARM test checks
+the bus and the reply. The vehicle test runs one from the bus values to the phone.
+These share port 19810, so they run one at a time. The optional ARM test checks
 register preservation, stack alignment and continuation through the trampoline.
 
 ## 📊 The renderers

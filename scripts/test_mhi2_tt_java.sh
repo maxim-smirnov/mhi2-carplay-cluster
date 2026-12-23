@@ -1,6 +1,8 @@
 #!/bin/bash
+# Java tests of the TT build: the maneuver tile, console keys, settings page and destination
+# sharing. All but the tile need build/carplay_hook_mhi2_tt.jar and the TT stock HMI jar.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/java_env.sh"
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
@@ -8,7 +10,6 @@ trap 'rm -rf "$OUT"' EXIT
     "$ROOT/java_patch_mhi2_tt/src/com/luka/carplay/tt/TtKdk.java" "$ROOT/tests/TtKdkTest.java"
 "$JAVA8_HOME/bin/java" -cp "$OUT" TtKdkTest
 
-# The settings page, console keys and destination sharing need the built jar and the TT stock classes.
 JAR="$ROOT/build/carplay_hook_mhi2_tt.jar"
 STOCK="${MHI2_TT_STOCK_JAR:-$ROOT/java_stock/MHI2_TT_lsd.jar}"
 if [ -f "$JAR" ] && [ -f "$STOCK" ]; then

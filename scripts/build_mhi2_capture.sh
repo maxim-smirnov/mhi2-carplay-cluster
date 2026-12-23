@@ -1,7 +1,12 @@
 #!/bin/bash
-# Slim mm-ipod preload, separate from the MHI2Q dio_manager hook.
+# Build the iAP2 capture for MHI2 (Tegra 3, Audi TT) in Docker: a slim mm-ipod preload,
+# separate from the MHI2Q dio_manager hook.
+#
+#   QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_capture.sh
+#
+# Output: build/mhi2_tt/libcarplay_iap2_capture.so
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VARIANT="${QNX_TOOLCHAIN_VARIANT:-latest}"
 case "$VARIANT" in latest|4.9|8.5) ;; *) echo "Invalid QNX_TOOLCHAIN_VARIANT" >&2; exit 2 ;; esac
 IMAGE="qnx65-armv7-toolchain:$VARIANT"

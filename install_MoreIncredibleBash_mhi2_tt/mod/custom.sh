@@ -23,9 +23,10 @@ D=$(cd "$D" && pwd) || exit 1
 # GEM runs on MMX. Forward a manual RCC launch (the MMX-local check below is false
 # once we are on MMX, so this never loops).
 if [ ! -d /mnt/app/eso/hmi/lsd ] && [ -d /net/mmx/mnt/app/eso/hmi/lsd ]; then
-    exec on -f mmx /bin/sh "$D/custom.sh" "$@"
+    exec on -f mmx /bin/sh "$D/custom.sh" ${1+"$@"}
 fi
 
+# ---- Paths -------------------------------------------------------------------
 RES=$D/carplay
 ACTION=${1:-install}
 JARS=/mnt/app/eso/hmi/lsd/jars
@@ -53,6 +54,7 @@ ATLAS=flag_atlas.rgba
 SWITCHES=/mnt/persist/carplay_tt
 STOCK_IAP2=${STOCK_IAP2:-/etc/mm/iap2.cfg}
 
+# ---- Native parts ------------------------------------------------------------
 is_elf() {
     [ "$(dd if="$1" bs=1 skip=1 count=3 2>/dev/null)" = ELF ]
 }
@@ -110,7 +112,7 @@ stock_cfg() {
 }
 
 # install_cfg <name> <messages from the phone> <messages to the phone> [speed]: the stock config
-# with the extra message IDs. The wrapper picks one by the marker files.
+# with the extra message IDs. The wrapper picks one by the settings switches.
 install_cfg() {
     t=$HOOKS/$1.carplay-new.$$
     # The unit has no printf (no ksh builtin, no binary); ksh's print takes the same escapes.
@@ -183,6 +185,7 @@ native_uninstall() {
         { echo "FAILED remove the native files"; return 1; }
 }
 
+# ---- Platform train ----------------------------------------------------------
 # RCC EEPROM reads go through modifyE2P, which prints "0x<addr> <hex>" lines and can block
 # until the RCC E2P service is up, so each read runs with a 10 s limit.
 e2p_bytes() {
@@ -230,6 +233,7 @@ train_field() {   # $1 = field number (1 platform, 2 region, 3 brand+gen, 4 vers
     echo "${t%%_*}"
 }
 
+# ---- Run ---------------------------------------------------------------------
 echo "custom.sh: CarPlay (MHI2 TT) $ACTION"
 [ -r "$RES/VERSION" ] && echo "  Version: $(cat "$RES/VERSION")"
 

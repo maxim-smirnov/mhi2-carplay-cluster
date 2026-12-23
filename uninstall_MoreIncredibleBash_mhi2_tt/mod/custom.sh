@@ -1,8 +1,10 @@
 #!/bin/sh
 # M.I.B. -> Advanced Settings -> Run Custom Script.  QNX 6.5 /bin/sh is ksh.
-# Self-contained MHI2 TT uninstaller: puts the stock mm-ipod back, removes the jar, the
-# iAP2 capture files, the renderer and the settings, and switches back on the jars the install renamed
-# to *.carplay-off. Idempotent.
+# CarPlay uninstaller for the MHI2 TT.
+#   - put the stock mm-ipod back;
+#   - remove the files we added and own (jar, iAP2 capture, renderer, settings);
+#   - switch back on the jars the install renamed to *.carplay-off.
+# Idempotent: re-running is a no-op once everything is restored.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
 set -u
 PATH=/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin
@@ -14,7 +16,7 @@ D=$(cd "$D" && pwd) || exit 1
 
 # GEM runs on MMX. Forward a manual RCC launch (false once on MMX -> no loop).
 if [ ! -d /mnt/app/eso/hmi/lsd ] && [ -d /net/mmx/mnt/app/eso/hmi/lsd ]; then
-    exec on -f mmx /bin/sh "$D/custom.sh" "$@"
+    exec on -f mmx /bin/sh "$D/custom.sh" ${1+"$@"}
 fi
 
 JARS=/mnt/app/eso/hmi/lsd/jars

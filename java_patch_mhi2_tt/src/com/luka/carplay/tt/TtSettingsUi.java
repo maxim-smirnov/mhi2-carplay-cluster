@@ -1,5 +1,5 @@
 /*
- * CarPlay settings on the TT: Connection manager -> Options -> "CarPlay settings". It takes the
+ * TtSettingsUi - CarPlay settings on the TT: Connection manager -> Options -> "CarPlay settings". It takes the
  * place of the stock "About CarPlay" entry (drawer 2500001) and page (screen 2500140), as in
  * CarPlaySettingsUi, with only the switches the TT build has.
  *

@@ -1,6 +1,8 @@
 /*
- * Stock class of the TT, rebuilt to put the CarPlay settings page into the connection manager.
+ * Activator - stock class of the TT, rebuilt to put the CarPlay settings page into the connection manager.
  * Falls back to the stock menu when the page cannot be set up.
+ *
+ * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
  */
 package de.audi.tghu.connectivity.hmi;
 

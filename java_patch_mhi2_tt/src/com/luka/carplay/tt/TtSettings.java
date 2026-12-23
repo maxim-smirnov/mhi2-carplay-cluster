@@ -1,14 +1,18 @@
+/*
+ * TtSettings - the TT feature switches.
+ *
+ * One empty file per switch that is on, in the MMX's persistent storage. The settings page, the
+ * mm-ipod wrapper and the tools card all use these files, so there is one state and it is there
+ * before the HMI has started.
+ *
+ * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
+ */
 package com.luka.carplay.tt;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 
-/**
- * The TT feature switches: one empty file per switch that is on, in the MMX's persistent
- * storage. The settings page, the mm-ipod wrapper and the tools card all use these files, so
- * there is one state and it is there before the HMI has started.
- */
 public final class TtSettings {
     public static final String RGI = "carplay_tt_rgi";
     public static final String DEST = "carplay_tt_dest";

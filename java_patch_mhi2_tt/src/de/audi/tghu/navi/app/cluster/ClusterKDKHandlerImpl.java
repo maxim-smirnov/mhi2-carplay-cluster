@@ -1,7 +1,14 @@
+/*
+ * ClusterKDKHandlerImpl - stock KDK handler. TT change: while CarPlay route guidance runs (TtKdk), the KOMO view
+ * counts as enabled and visible and route guidance as active, so on an MMI-in-cluster car the
+ * stock HMI shows, places and animates the maneuver tile as it does for Audi navigation.
+ * Standby still hides it. On other cars nothing changes.
+ *
+ * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
+ */
 package de.audi.tghu.navi.app.cluster;
 
 import com.luka.carplay.tt.TtKdk;
-
 import de.audi.atip.hmi.modelaccess.ChoiceModelApp;
 import de.audi.atip.log.LogChannel;
 import de.audi.atip.timer.DefaultTimerListener;
@@ -10,15 +17,8 @@ import de.audi.tghu.navi.app.NavigationEnv;
 import de.audi.tghu.navi.app.interapp.IViewSizeChangeHandler;
 import de.audi.tghu.navi.app.util.Util;
 import de.esolutions.fw.util.commons.Buffer;
-
 import java.io.File;
 
-/**
- * Stock KDK handler. TT change: while CarPlay route guidance runs (TtKdk), the KOMO view
- * counts as enabled and visible and route guidance as active, so on an MMI-in-cluster car the
- * stock HMI shows, places and animates the maneuver tile as it does for Audi navigation.
- * Standby still hides it. On other cars nothing changes.
- */
 public class ClusterKDKHandlerImpl implements ClusterKDKHandler, TtKdk.GuidanceListener {
     private static final String TT_OFF_MARKER = "/mnt/app/carplay_tt_nokdk";
     private static int Q7FPK_FALLBACK_TIMEOUT = -1;

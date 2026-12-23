@@ -1,7 +1,7 @@
 # Convenience entrypoint for mhi2-carplay builds, packaging, and host tests.
 # All real logic lives in scripts/; targets below are thin, predictable wrappers.
 
-.PHONY: help build pack hook java renderers wireless test test-fast test-release test-checks test-amp test-wireless test-installer
+.PHONY: help build pack hook java renderers wireless test test-fast test-release test-checks test-amp test-wireless test-installer tt test-tt
 
 help:
 	@echo "mhi2-carplay build & test targets:"
@@ -18,6 +18,8 @@ help:
 	@echo "  make test-amp       Run amplifier SHARC/control contract tests only"
 	@echo "  make test-wireless  Run wireless daemon/graft/hook/SI host tests only"
 	@echo "  make test-installer Run installer & flat-ZIP E2E tests only"
+	@echo "  make tt             Build the Audi TT (MHI2) M.I.B. cards"
+	@echo "  make test-tt        Run the Audi TT host tests only"
 
 build:
 	./scripts/prepare_install.sh
@@ -57,3 +59,9 @@ test-wireless:
 
 test-installer:
 	./scripts/test_all.sh installer
+
+tt:
+	./scripts/prepare_mhi2_tt_install.sh
+
+test-tt:
+	./scripts/test_mhi2_tt.sh

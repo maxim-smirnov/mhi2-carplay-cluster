@@ -1,20 +1,20 @@
-package de.audi.tghu.fwhmi;
-
-import com.luka.carplay.framework.Log;
-import com.luka.carplay.tt.TtKdk;
-
-import java.io.File;
-
-import org.dsi.ifc.displaymanagement.DisplayContext;
-
-/**
- * The CarPlay maneuver renderer in the TT's stock maneuver tile.
+/*
+ * TtKdkTile - the CarPlay maneuver renderer in the TT's stock maneuver tile.
  *
  * On a G24 (kombiType 4) cluster the stock maneuver tile is KDK displayable 20 in contexts
  * 79..157. The renderer window (98) goes directly above it there. While CarPlay route guidance
  * owns the tile, 98 follows the crop, position and opacity the stock HMI gives 20, and 20 is
  * held transparent. The stock HMI keeps placing, animating and backing the tile.
+ *
+ * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
  */
+package de.audi.tghu.fwhmi;
+
+import com.luka.carplay.framework.Log;
+import com.luka.carplay.tt.TtKdk;
+import java.io.File;
+import org.dsi.ifc.displaymanagement.DisplayContext;
+
 final class TtKdkTile implements TtKdk.GuidanceListener {
     private static final String TAG = "TtKdkTile";
     private static final int KDK = 20;

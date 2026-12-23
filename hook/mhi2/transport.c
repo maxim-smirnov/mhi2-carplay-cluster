@@ -1,4 +1,7 @@
-/* The iap2 client's raw-message resource-manager request.
+/*
+ * Sends one frame through mm-ipod's own resource manager.
+ *
+ * The iap2 client's raw-message resource-manager request.
  * The client API sends this 20-byte header plus a complete semantic frame;
  * the daemon selects control session 0 and adds the link header/checksum.
  * Keep every potentially blocking IPC on a worker, never the packet thread.
@@ -6,8 +9,13 @@
  * TimerTimeout() covers only the next blocking kernel call. open() makes
  * several (path resolution first, then the connect to the server), so the
  * timeout armed before it bounds only the resolution step. The server here is
- * mm-ipod's own resource manager; if it stalls, only this worker waits. */
+ * mm-ipod's own resource manager; if it stalls, only this worker waits.
+ *
+ * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
+ */
 #include "capture.h"
+#include "../framework/iap2_protocol.h"
+
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
 #include <sys/uio.h>
@@ -31,19 +39,19 @@ static void cancel_timeout(void) {
 /* Only the requests this library makes. */
 static bool known_request(uint16_t id, size_t len) {
     switch (id) {
-    case 0x5200: return len == 24;
-    case 0x5203: return len == 12;
-    case 0x10DA:
-    case 0x10DC: return len == 6;
-    case 0x10DD:
-    case 0xA101:
-    case 0xFFFB: return len > 6 && len <= 256;
+    case IAP2_MSG_ROUTE_GUIDANCE_START: return len == 24;
+    case IAP2_MSG_ROUTE_GUIDANCE_STOP: return len == 12;
+    case IAP2_MSG_DEST_INFO_START:
+    case IAP2_MSG_DEST_INFO_STOP: return len == 6;
+    case IAP2_MSG_DEST_INFO_STATUS:
+    case MHI2_MSG_VEHICLE_STATUS:
+    case IAP2_MSG_LOCATION_INFO: return len > 6 && len <= 256;
     default: return false;
     }
 }
 
-int mhi2_transport_send(const uint8_t *frame, size_t len) {
-    const char *device = getenv("MHI2_IAP2_DEVICE");
+int mhi2_transport_send(const uint8_t* frame, size_t len) {
+    const char* device = getenv("MHI2_IAP2_DEVICE");
     if (!device || strncmp(device, "/dev/ipod", 9) || !frame ||
         len < 6 || frame[0] != 0x40 || frame[1] != 0x40 ||
         read_be16(frame + 2) != len || !known_request(read_be16(frame + 4), len))
