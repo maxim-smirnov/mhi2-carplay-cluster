@@ -1,9 +1,9 @@
 #!/bin/sh
 # carplay-tt wireless daemon loop, started by the btstack wrapper.
-# Reads the unit's hotspot settings into a private file and keeps the iAP2 daemon running.
-# Bluetooth part only: the phone identifies the car, checks its authentication chip and gets the
-# hotspot details. No AirPlay receiver answers yet, so CarPlay itself does not start.
-PATH=/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin
+# Reads the unit's hotspot settings into a private file and keeps two programs running: the iAP2
+# daemon, which gives the phone the hotspot details over Bluetooth, and the unit's own CarPlay
+# receiver, which then talks to the phone over the hotspot (picture and controls, no sound yet).
+PATH=/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin:/mnt/app/armle/usr/sbin
 export PATH
 HOOKS=/mnt/app/root/hooks/wireless
 SWITCH=/mnt/persist/carplay_tt/carplay_tt_wireless
@@ -39,6 +39,53 @@ echo "{\"iap2\":{\"accessoryIdentification\":{\"displayName\":\"${name:-AUDI MMI
     > "$IDENTITY/dio_manager.json"
 IPL_CONFIG_DIR_DIO_MANAGER=$IDENTITY
 export IPL_CONFIG_DIR_DIO_MANAGER
+
+# The receiver's settings: the unit's own, with the hotspot in place of the cable's interface.
+RECEIVER=/tmp/carplay_receiver
+mkdir -p "$RECEIVER" 2>/dev/null
+sed 's/carplay0/uap0/' "${STOCK_DIO_JSON:-/etc/eso/production/dio_manager.json}" > "$RECEIVER/dio_manager.json"
+
+running() {
+    pid=
+    [ -r "$1" ] && read -r pid < "$1"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# Runs beside the daemon. A phone on the cable has its own dio_manager (dio-wrapper.sh), so this
+# waits for it to end. The receiver also ends after every CarPlay session and starts again here;
+# one that fails three times in a row is left alone until restart.
+receiver_loop() {
+    n=0
+    while [ -e "$SWITCH" ] && [ $n -lt 3 ]; do
+        if [ -s "$SETTINGS" ] && ! running /tmp/carplay_cable.pid; then
+            echo "[wireless] starting the receiver"
+            # The name service that announces the car on the hotspot.
+            sh /etc/scripts/mdnsd.sh
+            MDNS_DIRECTLINK_IFACE=uap0 mdnsd
+            (
+                LD_LIBRARY_PATH=/mnt/app/root/lib-target:/eso/lib:/mnt/app/usr/lib:/mnt/app/armle/lib:/mnt/app/armle/lib/dll:/mnt/app/armle/usr/lib:/lib
+                LD_PRELOAD=$HOOKS/libcarplay_receiver.so
+                IPL_CONFIG_DIR_DIO_MANAGER=$RECEIVER CARPLAY_DIO_OWNER_MODE=wireless
+                export LD_LIBRARY_PATH LD_PRELOAD IPL_CONFIG_DIR_DIO_MANAGER CARPLAY_DIO_OWNER_MODE
+                exec "$HOOKS/stock/dio_manager" > /dev/null 2>&1
+            ) &
+            receiver=$!
+            echo $receiver > /tmp/carplay_receiver.pid
+            # Switched off: nothing else would end it.
+            while kill -0 $receiver 2>/dev/null; do
+                [ -e "$SWITCH" ] || { kill $receiver; slay -f mdnsd 2>/dev/null; }
+                sleep 2
+            done
+            wait $receiver
+            rc=$?
+            echo "[wireless] the receiver ended ($rc)"
+            rm -f /tmp/carplay_receiver.pid
+            if [ $rc = 0 ]; then n=0; elif ! running /tmp/carplay_cable.pid; then n=$((n+1)); fi
+        fi
+        sleep 1
+    done
+}
+[ -f "$HOOKS/libcarplay_receiver.so" ] && [ -x "$HOOKS/stock/dio_manager" ] && receiver_loop &
 
 last=
 say() { [ "$1" = "$last" ] || echo "[wireless] $1"; last=$1; }

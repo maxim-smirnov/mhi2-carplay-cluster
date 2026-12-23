@@ -1,6 +1,6 @@
 #!/bin/bash
 # Java tests of the TT build: the maneuver tile, console keys, settings page, touchpad cursor,
-# calls, Siri key and destination sharing. All but the tile need build/carplay_hook_mhi2_tt.jar and the TT stock HMI jar.
+# calls, Siri key, wireless phone and destination sharing. All but the tile need build/carplay_hook_mhi2_tt.jar and the TT stock HMI jar.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/java_env.sh"
@@ -19,11 +19,12 @@ if [ -f "$JAR" ] && [ -f "$STOCK" ]; then
         -d "$OUT" "$ROOT/tests/StockPopup.java" "$ROOT/tests/DestinationSharingTest.java" \
         "$ROOT/tests/TtSettingsTest.java" "$ROOT/tests/TtCursorTest.java" \
         "$ROOT/tests/SDSCombiPatchTest.java" "$ROOT/tests/TtSiriTest.java" \
-        "$ROOT/tests/TtSharedPlaceTest.java"
+        "$ROOT/tests/TtSharedPlaceTest.java" "$ROOT/tests/TtWirelessTest.java"
     "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" TtKeysTest
     "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" TtCallsTest
     "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" com.luka.carplay.tt.TtSettingsTest
     "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" com.luka.carplay.tt.TtCursorTest
+    "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" com.luka.carplay.tt.TtWirelessTest
     "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" TtSiriTest
     "$JAVA8_HOME/bin/java" -Xverify:none -cp "$OUT:$JAR:$STOCK:$OSGI_CP" com.luka.carplay.core.TtSharedPlaceTest
     # The stock TT jar lacks one eCall diagnosis interface the test proxies; borrow it.

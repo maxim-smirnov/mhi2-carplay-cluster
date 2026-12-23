@@ -41,6 +41,7 @@ The BSP client libraries (`libscreen`, `libEGL`, `libGLESv2`, `libOmxCore`) expo
 | `scripts/build_hook_common.sh` | — | — | The one shared compile+verify core, `carplay_build_hook()`, sourced by `scripts/build_hook.sh`. |
 | `scripts/build_mhi2_capture.sh` | `hook/mhi2/`, shared RGD and bus | `build/mhi2_tt/libcarplay_iap2_capture.so` | Experimental TT capture/subscription; see [TT builds](#audi-tt-builds). |
 | `scripts/build_mhi2_wireless.sh` | `wireless/graft/`, `wireless/daemon/`, `wireless_autoconf.c` | `build/mhi2_tt/{btstack_graft.bin,btstack_graft.json,wireless_autoconf,wireless-daemon}` | Bluetooth part of wireless CarPlay on the TT; see [TT builds](#audi-tt-builds). |
+| `scripts/build_mhi2_receiver.sh` | `hook/mhi2/receiver*`, `wireless/receiver_bridge/` | `build/mhi2_tt/libcarplay_receiver.so` | Loaded into the TT's `dio_manager` for the Wi-Fi part of wireless CarPlay; see [TT builds](#audi-tt-builds). |
 | `scripts/build_java.sh` | `java_patch/` (+ `java_patch_cn/*.patch`) + `java_resources/` | `build/carplay_hook.jar` (US/EU) + `build/carplay_hook_cn.jar` (CN), each with a `-build.json` receipt | Targets Foundation 1.1 with `-source 1.4 -target 1.4`. It takes no arguments. |
 | `scripts/build_renderers.sh [grid]` | `maneuver_render/`, `altscreen_render/`, `common/` | `build/maneuver_render`, `build/altscreen_render` (+ `build/libmaneuver_scene.a`) | The `grid` argument adds `-DCR_DEBUG_GRID` to the maneuver build. |
 | `scripts/apac_flags.sh` | — | — | The single source of the APAC compiler flags. The hook core and `apac_decoder/bench/build_qnx_bench.sh` both source it. |
@@ -197,10 +198,11 @@ writes the install, uninstall and tools cards; see [TT installation](DEPLOY_AND_
 variant; its [README](../../java_patch_mhi2_tt/README.md) lists every change. Output is `build/carplay_hook_mhi2_tt.jar`.
 Classes in the TT's MMI-in-cluster skin live in `hmi.evohighmmikombi` instead of
 `hmi.evohigh`; the build renames them. Of the stock-class bytecode patches the TT jar
-gets `TouchpadWidgetPatch` and the `SDSHMIListener` part of `SDSCombiPatch`.
+gets `TouchpadWidgetPatch`, the `SDSHMIListener` part of `SDSCombiPatch` and `SmartphoneDsiPatch`,
+which shows the wireless phone to the HMI.
 
-These are off on the TT: wireless CarPlay beyond its
-[Bluetooth part](DEPLOY_AND_RELEASE.md#audi-tt-wireless-carplay-bluetooth-part), sound profiles and UpMix, preset shortcuts
+These are off on the TT: the sound of
+[wireless CarPlay](DEPLOY_AND_RELEASE.md#audi-tt-wireless-carplay), sound profiles and UpMix, preset shortcuts
 and the map on the cluster. The CarPlay settings page has only the TT's own switches
 (`com.luka.carplay.tt.TtSettingsUi`). The TT uses the stock maneuver tile; see
 [TT route guidance](../cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).

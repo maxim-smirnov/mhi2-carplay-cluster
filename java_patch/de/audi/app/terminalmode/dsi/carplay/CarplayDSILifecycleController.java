@@ -873,6 +873,7 @@ public class CarplayDSILifecycleController extends AbstractDSIController impleme
             } finally {
                 this.releaseWriter(permit);
             }
+            com.luka.carplay.core.EarlyMode.serviceStarted();
             if (this.this$0.logger.isDebug2()) {
                 this.this$0
                     .logger
@@ -888,6 +889,7 @@ public class CarplayDSILifecycleController extends AbstractDSIController impleme
 
         public void stopService() {
             this.resetGate("stopService");
+            com.luka.carplay.core.EarlyMode.serviceStopped();
             CursorPad.ending(this.this$0.dsiCarplaySafe);
             this.this$0.logger.log(1000000, "[%1.stopService]", LOGCLASS);
             this.this$0.dsiCarPlayListener.resetPlaybackState();
@@ -1493,7 +1495,14 @@ public class CarplayDSILifecycleController extends AbstractDSIController impleme
             lastPhoneOrSpeechAudioMs = 0L;
         }
 
-        public void updateMode(Resource[] aresource, AppState[] aappstate, int i) {
+        public void updateMode(final Resource[] aresource, final AppState[] aappstate, final int i) {
+            if (this.isValid(i) && com.luka.carplay.core.EarlyMode.hold(this.dispatcher, new Runnable() {
+                public void run() {
+                    DSICarplayListenerImpl.this.updateMode(aresource, aappstate, i);
+                }
+            })) {
+                return;
+            }
             com.luka.carplay.core.CarPlayFuelSearch.updateMode(aappstate, i);
             if (!this.isValid(i)) {
                 this.logger.log(10000000, "<- [%1.updateMode] Invalid.", LOGCLASS);

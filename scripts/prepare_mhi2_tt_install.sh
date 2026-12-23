@@ -1,7 +1,6 @@
 #!/bin/bash
 # Assemble the Audi TT M.I.B. cards from the current tree: an install card with the jar, the
-# iAP2 capture, the maneuver renderer, the touchpad cursor and the Bluetooth part of wireless CarPlay,
-# an uninstall card, and a tools card (logs and marker files, for a unit without a shell).
+# iAP2 capture, the maneuver renderer, the touchpad cursor and wireless CarPlay, an uninstall card, and a tools card (logs and marker files, for a unit without a shell).
 #
 #   JXE2JAR=<jxe2jar checkout> QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/prepare_mhi2_tt_install.sh
 #   SKIP_BUILD=1 ./scripts/prepare_mhi2_tt_install.sh    # reuse what build/ holds
@@ -22,6 +21,7 @@ if [ -z "${SKIP_BUILD:-}" ]; then
     [ -n "${NO_CAPTURE:-}" ] || "$SCRIPT_DIR/build_mhi2_capture.sh"
     [ -n "${NO_RENDERER:-}" ] || "$SCRIPT_DIR/build_mhi2_renderer.sh"
     [ -n "${NO_WIRELESS:-}" ] || "$SCRIPT_DIR/build_mhi2_wireless.sh"
+    [ -n "${NO_WIRELESS:-}" ] || "$SCRIPT_DIR/build_mhi2_receiver.sh"
 fi
 
 need() { [ -f "$1" ] || { echo "error: no $1${2:+ ($2)}" >&2; exit 1; }; }
@@ -29,14 +29,15 @@ JAR="$BUILD/carplay_hook_mhi2_tt.jar"
 LIB="$BUILD/mhi2_tt/libcarplay_iap2_capture.so"
 RENDERER="$BUILD/mhi2_tt/maneuver_render"
 CURSOR="$BUILD/mhi2_tt/touch_cursor"
-WIRELESS_FILES="wireless-daemon wireless_autoconf btstack_graft.bin btstack_graft.json"
+WIRELESS_FILES="wireless-daemon wireless_autoconf btstack_graft.bin btstack_graft.json
+    libcarplay_receiver.so"
 ATLAS="$PROJECT_DIR/maneuver_render/resources/flag_atlas.rgba"
 need "$JAR" "build_java.sh needs java_stock/MHI2_TT_lsd.jar"
 [ -n "${NO_CAPTURE:-}" ] || need "$LIB" "run build_mhi2_capture.sh"
 [ -n "${NO_RENDERER:-}" ] || need "$RENDERER" "run build_mhi2_renderer.sh"
 [ -n "${NO_RENDERER:-}" ] || need "$CURSOR" "run build_mhi2_renderer.sh"
 if [ -z "${NO_WIRELESS:-}" ]; then
-    for f in $WIRELESS_FILES; do need "$BUILD/mhi2_tt/$f" "run build_mhi2_wireless.sh"; done
+    for f in $WIRELESS_FILES; do need "$BUILD/mhi2_tt/$f" "run build_mhi2_wireless.sh and build_mhi2_receiver.sh"; done
 fi
 
 INSTALL="$BUILD/install_mhi2_tt"
@@ -51,9 +52,9 @@ cp "$JAR" "$INSTALL/mod/carplay/"
 [ -n "${NO_CAPTURE:-}" ] || cp "$LIB" "$INSTALL/mod/carplay/"
 [ -n "${NO_RENDERER:-}" ] || cp "$RENDERER" "$ATLAS" "$CURSOR" "$INSTALL/mod/carplay/"
 if [ -z "${NO_WIRELESS:-}" ]; then
-    cp "$SRC/btstack-wrapper.sh" "$SRC/wireless-start.sh" "$INSTALL/mod/"
+    cp "$SRC/btstack-wrapper.sh" "$SRC/dio-wrapper.sh" "$SRC/wireless-start.sh" "$SRC/wireless-firewall.sed" "$INSTALL/mod/"
     for f in $WIRELESS_FILES; do cp "$BUILD/mhi2_tt/$f" "$INSTALL/mod/carplay/"; done
-    cp "$PROJECT_DIR/deploy/binpatch/btstack_patcher.py" "$INSTALL/mod/carplay/"
+    cp "$PROJECT_DIR/deploy/binpatch/btstack_patcher.py" "$PROJECT_DIR/deploy/binpatch/wireless_install.py" "$INSTALL/mod/carplay/"
 fi
 cp "$PROJECT_DIR/uninstall_MoreIncredibleBash_mhi2_tt/mod/custom.sh" \
    "$PROJECT_DIR/uninstall_MoreIncredibleBash_mhi2_tt/mod/command.sh" "$UNINSTALL/mod/"

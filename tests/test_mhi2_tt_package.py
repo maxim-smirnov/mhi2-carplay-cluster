@@ -9,7 +9,8 @@ import unittest
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-WIRELESS = ('wireless-daemon', 'wireless_autoconf', 'btstack_graft.bin', 'btstack_graft.json')
+WIRELESS = ('wireless-daemon', 'wireless_autoconf', 'btstack_graft.bin', 'btstack_graft.json',
+            'libcarplay_receiver.so')
 
 
 class PackageTest(unittest.TestCase):
@@ -44,12 +45,13 @@ class PackageTest(unittest.TestCase):
             'mod/custom.sh', 'mod/command.sh', 'mod/mm-ipod-wrapper.sh',
             'mod/carplay/carplay_hook_mhi2_tt.jar', 'mod/carplay/libcarplay_iap2_capture.so',
             'mod/carplay/maneuver_render', 'mod/carplay/flag_atlas.rgba',
-            'mod/carplay/touch_cursor', 'mod/btstack-wrapper.sh', 'mod/wireless-start.sh',
+            'mod/carplay/touch_cursor', 'mod/btstack-wrapper.sh', 'mod/dio-wrapper.sh',
+            'mod/wireless-start.sh', 'mod/wireless-firewall.sed', 'mod/carplay/wireless_install.py',
             'mod/carplay/btstack_patcher.py', *(f'mod/carplay/{name}' for name in WIRELESS),
             'mod/carplay/VERSION', 'mod/carplay/SHA256SUMS'})
         self.assertEqual(renderer, b'renderer')
         self.assertIn(f'{hashlib.sha256(b"renderer").hexdigest()}  maneuver_render', sums)
-        self.assertEqual(len(sums.splitlines()), 11)
+        self.assertEqual(len(sums.splitlines()), 13)
         card = ROOT / 'install_MoreIncredibleBash_mhi2_tt/mod/custom.sh'
         self.assertEqual((self.build / 'install_mhi2_tt/mod/custom.sh').read_bytes(),
                          card.read_bytes())

@@ -1,7 +1,7 @@
 #!/bin/sh
 # M.I.B. -> Advanced Settings -> Run Custom Script.  QNX 6.5 /bin/sh is ksh.
 # CarPlay uninstaller for the MHI2 TT.
-#   - put the stock mm-ipod and btstack back;
+#   - put the stock mm-ipod, btstack and dio_manager back, and the firewall rules;
 #   - remove the files we added and own (jar, iAP2 capture, renderer, cursor, wireless, settings);
 #   - switch back on the jars the install renamed to *.carplay-off.
 # Idempotent: re-running is a no-op once everything is restored.
@@ -27,7 +27,8 @@ OFF=.carplay-off
 SBIN=/mnt/app/armle/usr/sbin
 HOOKS=/mnt/app/root/hooks
 LIB=libcarplay_iap2_capture.so
-BTSTACK=/mnt/app/eso/bin/apps/btstack
+APPS=/mnt/app/eso/bin/apps
+PF_FILES="/mnt/system/etc/pf.conf /mnt/system/etc/pf.ecm0.conf /mnt/system/etc/pf.mlan0.conf /mnt/system/etc/pf.ppp0.conf"
 WIRELESS=$HOOKS/wireless
 SWITCHES=/mnt/persist/carplay_tt
 
@@ -43,14 +44,25 @@ fi
 rm -f "$HOOKS/$LIB" "$HOOKS"/iap2-*.cfg "$HOOKS/maneuver_render" "$HOOKS/flag_atlas.rgba" \
     "$HOOKS/touch_cursor" ||
     { echo "FAILED remove the native files"; exit 1; }
-if grep -q 'carplay-tt btstack wrapper' "$BTSTACK" 2>/dev/null; then
-    [ -s "$WIRELESS/stock/btstack" ] ||
-        { echo "FAILED: no $WIRELESS/stock/btstack - left the wrapper in place"; exit 1; }
-    mv -f "$WIRELESS/stock/btstack" "$BTSTACK" || { echo "FAILED restore $BTSTACK"; exit 1; }
-    echo "  restored the stock $BTSTACK"
-fi
-rm -rf "$WIRELESS" "$WIRELESS.carplay-new" "$WIRELESS.carplay-old" ||
+ours() { grep -q "carplay-tt $1 wrapper" "$APPS/$1" 2>/dev/null; }
+for f in dio_manager btstack; do
+    ours $f && [ ! -s "$WIRELESS/stock/$f" ] &&
+        { echo "FAILED: no $WIRELESS/stock/$f - left the wrapper in place"; exit 1; }
+done
+for f in dio_manager btstack; do
+    ours $f || continue
+    mv -f "$WIRELESS/stock/$f" "$APPS/$f" || { echo "FAILED restore $APPS/$f"; exit 1; }
+    echo "  restored the stock $APPS/$f"
+done
+rm -rf "$WIRELESS" "$WIRELESS.carplay-new" "$WIRELESS.carplay-old" "$HOOKS/airplay210.profile" ||
     { echo "FAILED remove $WIRELESS"; exit 1; }
+for f in $PF_FILES; do
+    grep -q 'carplay-tt$' "$f" 2>/dev/null || continue
+    mount -uw /mnt/system 2>/dev/null
+    sed '/carplay-tt$/d' "$f" > "$f.carplay-new" && [ -s "$f.carplay-new" ] && chmod 644 "$f.carplay-new" &&
+        mv -f "$f.carplay-new" "$f" || { rm -f "$f.carplay-new"; echo "FAILED restore $f"; exit 1; }
+    echo "  restored $f"
+done
 rm -rf "$SWITCHES" || echo "  could not remove $SWITCHES"
 
 if [ -e "$JARS/$JAR" ]; then

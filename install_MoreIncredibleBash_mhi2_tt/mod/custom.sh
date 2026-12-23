@@ -9,11 +9,12 @@
 #   maneuver_render             the renderer in the cluster maneuver tile (+ flag_atlas.rgba);
 #                               DisplayManagerMIB2High arms the tile when it is installed
 #   touch_cursor                the touchpad cursor's window
-#   wireless-daemon             the Bluetooth part of wireless CarPlay: also patches a copy of the
-#                               unit's btstack and puts a wrapper in its place
+#   wireless-daemon             wireless CarPlay, with libcarplay_receiver.so: also patches a copy of
+#                               the unit's btstack, puts wrappers in place of btstack and
+#                               dio_manager and opens the hotspot's firewall for CarPlay
 # Any of the first three puts a wrapper in place of mm-ipod (stock binary kept as mm-ipod.orig): it loads
 # the capture and starts the window programs. A part not on the card is removed from the unit.
-# Reversible: uninstall removes what was added and puts the stock mm-ipod and btstack back.
+# Reversible: uninstall removes what was added and puts the stock files back.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
 set -u
 PATH=/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin
@@ -54,12 +55,19 @@ LIB=libcarplay_iap2_capture.so
 RENDERER=maneuver_render
 ATLAS=flag_atlas.rgba
 CURSOR=touch_cursor
-# Wireless CarPlay, Bluetooth part (optional). connectivity_launcher starts btstack.
+# Wireless CarPlay (optional). connectivity_launcher starts btstack, the Smartphone Integrator
+# starts dio_manager, the CarPlay receiver.
 BTSTACK=/mnt/app/eso/bin/apps/btstack
+DIO=/mnt/app/eso/bin/apps/dio_manager
+AIRPLAY=/mnt/app/eso/lib/libairplay.so
 WIRELESS=$HOOKS/wireless
-WIRELESS_FILES="wireless-daemon wireless_autoconf btstack_graft.bin btstack_graft.json btstack_patcher.py"
+WIRELESS_FILES="wireless-daemon wireless_autoconf btstack_graft.bin btstack_graft.json btstack_patcher.py
+    libcarplay_receiver.so wireless_install.py"
+PROFILE=airplay210.profile
 # The switches of the CarPlay settings page; an install keeps them.
 SWITCHES=/mnt/persist/carplay_tt
+# The unit loads one of these, depending on how it is online.
+PF_FILES="/mnt/system/etc/pf.conf /mnt/system/etc/pf.ecm0.conf /mnt/system/etc/pf.mlan0.conf /mnt/system/etc/pf.ppp0.conf"
 STOCK_IAP2=${STOCK_IAP2:-/etc/mm/iap2.cfg}
 
 # ---- Native parts ------------------------------------------------------------
@@ -198,9 +206,20 @@ native_uninstall() {
         { echo "FAILED remove the native files"; return 1; }
 }
 
-# ---- Wireless CarPlay, Bluetooth part ----------------------------------------
-is_bt_wrapper() {
-    grep -q 'carplay-tt btstack wrapper' "$1" 2>/dev/null
+# ---- Wireless CarPlay --------------------------------------------------------
+is_our_wrapper() {
+    grep -q "carplay-tt ${1##*/} wrapper" "$1" 2>/dev/null
+}
+
+# Sets src to the stock binary behind $1: the file itself, or the copy its wrapper starts.
+# 1: neither, another mod owns it. 2: our wrapper without its stock binary.
+find_stock() {
+    src=$1
+    if is_our_wrapper "$1"; then
+        src=$WIRELESS/stock/${1##*/}
+        is_elf "$src" || { echo "FAILED: the ${1##*/} wrapper is in place but $src is missing"; return 2; }
+    fi
+    is_elf "$src" || { echo "  note: $1 is not the stock binary (another mod?); wireless CarPlay left out"; return 1; }
 }
 
 # The patcher runs in M.I.B.'s MicroPython.
@@ -214,67 +233,92 @@ find_mp() {
     return 1
 }
 
-# Everything is staged first; the last step puts the wrapper in place of btstack. A unit this
-# does not fit keeps its Bluetooth as it is.
+# edit_firewall add|remove: the CarPlay lines in the unit's rule files, each marked carplay-tt.
+edit_firewall() {
+    for f in $PF_FILES; do
+        [ -f "$f" ] || continue
+        t=$f.carplay-new
+        if [ $1 = add ]; then
+            sed -f "$D/wireless-firewall.sed" "$f" > "$t" && grep -q 'carplay-tt$' "$t"
+        else
+            grep -q 'carplay-tt$' "$f" || continue
+            sed '/carplay-tt$/d' "$f" > "$t" && [ -s "$t" ]
+        fi && chmod 644 "$t" && mv -f "$t" "$f" || { rm -f "$t"; echo "FAILED edit $f"; return 1; }
+        echo "  $f ($1 the CarPlay ports)"
+    done
+}
+
+# Everything is staged first; the last step puts the wrappers in place of btstack and
+# dio_manager. A unit this does not fit keeps both as they are.
 wireless_install() {
     for f in $WIRELESS_FILES; do
         [ -f "$RES/$f" ] || { echo "FAILED: $f not on the card (copy mod/ again)"; return 1; }
     done
-    for f in btstack-wrapper.sh wireless-start.sh; do
+    for f in btstack-wrapper.sh dio-wrapper.sh wireless-start.sh wireless-firewall.sed; do
         [ -r "$D/$f" ] || { echo "FAILED: $f not on the card (copy mod/ again)"; return 1; }
     done
-    if is_bt_wrapper "$BTSTACK"; then
-        src=$WIRELESS/stock/btstack
-        is_elf "$src" || { echo "FAILED: the btstack wrapper is in place but $src is missing"; return 1; }
-    elif is_elf "$BTSTACK"; then
-        src=$BTSTACK
-    else
-        echo "  note: $BTSTACK is not the stock binary (another mod?); wireless CarPlay left out"
-        return 0
-    fi
+    find_stock "$DIO" || { [ $? = 1 ]; return; }
+    dio=$src
+    find_stock "$BTSTACK" || { [ $? = 1 ]; return; }
     find_mp || {
         echo "  note: no M.I.B. micropython on the card; wireless CarPlay left out"
         wireless_uninstall; return; }
     "$mp" -X heapsize=32M "$RES/btstack_patcher.py" check "$RES" "$src" > /dev/null || {
         echo "  note: this btstack is not supported; wireless CarPlay left out"
         wireless_uninstall; return; }
-
+    # Where the receiver library finds its functions in this unit's libairplay.so.
     new=$WIRELESS.carplay-new
     rm -rf "$new"
-    if ! { mkdir -p "$new/stock" && cp "$src" "$new/stock/btstack" &&
+    mkdir -p "$new/stock" || { echo "FAILED create $new"; return 1; }
+    "$mp" -X heapsize=32M "$RES/wireless_install.py" check-airplay "$AIRPLAY" "$new/$PROFILE" > /dev/null || {
+        echo "  note: this CarPlay receiver is not supported; wireless CarPlay left out"
+        wireless_uninstall; return; }
+
+    if ! { cp "$src" "$new/stock/btstack" && cp "$dio" "$new/stock/dio_manager" &&
            "$mp" -X heapsize=32M "$RES/btstack_patcher.py" patch "$RES" "$src" "$new/btstack" > /dev/null &&
-           cp "$RES/wireless-daemon" "$RES/wireless_autoconf" "$D/wireless-start.sh" "$new/" &&
-           chmod 755 "$new/stock/btstack" "$new"/*; }; then
-        rm -rf "$new"; echo "FAILED prepare $WIRELESS (Bluetooth is unchanged)"; return 1
+           cp "$RES/wireless-daemon" "$RES/wireless_autoconf" "$RES/libcarplay_receiver.so" \
+              "$D/wireless-start.sh" "$new/" &&
+           chmod 755 "$new"/stock/* "$new"/* && mv -f "$new/$PROFILE" "$HOOKS/" &&
+           cp "$D/btstack-wrapper.sh" "$BTSTACK.carplay-new" && chmod 755 "$BTSTACK.carplay-new" &&
+           cp "$D/dio-wrapper.sh" "$DIO.carplay-new" && chmod 755 "$DIO.carplay-new"; }; then
+        rm -rf "$new" "$BTSTACK.carplay-new" "$DIO.carplay-new"
+        echo "FAILED prepare $WIRELESS (Bluetooth and CarPlay are unchanged)"; return 1
     fi
-    t=$BTSTACK.carplay-new.$$
-    if ! { cp "$D/btstack-wrapper.sh" "$t" && chmod 755 "$t"; }; then
-        rm -rf "$new" "$t"; echo "FAILED prepare the btstack wrapper (Bluetooth is unchanged)"; return 1
-    fi
-    # Never without a btstack that starts: the old directory goes only after the new one is in place.
+    # Never without programs that start: the old directory goes only after the new one is in place.
     old=$WIRELESS.carplay-old
     rm -rf "$old"
     [ ! -d "$WIRELESS" ] || mv "$WIRELESS" "$old" ||
-        { rm -rf "$new" "$t"; echo "FAILED replace $WIRELESS"; return 1; }
-    if ! { mv "$new" "$WIRELESS" && sync && mv -f "$t" "$BTSTACK"; }; then
-        rm -rf "$new" "$t"
+        { rm -rf "$new" "$BTSTACK.carplay-new" "$DIO.carplay-new"; echo "FAILED replace $WIRELESS"; return 1; }
+    if ! { mv "$new" "$WIRELESS" && sync && mv -f "$BTSTACK.carplay-new" "$BTSTACK"; }; then
+        rm -rf "$new" "$BTSTACK.carplay-new" "$DIO.carplay-new"
         [ ! -d "$old" ] || { rm -rf "$WIRELESS"; mv "$old" "$WIRELESS"; }
         echo "FAILED install the btstack wrapper"; return 1
     fi
     rm -rf "$old"
+    mv -f "$DIO.carplay-new" "$DIO" ||
+        { rm -f "$DIO.carplay-new"; echo "FAILED install the dio_manager wrapper"; return 1; }
     echo "  $WIRELESS"
-    echo "  $BTSTACK (wrapper; the stock binary is wireless/stock/btstack)"
+    echo "  $BTSTACK, $DIO (wrappers; the stock binaries are in wireless/stock)"
+    mount -uw /mnt/system 2>/dev/null || { echo "FAILED remount system"; return 1; }
+    edit_firewall add
 }
 
 wireless_uninstall() {
-    if is_bt_wrapper "$BTSTACK"; then
-        is_elf "$WIRELESS/stock/btstack" ||
-            { echo "FAILED: no $WIRELESS/stock/btstack - left the wrapper in place"; return 1; }
-        mv -f "$WIRELESS/stock/btstack" "$BTSTACK" || { echo "FAILED restore $BTSTACK"; return 1; }
-        echo "  restored the stock $BTSTACK"
-    fi
-    rm -rf "$WIRELESS" "$WIRELESS.carplay-new" "$WIRELESS.carplay-old" ||
+    for f in "$DIO" "$BTSTACK"; do
+        is_our_wrapper "$f" || continue
+        is_elf "$WIRELESS/stock/${f##*/}" ||
+            { echo "FAILED: no $WIRELESS/stock/${f##*/} - left the wrapper in place"; return 1; }
+    done
+    for f in "$DIO" "$BTSTACK"; do
+        is_our_wrapper "$f" || continue
+        mv -f "$WIRELESS/stock/${f##*/}" "$f" || { echo "FAILED restore $f"; return 1; }
+        echo "  restored the stock $f"
+    done
+    rm -rf "$WIRELESS" "$WIRELESS.carplay-new" "$WIRELESS.carplay-old" "$HOOKS/$PROFILE" ||
         { echo "FAILED remove $WIRELESS"; return 1; }
+    grep -q 'carplay-tt$' $PF_FILES 2>/dev/null || return 0
+    mount -uw /mnt/system 2>/dev/null || { echo "FAILED remount system"; return 1; }
+    edit_firewall remove
 }
 
 # ---- Platform train ----------------------------------------------------------

@@ -27,6 +27,7 @@
 | `com.luka.carplay.tt.TtKdk` | route state and tile area, between the shared classes and the tile |
 | `com.luka.carplay.tt.TtSettings` | the feature switches, files in `/mnt/persist/carplay_tt` |
 | `com.luka.carplay.tt.TtSettingsUi` | the CarPlay settings page; the options are stored by `CarPlaySettingsUi` |
+| `com.luka.carplay.tt.TtWireless` | the iPhone on the hotspot, next to the phones on the cable |
 | `de.audi.tghu.fwhmi.TtKdkTile` | the renderer window in the maneuver tile |
 | `de.audi.tghu.connectivity.hmi.Activator` | stock class, starts the settings page |
 | `de.audi.tghu.navi.app.cluster.ClusterKDKHandlerImpl` | stock class, shows the maneuver tile for a CarPlay route |

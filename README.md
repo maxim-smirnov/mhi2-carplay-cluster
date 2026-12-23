@@ -59,7 +59,7 @@ The same page has options for them, which work at once and are greyed out while 
 
 A few small changes have no switch: with CarPlay connected, the MMI no longer shows its "Your iPhone is in Apple CarPlay mode" page or asks for a Bluetooth phonebook password, and CarPlay keeps the screen when the parking sensor panel opens.
 
-**Wireless CarPlay** is in the works. The Bluetooth part has a switch, **Wireless CarPlay (test)**: the iPhone finds the car and gets the hotspot details, but the CarPlay screen does not start yet.
+**Wireless CarPlay** is in the works. It has a switch, **Wireless CarPlay (test)**: the iPhone connects over the MMI's hotspot and CarPlay shows with its controls, but there is no sound yet.
 
 The CarPlay map in the cluster, UpMix and sound profiles, and app presets are not part of the TT build.
 

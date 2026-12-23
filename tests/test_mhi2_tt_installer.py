@@ -19,12 +19,19 @@ STOCK_CFG = ('[accessory]\nname=AUDI MMI\n\n[transport]\nid=1234\n[location]\n'
              ';types=GPGGA,GPRMC,GPGSV\ntypes=GPGGA,GPRMC\n[power]\ntypes=BatteryChargeLevel\n')
 BT_WRAPPER = WRAPPER.with_name('btstack-wrapper.sh')
 START = WRAPPER.with_name('wireless-start.sh')
+DIO_WRAPPER = WRAPPER.with_name('dio-wrapper.sh')
+FIREWALL = WRAPPER.with_name('wireless-firewall.sed')
 ELF = b'\x7fELF stock mm-ipod'
 BTSTACK = b'\x7fELF stock btstack'
-# Stands in for M.I.B.'s MicroPython running btstack_patcher.py.
+DIO = b'\x7fELF stock dio_manager'
+PF = ('pass in quick on $wlan_if from any to 239.255.255.0/24 allow-opts\n'
+      'block in quick on $wlan_if from any to ($wlan_if)\n'
+      'pass out quick on $wlan_if all keep state allow-opts\n')
+# Stands in for M.I.B.'s MicroPython running btstack_patcher.py and wireless_install.py.
 PATCHER = '''[ "${BT_LAYOUT:-0}" = 0 ] || exit $BT_LAYOUT
 case $4 in
 check) exit 0 ;;
+check-airplay) [ -z "${AIRPLAY_OTHER:-}" ] || exit 4; echo profile > "$6" ;;
 patch) [ -z "${FAIL_PATCH:-}" ] || exit 1; { cat "$6"; echo grafted; } > "$7" ;;
 esac'''
 
@@ -70,12 +77,27 @@ class InstallerTest(unittest.TestCase):
         self.btstack.parent.mkdir(parents=True)
         self.btstack.write_bytes(BTSTACK)
         self.wireless = self.hooks / 'wireless'
+        self.dio = self.btstack.with_name('dio_manager')
+        self.dio.write_bytes(DIO)
+        self.etc = self.root / 'system/etc'
+        self.etc.mkdir(parents=True)
+        for name in ('pf.conf', 'pf.mlan0.conf'):
+            (self.etc / name).write_text(PF)
+
+    def assert_wireless_removed(self):
+        self.assertEqual(self.btstack.read_bytes(), BTSTACK)
+        self.assertEqual(self.dio.read_bytes(), DIO)
+        self.assertFalse(self.wireless.exists())
+        self.assertFalse((self.hooks / 'airplay210.profile').exists())
+        self.assertEqual({p.name: p.read_text() for p in self.etc.iterdir()},
+                         {'pf.conf': PF, 'pf.mlan0.conf': PF})
 
     def add_wireless(self):
         for name in ('wireless-daemon', 'wireless_autoconf', 'btstack_graft.bin',
-                     'btstack_graft.json', 'btstack_patcher.py'):
+                     'btstack_graft.json', 'btstack_patcher.py', 'libcarplay_receiver.so',
+                     'wireless_install.py'):
             (self.card / 'carplay' / name).write_bytes(name.encode())
-        for path in (BT_WRAPPER, START):
+        for path in (BT_WRAPPER, START, DIO_WRAPPER, FIREWALL):
             (self.card / path.name).write_bytes(path.read_bytes())
         self.command('micropython', PATCHER)
         self.env['CARPLAY_MICROPYTHON'] = str(self.bin / 'micropython')
@@ -91,6 +113,7 @@ class InstallerTest(unittest.TestCase):
         # Redirect only external paths; execute the actual decision/copy logic.
         text = source.read_text().replace('/mnt/app', str(self.app))
         text = text.replace('/mnt/persist', str(self.root / 'persist'))
+        text = text.replace('/mnt/system', str(self.root / 'system'))
         text = text.replace('/tmp/carplay_e2p', str(self.root / 'e2p'))
         text = text.replace('PATH=/proc/boot:', f'PATH={self.bin}:/proc/boot:')
         script = self.card / 'custom.sh'
@@ -355,12 +378,24 @@ class InstallerTest(unittest.TestCase):
                     self.assertTrue(os.access(self.wireless / 'btstack', os.X_OK))
                     self.assertEqual({p.name for p in self.wireless.iterdir()},
                                      {'stock', 'btstack', 'wireless-daemon', 'wireless_autoconf',
-                                      'wireless-start.sh'})
-                    self.assertEqual([p.name for p in self.hooks.iterdir()], ['wireless'])
+                                      'wireless-start.sh', 'libcarplay_receiver.so'})
+                    self.assertEqual({p.name for p in self.hooks.iterdir()},
+                                     {'wireless', 'airplay210.profile'})
+                    self.assertEqual(self.dio.read_bytes(), DIO_WRAPPER.read_bytes())
+                    self.assertTrue(os.access(self.dio, os.X_OK))
+                    self.assertEqual((self.wireless / 'stock/dio_manager').read_bytes(), DIO)
+                    self.assertEqual({p.name for p in self.btstack.parent.iterdir()},
+                                     {'btstack', 'dio_manager'})
+                    for name in ('pf.conf', 'pf.mlan0.conf'):
+                        rules = (self.etc / name).read_text().splitlines()
+                        added = [r for r in rules if r.endswith('# carplay-tt')]
+                        self.assertEqual(len(added), 5)
+                        # In front of the rule that blocks everything else.
+                        self.assertEqual(rules[1:6], added)
+                        self.assertEqual([r for r in rules if r not in added], PF.splitlines())
             result = self.run_card(**how)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(self.btstack.read_bytes(), BTSTACK)
-            self.assertFalse(self.wireless.exists())
+            self.assert_wireless_removed()
 
     def test_card_without_wireless_restores_btstack(self):
         self.add_wireless()
@@ -368,12 +403,13 @@ class InstallerTest(unittest.TestCase):
         (self.card / 'carplay/wireless-daemon').unlink()
         result = self.run_card()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.btstack.read_bytes(), BTSTACK)
-        self.assertFalse(self.wireless.exists())
+        self.assert_wireless_removed()
 
     def test_wireless_left_out_where_it_does_not_fit(self):
         self.add_wireless()
         for case, setup in (('layout', lambda: self.env.update(BT_LAYOUT='4')),
+                            ('receiver', lambda: self.env.update(BT_LAYOUT='0', AIRPLAY_OTHER='1')),
+                            ('other dio_manager', lambda: self.dio.write_bytes(b'#!/bin/sh\n')),
                             ('other mod', lambda: self.btstack.write_bytes(b'#!/bin/sh\n'))):
             with self.subTest(case=case):
                 setup()
@@ -390,7 +426,7 @@ class InstallerTest(unittest.TestCase):
         self.env['FAIL_PATCH'] = '1'
         result = self.run_card()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Bluetooth is unchanged', result.stdout)
+        self.assertIn('Bluetooth and CarPlay are unchanged', result.stdout)
         self.assertEqual(self.btstack.read_bytes(), BTSTACK)
         del self.env['FAIL_PATCH']
         self.assertEqual(self.run_card().returncode, 0)
@@ -399,16 +435,22 @@ class InstallerTest(unittest.TestCase):
         self.assertNotEqual(self.run_card().returncode, 0)
         self.assertEqual(self.btstack.read_bytes(), BT_WRAPPER.read_bytes())
         self.assertEqual((self.wireless / 'stock/btstack').read_bytes(), BTSTACK)
-        self.assertEqual([p.name for p in self.hooks.iterdir()], ['wireless'])
+        self.assertEqual({p.name for p in self.hooks.iterdir()}, {'wireless', 'airplay210.profile'})
 
-    def test_uninstall_without_stock_btstack_stops(self):
+    def test_uninstall_without_a_stock_binary_stops(self):
         self.add_wireless()
-        self.assertEqual(self.run_card().returncode, 0)
-        (self.wireless / 'stock/btstack').unlink()
-        for how in ({'uninstall': True}, {'action': 'uninstall'}):
-            with self.subTest(how=how):
-                self.assertNotEqual(self.run_card(**how).returncode, 0)
-                self.assertTrue((self.wireless / 'btstack').exists())
+        for name in ('btstack', 'dio_manager'):
+            self.assertEqual(self.run_card().returncode, 0)
+            stock = self.wireless / 'stock' / name
+            content = stock.read_bytes()
+            stock.unlink()
+            for how in ({'uninstall': True}, {'action': 'uninstall'}):
+                with self.subTest(name=name, how=how):
+                    self.assertNotEqual(self.run_card(**how).returncode, 0)
+                    # Nothing half restored: both wrappers still start their programs.
+                    self.assertEqual(self.btstack.read_bytes(), BT_WRAPPER.read_bytes())
+                    self.assertEqual(self.dio.read_bytes(), DIO_WRAPPER.read_bytes())
+            stock.write_bytes(content)
 
     def test_existing_ident_section_leaves_requests_off(self):
         self.add_lib()
@@ -466,18 +508,34 @@ class FirmwareDryRunTest(unittest.TestCase):
             self.skipTest('build the graft first: wireless/graft/build_universal_blob.py')
         self.add_wireless()
         for path in (graft / 'btstack_graft.bin', graft / 'btstack_graft.json',
-                     ROOT / 'deploy/binpatch/btstack_patcher.py'):
+                     ROOT / 'deploy/binpatch/btstack_patcher.py',
+                     ROOT / 'deploy/binpatch/wireless_install.py'):
             (self.card / 'carplay' / path.name).write_bytes(path.read_bytes())
         self.env['CARPLAY_MICROPYTHON'] = sys.executable
         stock = (Path(FIRMWARE) / 'app50/eso/bin/apps/btstack').read_bytes()
         self.btstack.write_bytes(stock)
+        dio = (Path(FIRMWARE) / 'app50/eso/bin/apps/dio_manager').read_bytes()
+        self.dio.write_bytes(dio)
+        (self.app / 'eso/lib').mkdir()
+        (self.app / 'eso/lib/libairplay.so').write_bytes(
+            (Path(FIRMWARE) / 'app50/eso/lib/libairplay.so').read_bytes())
+        rules = {p.name: p.read_bytes() for p in
+                 (Path(FIRMWARE) / 'efs-system/mnt/system/etc').glob('pf.*conf')}
+        self.assertEqual(len(rules), 4)
+        for name, content in rules.items():
+            (self.etc / name).write_bytes(content)
         result = self.run_card()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn('note:', result.stdout)
         self.assertEqual((self.wireless / 'stock/btstack').read_bytes(), stock)
         self.assertGreater((self.wireless / 'btstack').stat().st_size, len(stock))
+        self.assertIn('airplay210-profile 1', (self.hooks / 'airplay210.profile').read_text())
+        for name in rules:
+            self.assertEqual((self.etc / name).read_text().count('# carplay-tt\n'), 5)
         self.assertEqual(self.run_card(uninstall=True).returncode, 0)
         self.assertEqual(self.btstack.read_bytes(), stock)
+        self.assertEqual(self.dio.read_bytes(), dio)
+        self.assertEqual({p.name: p.read_bytes() for p in self.etc.iterdir()}, rules)
 
 
 class BtstackWrapperTest(unittest.TestCase):
@@ -494,7 +552,8 @@ class BtstackWrapperTest(unittest.TestCase):
         self.tmpdir = root / 'tmp'
         self.tmpdir.mkdir()
         self.wrapper = root / 'btstack'
-        for source, target in ((BT_WRAPPER, self.wrapper), (START, self.wireless / 'wireless-start.sh')):
+        self.dio = root / 'dio_manager'
+        for source, target in ((BT_WRAPPER, self.wrapper), (DIO_WRAPPER, self.dio), (START, self.wireless / 'wireless-start.sh')):
             target.write_text(source.read_text().replace('/mnt/app/root', str(root / 'app/root'))
                               .replace('/mnt/persist', str(root / 'persist'))
                               .replace('/tmp/', str(self.tmpdir) + '/').replace('sleep ', 'sleep 0.0'))
@@ -525,12 +584,12 @@ class BtstackWrapperTest(unittest.TestCase):
         self.assertEqual([self.start() for _ in range(5)],
                          ['patched btstack 1'] * 3 + ['stock btstack 1'] * 2)
 
-    def loop(self):
+    def loop(self, env=()):
         cfg = Path(self.tmp.name) / 'iap2.cfg'
         cfg.write_text('# comment\n[accessory]\nname=AUDI MMI\nmanufacturer=HARMAN\n'
                        'firmware_version=2.0\n\n[transport]\nname=Lightning Connector\n')
         process = subprocess.Popen(['ksh', str(self.wireless / 'wireless-start.sh')], text=True,
-                                   env=dict(os.environ, STOCK_IAP2=str(cfg)), stdout=subprocess.PIPE)
+                                   env=dict(os.environ, STOCK_IAP2=str(cfg), **dict(env)), stdout=subprocess.PIPE)
         self.addCleanup(process.kill)
         return process
 
@@ -551,6 +610,42 @@ rm -f {self.switch}''')
         self.assertEqual(out.count('no hotspot settings yet (75)'), 1)
         self.assertIn('switched off', out)
         self.assertFalse((self.tmpdir / 'carplay_wireless.pid').exists())
+
+    def test_cable_takes_over_from_the_wireless_receiver(self):
+        self.switch.touch()
+        (self.wireless / 'libcarplay_receiver.so').touch()
+        (self.switch.parent / 'wireless.env').write_text('ready\n')
+        config = Path(self.tmp.name) / 'dio.json'
+        config.write_text('{"mdnsd":{"env":{"directLink":"MDNS_DIRECTLINK_IFACE=carplay0"}}}')
+        starts = self.tmpdir / 'starts'
+        # The wireless copy waits, the one on the cable ends when told to.
+        self.program('stock/dio_manager', f'''echo "${{CARPLAY_DIO_OWNER_MODE:-cable}}" >> {starts}
+[ "${{CARPLAY_DIO_OWNER_MODE:-}}" = wireless ] || {{ until [ -e {self.tmpdir}/unplug ]; do sleep 0.05; done; exit 7; }}
+cp "$IPL_CONFIG_DIR_DIO_MANAGER/dio_manager.json" {self.tmpdir}/receiver.json
+echo "$LD_PRELOAD" > {self.tmpdir}/preload
+exec sleep 20''')
+
+        def wait_starts(expected):
+            for _ in range(200):
+                if starts.exists() and starts.read_text().split() == expected:
+                    return
+                time.sleep(0.02)
+            self.assertEqual(starts.read_text().split() if starts.exists() else None, expected)
+        loop = self.loop({'STOCK_DIO_JSON': str(config)})
+        self.addCleanup(lambda: self.switch.unlink(missing_ok=True))
+        wait_starts(['wireless'])
+        self.assertIn('=uap0', (self.tmpdir / 'receiver.json').read_text())
+        self.assertIn('libcarplay_receiver.so', (self.tmpdir / 'preload').read_text())
+        cable = subprocess.Popen(['ksh', str(self.dio)])
+        self.addCleanup(cable.kill)
+        wait_starts(['wireless', 'cable'])
+        time.sleep(0.3)   # the loop leaves the ports alone while the cable is in
+        wait_starts(['wireless', 'cable'])
+        (self.tmpdir / 'unplug').touch()
+        self.assertEqual(cable.wait(timeout=5), 7)
+        wait_starts(['wireless', 'cable', 'wireless'])
+        self.switch.unlink()
+        loop.communicate(timeout=10)
 
     def test_one_loop_at_a_time(self):
         self.switch.touch()

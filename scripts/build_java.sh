@@ -49,7 +49,8 @@ mkdir -p "$WORK/transport-tools"
     "$PROJECT_DIR/tools/java/AudioLatencyPatch.java" \
     "$PROJECT_DIR/tools/java/ThreeDModePatch.java" \
     "$PROJECT_DIR/tools/java/PresetPatch.java" \
-    "$PROJECT_DIR/tools/java/SDSCombiPatch.java"
+    "$PROJECT_DIR/tools/java/SDSCombiPatch.java" \
+    "$PROJECT_DIR/tools/java/SmartphoneDsiPatch.java"
 
 # build_variant <name> <stock jar> <output jar> [patch dir]
 build_variant() {
@@ -109,13 +110,15 @@ printf '%s\n' "$GEN_APP" >> "$SOURCES_LIST"
     -Xlint:-options \
     @"$SOURCES_LIST"
 "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" TouchpadWidgetPatch "$STOCK_JAR" "$OUTPUT_DIR"
-# The TT keeps its stock device, audio and preset classes: these patches serve
-# wireless CarPlay, the audio hook and the MHI2Q settings menu, which it does not have.
+# The TT keeps its stock device, audio and preset classes: these patches serve the MHI2Q's
+# Integrator, audio hook and settings menu. Its wireless phone comes from TtWireless.
 if [ "$VARIANT" != mhi2_tt ]; then
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" TransportDevicePatch "$STOCK_JAR" "$OUTPUT_DIR"
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" AudioLatencyPatch "$STOCK_JAR" "$OUTPUT_DIR"
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" ThreeDModePatch "$STOCK_JAR" "$OUTPUT_DIR"
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" PresetPatch "$STOCK_JAR" "$OUTPUT_DIR"
+else
+    "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" SmartphoneDsiPatch "$STOCK_JAR" "$OUTPUT_DIR"
 fi
 "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" SDSCombiPatch "$STOCK_JAR" "$OUTPUT_DIR"
 # The TT needs the voice-key part only, which follows its Siri switch.
@@ -136,6 +139,12 @@ from zipfile import ZipFile
 jar, build_id, built_at, root = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 stock = pathlib.Path(sys.argv[5])
 digest = lambda b: hashlib.sha256(b).hexdigest()
+# The unit's Java cannot find a class newer than version 48 (Java 1.4), so none may ship.
+with ZipFile(jar) as patch:
+    newer = [n for n in patch.namelist() if n.endswith(".class") and patch.read(n)[7] > 48]
+if newer:
+    jar.unlink()
+    sys.exit("Too new for the unit: " + ", ".join(newer))
 with ZipFile(stock) as original, ZipFile(jar) as patch:
     transport_classes = {
         name: {"stock_sha256": digest(original.read(name)),
