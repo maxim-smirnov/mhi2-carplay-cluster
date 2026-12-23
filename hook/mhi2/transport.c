@@ -35,7 +35,9 @@ static bool known_request(uint16_t id, size_t len) {
     case 0x5203: return len == 12;
     case 0x10DA:
     case 0x10DC: return len == 6;
-    case 0x10DD: return len > 6 && len <= 256;
+    case 0x10DD:
+    case 0xA101:
+    case 0xFFFB: return len > 6 && len <= 256;
     default: return false;
     }
 }

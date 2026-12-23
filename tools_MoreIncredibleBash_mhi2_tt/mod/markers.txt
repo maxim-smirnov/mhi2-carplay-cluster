@@ -9,6 +9,8 @@
 #   carplay_tt_norender    do not start the renderer (next phone plug)
 #   carplay_tt_nokdk       leave the stock maneuver tile alone (next restart)
 #   carplay_tt_dest        "Share with Audi" in Apple Maps (next phone plug)
+#   carplay_tt_vehicle     wheel speed, range, temperature, fuel warning to the phone (next plug)
+#   carplay_tt_diesel      with carplay_tt_vehicle: the car is a diesel, not petrol
 #   carplay_tt_keys        NAV, MEDIA and TEL keys open CarPlay (at once)
 #
 # Example: request route guidance with full logs

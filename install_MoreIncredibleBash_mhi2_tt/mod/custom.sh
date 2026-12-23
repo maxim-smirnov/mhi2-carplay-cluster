@@ -87,14 +87,32 @@ install_file() {
     echo "  $HOOKS/$1"
 }
 
-IAP2_CFGS="$HOOKS/iap2-rgi.cfg $HOOKS/iap2-dest.cfg $HOOKS/iap2-rgi-dest.cfg"
+IAP2_CFGS=
+for n in rgi dest vehicle rgi-dest rgi-vehicle dest-vehicle rgi-dest-vehicle; do
+    IAP2_CFGS="$IAP2_CFGS $HOOKS/iap2-$n.cfg"
+done
 
-# install_cfg <name> <messages from the phone> <messages to the phone>: the stock config
+# stock_cfg [speed]: the stock config; with "speed" the [location] sentence list also has
+# PASCD, so the driver offers wheel speed to the phone.
+stock_cfg() {
+    [ "$1" = speed ] || { cat "$STOCK_IAP2"; return; }
+    sec=
+    while IFS= read -r l || [ -n "$l" ]; do
+        case $l in
+            \[*) sec=$l ;;
+            types=*PASCD*) ;;
+            types=*) case $sec in \[location\]*) l=$l,PASCD ;; esac ;;
+        esac
+        print -r -- "$l"
+    done < "$STOCK_IAP2"
+}
+
+# install_cfg <name> <messages from the phone> <messages to the phone> [speed]: the stock config
 # with the extra message IDs. The wrapper picks one by the marker files.
 install_cfg() {
     t=$HOOKS/$1.carplay-new.$$
     # The unit has no printf (no ksh builtin, no binary); ksh's print takes the same escapes.
-    if ! { { cat "$STOCK_IAP2" &&
+    if ! { { stock_cfg "${4:-}" &&
              print -n "\\n[ident]\\nrecvmsgs=$2\\nsendmsgs=$3\\n"; } > "$t" &&
            mv -f "$t" "$HOOKS/$1"; }; then
         rm -f "$t"; echo "FAILED write $HOOKS/$1"; return 1
@@ -106,15 +124,20 @@ install_capture() {
     install_file "$LIB" 755 || return 1
     if grep -qi '^ *\[ident\]' "$STOCK_IAP2" 2>/dev/null; then
         rm -f $IAP2_CFGS
-        echo "  note: $STOCK_IAP2 already has an [ident] section; route-guidance and destination requests stay off"
+        echo "  note: $STOCK_IAP2 already has an [ident] section; route guidance, destinations and vehicle data stay off"
     elif [ -r "$STOCK_IAP2" ]; then
         # From the phone, then to the phone.
         R1=0x5201,0x5202,0x5204; R2=0x5200,0x5203; D1=0x10DB; D2=0x10DA,0x10DC,0x10DD
+        V1=0xA100,0xA102; V2=0xA101
         install_cfg iap2-rgi.cfg "$R1" "$R2" &&
         install_cfg iap2-dest.cfg "$D1" "$D2" &&
-        install_cfg iap2-rgi-dest.cfg "$R1,$D1" "$R2,$D2" || return 1
+        install_cfg iap2-rgi-dest.cfg "$R1,$D1" "$R2,$D2" &&
+        install_cfg iap2-vehicle.cfg "$V1" "$V2" speed &&
+        install_cfg iap2-rgi-vehicle.cfg "$R1,$V1" "$R2,$V2" speed &&
+        install_cfg iap2-dest-vehicle.cfg "$D1,$V1" "$D2,$V2" speed &&
+        install_cfg iap2-rgi-dest-vehicle.cfg "$R1,$D1,$V1" "$R2,$D2,$V2" speed || return 1
     else
-        echo "  note: no $STOCK_IAP2; route-guidance and destination requests stay off"
+        echo "  note: no $STOCK_IAP2; route guidance, destinations and vehicle data stay off"
     fi
 }
 

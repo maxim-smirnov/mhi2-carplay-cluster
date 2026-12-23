@@ -13,7 +13,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from prepare_mhi2_iap2_config import prepare  # noqa: E402
 
 WRAPPER = ROOT / 'install_MoreIncredibleBash_mhi2_tt/mod/mm-ipod-wrapper.sh'
-STOCK_CFG = '[accessory]\nname=AUDI MMI\n\n[transport]\nid=1234\n'
+STOCK_CFG = ('[accessory]\nname=AUDI MMI\n\n[transport]\nid=1234\n[location]\n'
+             ';types=GPGGA,GPRMC,GPGSV\ntypes=GPGGA,GPRMC\n[power]\ntypes=BatteryChargeLevel\n')
 ELF = b'\x7fELF stock mm-ipod'
 
 
@@ -217,6 +218,15 @@ class InstallerTest(unittest.TestCase):
                 self.assertEqual((self.hooks / 'iap2-rgi-dest.cfg').read_text(),
                                  STOCK_CFG + '\n[ident]\nrecvmsgs=0x5201,0x5202,0x5204,0x10DB\n'
                                  'sendmsgs=0x5200,0x5203,0x10DA,0x10DC,0x10DD\n')
+                speed_cfg = STOCK_CFG.replace('\ntypes=GPGGA,GPRMC', '\ntypes=GPGGA,GPRMC,PASCD')
+                self.assertNotEqual(speed_cfg, STOCK_CFG)
+                self.assertEqual((self.hooks / 'iap2-vehicle.cfg').read_text(),
+                                 speed_cfg + '\n[ident]\nrecvmsgs=0xA100,0xA102\nsendmsgs=0xA101\n')
+                self.assertEqual((self.hooks / 'iap2-rgi-dest-vehicle.cfg').read_text(),
+                                 speed_cfg + '\n[ident]\n'
+                                 'recvmsgs=0x5201,0x5202,0x5204,0x10DB,0xA100,0xA102\n'
+                                 'sendmsgs=0x5200,0x5203,0x10DA,0x10DC,0x10DD,0xA101\n')
+                self.assertEqual(len(list(self.hooks.glob('iap2-*.cfg'))), 7)
                 result = (self.run_card(uninstall=True) if uninstall == 'card'
                           else self.run_card(action='uninstall'))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -433,6 +443,29 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(env, ['1', str(lib), '1', '/dev/ipod0', '1'])
                 self.assertIn(f'config={self.hooks}/iap2-rgi-dest.cfg,', args[1])
                 (self.app / 'carplay_tt_rgi').unlink()
+
+    def test_vehicle_data(self):
+        (self.hooks / 'libcarplay_iap2_capture.so').write_bytes(b'lib')
+        for name in ('vehicle', 'dest-vehicle', 'rgi-dest-vehicle'):
+            (self.hooks / f'iap2-{name}.cfg').write_text('x')
+        real = self.app / 'armle/usr/sbin/mm-ipod.orig'
+        real.write_text(real.read_text().replace('${MHI2_DEST_SHARE:-}"', '${MHI2_DEST_SHARE:-}|'
+                        '${MHI2_VEHICLE_DATA:-}|${IAP2_VEHICLE_STATUS:-}|${IAP2_VEHICLE_SPEED:-}|'
+                        '${IAP2_VEHICLE_ENGINE:-}"'))
+        for shell in ('sh', 'ksh'):
+            for markers, rgi, dest, engine, cfg in (
+                    ((), '', '', 'gasoline', 'vehicle'),
+                    (('dest',), '', '1', 'gasoline', 'dest-vehicle'),
+                    (('rgi', 'dest', 'diesel'), '1', '1', 'diesel', 'rgi-dest-vehicle')):
+                with self.subTest(shell=shell, markers=markers):
+                    files = [self.app / f'carplay_tt_{m}' for m in ('vehicle', *markers)]
+                    for f in files:
+                        f.touch()
+                    env, args = self.run_wrapper(shell=shell)
+                    self.assertEqual(env[2:], [rgi, '/dev/ipod0', dest, '1', 'on', 'on', engine])
+                    self.assertIn(f'config={self.hooks}/iap2-{cfg}.cfg,', args[1])
+                    for f in files:
+                        f.unlink()
 
     def test_renderer_starts_once(self):
         lib = self.hooks / 'libcarplay_iap2_capture.so'

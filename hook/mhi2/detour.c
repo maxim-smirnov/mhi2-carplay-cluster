@@ -109,7 +109,9 @@ static int identify_last(void *instance, void *packet) {
 static bool requests_enabled(void) {
     const char *rgi = getenv("MHI2_RGI_SUBSCRIBE");
     const char *dest = getenv("MHI2_DEST_SHARE");
-    return (rgi && !strcmp(rgi, "1")) || (dest && !strcmp(dest, "1"));
+    const char *vehicle = getenv("MHI2_VEHICLE_DATA");
+    return (rgi && !strcmp(rgi, "1")) || (dest && !strcmp(dest, "1")) ||
+           (vehicle && !strcmp(vehicle, "1"));
 }
 
 static void install_subscription(const uint8_t *base, void *handle, size_t page_size) {

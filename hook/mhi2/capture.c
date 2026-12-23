@@ -2,6 +2,7 @@
 #include "subscription.h"
 #include "../routeguidance/rgd_hook.h"
 #include "../destination/dest_hook.h"
+#include "../vehicle/vehicle_hook.h"
 
 #define DEST_FRAME_MAX 256
 
@@ -13,7 +14,8 @@ static uint64_t now_monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-/* Supply only the framework services reached by rgd_hook.c and dest_hook.c.
+/* Supply only the framework services reached by rgd_hook.c, dest_hook.c and
+ * vehicle_hook.c.
  * The shipping MHI2Q framework and its interposers are deliberately absent
  * from this DSO.
  *
@@ -22,7 +24,9 @@ static uint64_t now_monotonic_ms(void) {
  * output run on one frame worker. Lock order: g_capture_lock, then g_rgd_lock;
  * g_queue_lock is a leaf. The worker never holds g_rgd_lock while taking
  * g_capture_lock. dest_hook.c has its own lock and worker, and sends with no
- * lock held: from the frame worker or its own, never on the packet thread. */
+ * lock held: from the frame worker or its own, never on the packet thread.
+ * vehicle_hook.c gets commands on the bus reader, so its messages go through
+ * the vehicle sender below: a slow phone must not hold up the bus. */
 static hook_context_t g_ctx;
 static pthread_mutex_t g_capture_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_rgd_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -42,6 +46,10 @@ static pthread_once_t g_dest_once = PTHREAD_ONCE_INIT;
 static bool g_dest_on;       /* set once by dest_setup */
 static hook_context_t g_dest_ctx; /* frame worker only */
 extern const hook_module_def_t dest_module_def;
+static bool g_vehicle_prepared; /* capture lock: this Identify offers vehicle data */
+static pthread_once_t g_vehicle_once = PTHREAD_ONCE_INIT;
+static bool g_vehicle_on;    /* set once by vehicle_setup */
+static hook_context_t g_vehicle_ctx; /* frame worker only */
 static bool g_send_inflight;
 static bool g_send_warned;
 static uint64_t g_send_started;
@@ -58,13 +66,123 @@ static bool dest_on(void) {
     return g_dest_on;
 }
 
+static void vehicle_setup(void) {
+    const char *enabled = getenv("MHI2_VEHICLE_DATA");
+    if (!enabled || strcmp(enabled, "1")) return;
+    vehicle_module_def.on_init();
+    g_vehicle_on = true;
+}
+
+static bool vehicle_on(void) {
+    pthread_once(&g_vehicle_once, vehicle_setup);
+    return g_vehicle_on;
+}
+
+static bool vehicle_message(uint16_t id) {
+    return id == 0xA100 || id == 0xA102 ||
+           id == IAP2_MSG_START_LOCATION || id == IAP2_MSG_STOP_LOCATION;
+}
+
+/* The newest unsent status and speed message. Status goes out only when a value
+ * changes, so it is retried; an old speed sentence is worthless and is dropped. */
+#define VEHICLE_FRAME_MAX 256
+typedef struct {
+    size_t len;
+    uint64_t retry_at;
+    uint8_t frame[VEHICLE_FRAME_MAX];
+} vehicle_slot_t;
+static pthread_mutex_t g_vehicle_lock = PTHREAD_MUTEX_INITIALIZER; /* leaf */
+static pthread_cond_t g_vehicle_cond = PTHREAD_COND_INITIALIZER;
+static vehicle_slot_t g_vehicle_status, g_vehicle_speed;
+static uint64_t g_vehicle_session;
+static bool g_vehicle_thread, g_vehicle_stopping;
+
+static void *vehicle_sender(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_vehicle_lock);
+    while (!g_vehicle_stopping) {
+        uint64_t now = now_monotonic_ms();
+        vehicle_slot_t *slot = g_vehicle_status.len && now >= g_vehicle_status.retry_at
+                                   ? &g_vehicle_status
+                                   : g_vehicle_speed.len ? &g_vehicle_speed : NULL;
+        if (!slot) {
+            if (g_vehicle_status.len) { /* only waiting for its retry time */
+                pthread_mutex_unlock(&g_vehicle_lock);
+                usleep(100000);
+                pthread_mutex_lock(&g_vehicle_lock);
+            } else pthread_cond_wait(&g_vehicle_cond, &g_vehicle_lock);
+            continue;
+        }
+        vehicle_slot_t work = *slot;
+        uint64_t session = g_vehicle_session;
+        slot->len = 0;
+        pthread_mutex_unlock(&g_vehicle_lock);
+
+        pthread_mutex_lock(&g_capture_lock);
+        int (*send)(const uint8_t *, size_t) = g_stopping ? NULL : g_send_frame;
+        pthread_mutex_unlock(&g_capture_lock);
+        int result = send ? send(work.frame, work.len) : ECANCELED;
+        uint16_t id = read_be16(work.frame + 4);
+        if (result || id == 0xA101)
+            LOG_INFO(LOG_MODULE, "TT vehicle send 0x%04X result=%d", id, result);
+
+        pthread_mutex_lock(&g_vehicle_lock);
+        if (result && slot == &g_vehicle_status && !slot->len && session == g_vehicle_session) {
+            *slot = work;
+            slot->retry_at = now_monotonic_ms() + 1000;
+        }
+    }
+    pthread_mutex_unlock(&g_vehicle_lock);
+    return NULL;
+}
+
+static hook_result_t vehicle_queue(uint16_t id, const uint8_t *data, size_t len) {
+    if (len > VEHICLE_FRAME_MAX - 6 || !len || !data) return HOOK_ERR_PARAM;
+    hook_result_t rc = HOOK_ERR_INIT;
+    pthread_mutex_lock(&g_vehicle_lock);
+    if (!g_vehicle_thread && !g_vehicle_stopping) {
+        pthread_t thread;
+        pthread_attr_t attr;
+        if (!pthread_attr_init(&attr)) {
+            g_vehicle_thread = !pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) &&
+                               !pthread_create(&thread, &attr, vehicle_sender, NULL);
+            pthread_attr_destroy(&attr);
+        }
+    }
+    if (g_vehicle_thread && !g_vehicle_stopping) {
+        vehicle_slot_t *slot = id == 0xA101 ? &g_vehicle_status : &g_vehicle_speed;
+        slot->frame[0] = slot->frame[1] = 0x40;
+        write_be16(slot->frame + 2, (uint16_t)(len + 6));
+        write_be16(slot->frame + 4, id);
+        memcpy(slot->frame + 6, data, len);
+        slot->len = len + 6;
+        slot->retry_at = 0;
+        pthread_cond_signal(&g_vehicle_cond);
+        rc = HOOK_OK;
+    }
+    pthread_mutex_unlock(&g_vehicle_lock);
+    return rc;
+}
+
+/* Nothing meant for the old session may reach the next one. */
+static void vehicle_discard(bool stop) {
+    pthread_mutex_lock(&g_vehicle_lock);
+    ++g_vehicle_session;
+    g_vehicle_status.len = g_vehicle_speed.len = 0;
+    if (stop) {
+        g_vehicle_stopping = true;
+        pthread_cond_signal(&g_vehicle_cond);
+    }
+    pthread_mutex_unlock(&g_vehicle_lock);
+}
+
 /* Frames, route resets and session changes for the worker, in arrival order. */
 #define QUEUE_MAX 64
 typedef struct queued {
     struct queued *next;
     uint64_t generation;
     const char *reset;   /* set: clear the route state for this reason */
-    uint16_t session;    /* set: session message for destination sharing */
+    uint16_t session;    /* set: session message for destinations and vehicle data */
     size_t len;
     uint8_t data[];
 } queued_t;
@@ -169,9 +287,10 @@ void mhi2_capture_enable_subscription(int (*sender)(const uint8_t *, size_t)) {
     pthread_mutex_unlock(&g_capture_lock);
 }
 
-/* dest_hook.c edits a whole frame; the driver has only written the parameters
+/* The modules edit a whole frame; the driver has only written the parameters
  * so far. Work on a copy, so a failure leaves the driver's bytes alone. */
-static size_t dest_identify(uint8_t *params, size_t len, size_t capacity) {
+static size_t module_identify(const hook_module_def_t *module, uint8_t *params,
+                              size_t len, size_t capacity) {
     if (!params || len > capacity || capacity > UINT16_MAX - 6) return len;
     uint8_t *frame = calloc(1, capacity + 6);
     if (!frame) return len;
@@ -179,16 +298,32 @@ static size_t dest_identify(uint8_t *params, size_t len, size_t capacity) {
     write_be16(frame + 2, (uint16_t)(len + 6));
     write_be16(frame + 4, IAP2_MSG_IDENTIFY);
     memcpy(frame + 6, params, len);
-    size_t next = dest_module_def.on_identify(NULL, frame, len + 6, capacity + 6) - 6;
+    size_t next = module->on_identify(NULL, frame, len + 6, capacity + 6) - 6;
     if (next > len && next <= capacity) {
         memcpy(params, frame + 6, next);
         len = next;
     }
+    free(frame);
+    return len;
+}
+
+static size_t dest_identify(uint8_t *params, size_t len, size_t capacity) {
+    len = module_identify(&dest_module_def, params, len, capacity);
     /* Offered once the vehicle component (20) has the name Maps shows (8). */
     iap2_tlv_t vehicle, name;
-    g_dest_prepared = iap2_find_tlv(params, len, 20, &vehicle) &&
+    g_dest_prepared = params && iap2_find_tlv(params, len, 20, &vehicle) &&
                       iap2_find_tlv(vehicle.value, vehicle.value_len, 8, &name);
-    free(frame);
+    return len;
+}
+
+static size_t vehicle_identify(uint8_t *params, size_t len, size_t capacity) {
+    len = module_identify(&vehicle_module_def, params, len, capacity);
+    /* Status is component 21; wheel speed is parameter 20 of the driver's own
+     * location component (22), from PASCD in the prepared config. */
+    iap2_tlv_t status, location, speed;
+    g_vehicle_prepared = params && (iap2_find_tlv(params, len, 21, &status) ||
+                         (iap2_find_tlv(params, len, 22, &location) &&
+                          iap2_find_tlv(location.value, location.value_len, 20, &speed)));
     return len;
 }
 
@@ -199,12 +334,17 @@ size_t mhi2_capture_identify(uint8_t *params, size_t len, size_t capacity) {
         len = mhi2_subscription_identify(&g_subscription, params, len, capacity);
         LOG_INFO(LOG_MODULE, "TT Identify prepared=%d component=%u rejected=%d",
                  g_subscription.prepared, g_subscription.component, g_subscription.rejected);
-        g_dest_prepared = false;
+        g_dest_prepared = g_vehicle_prepared = false;
+        /* Before destinations: those only add a name to the vehicle component. */
+        if (vehicle_on() && !g_subscription.rejected) {
+            len = vehicle_identify(params, len, capacity);
+            LOG_INFO(LOG_MODULE, "TT Identify vehicle data=%d", g_vehicle_prepared);
+        }
         if (dest_on() && !g_subscription.rejected) {
             len = dest_identify(params, len, capacity);
             LOG_INFO(LOG_MODULE, "TT Identify destination sharing=%d", g_dest_prepared);
         }
-        if (g_subscription.prepared || g_dest_prepared) {
+        if (g_subscription.prepared || g_dest_prepared || g_vehicle_prepared) {
             /* Once per process; the bus must run before the phone answers. */
             g_rgd_seen = g_rgd_seen || g_subscription.prepared;
             pthread_mutex_lock(&g_rgd_lock);
@@ -236,6 +376,7 @@ void mhi2_capture_log_init(void) {
 hook_context_t *hook_framework_get_context(void) { return &g_ctx; }
 bool hook_is_ready(void) { return false; }
 hook_result_t hook_inject_message(uint16_t id, const uint8_t *data, size_t len) {
+    if (id == 0xA101 || id == IAP2_MSG_LOCATION_INFO) return vehicle_queue(id, data, len);
     /* rgd_hook.c's own requests stay off; subscription.c makes those. */
     if (id != IAP2_MSG_DEST_INFO_START && id != IAP2_MSG_DEST_INFO_STOP &&
         id != IAP2_MSG_DEST_INFO_STATUS) return HOOK_ERR_INIT;
@@ -328,6 +469,25 @@ static bool valid_route_frame(const uint8_t *data, size_t len, uint16_t id) {
     }
 }
 
+static void process_vehicle(queued_t *item) {
+    if (item->session) {
+        /* Every session message but these two ends the previous session. The
+         * module needs no "accepted" event: the phone asks for each value. */
+        if (item->session == IAP2_MSG_IDENTIFY_ACCEPTED ||
+            item->session == IAP2_MSG_AUTH_COMPLETE) return;
+        vehicle_module_def.on_state(&g_vehicle_ctx, HOOK_EVENT_IDENTIFY_START, NULL);
+        vehicle_discard(false);
+        return;
+    }
+    iap2_frame_t frame = {0};
+    frame.msgid = read_be16(item->data + 4);
+    frame.frame_len = (uint16_t)item->len;
+    frame.payload = item->data + 6;
+    frame.payload_len = item->len - 6;
+    g_vehicle_ctx.direction = MSG_DIR_INCOMING;
+    vehicle_module_def.on_message(&g_vehicle_ctx, &frame);
+}
+
 /* On the frame worker: dest_hook.c may wait for the driver while it answers. */
 static void process_destination(queued_t *item) {
     if (item->session) {
@@ -367,8 +527,10 @@ static void process_destination(queued_t *item) {
 }
 
 static void process(queued_t *item) {
-    if (item->session || (item->len && read_be16(item->data + 4) == IAP2_MSG_DEST_INFO)) {
-        process_destination(item);
+    uint16_t message = item->len ? read_be16(item->data + 4) : 0;
+    if (item->session || message == IAP2_MSG_DEST_INFO || vehicle_message(message)) {
+        if (vehicle_on() && message != IAP2_MSG_DEST_INFO) process_vehicle(item);
+        if (dest_on() && !vehicle_message(message)) process_destination(item);
         return;
     }
     pthread_mutex_lock(&g_rgd_lock);
@@ -442,10 +604,11 @@ void mhi2_capture_driver_frame(const uint8_t *data, size_t len, int authenticate
     bool rgd = id == IAP2_MSG_ROUTE_GUIDANCE_UPDATE ||
                id == IAP2_MSG_ROUTE_GUIDANCE_MANEUVER ||
                id == IAP2_MSG_ROUTE_GUIDANCE_LANE;
-    bool dest = id == IAP2_MSG_DEST_INFO && dest_on();
+    /* Requests one of the modules answers. */
+    bool request = (id == IAP2_MSG_DEST_INFO && dest_on()) || (vehicle_message(id) && vehicle_on());
     bool reset = id == IAP2_MSG_IDENTIFY_START ||
                  id == IAP2_MSG_IDENTIFY_END || id == IAP2_MSG_AUTH_REQ_CERT || id == 0xAA04;
-    if (!rgd && !dest && !reset && id != IAP2_MSG_IDENTIFY_ACCEPTED &&
+    if (!rgd && !request && !reset && id != IAP2_MSG_IDENTIFY_ACCEPTED &&
         id != IAP2_MSG_AUTH_COMPLETE) return;
 
     pthread_mutex_lock(&g_capture_lock);
@@ -454,17 +617,17 @@ void mhi2_capture_driver_frame(const uint8_t *data, size_t len, int authenticate
         return;
     }
     /* Session state stays in wire order with the synchronous Identify builder. */
-    if (g_send_frame && !rgd && !dest)
+    if (g_send_frame && !rgd && !request)
         mhi2_subscription_observe(&g_subscription, id, authenticated);
     uint64_t generation = g_subscription.generation;
     bool clear = reset && g_rgd_seen;
     /* The phone's answer to an Identify without the offer is not ours. The
      * driver can authenticate first, so its auth bit counts at the start. */
-    bool session = !rgd && !dest && g_send_frame && dest_on() &&
+    bool session = !rgd && !request && g_send_frame && (dest_on() || vehicle_on()) &&
                    (id != IAP2_MSG_IDENTIFY_ACCEPTED || g_dest_prepared);
     bool authed = session && id == IAP2_MSG_IDENTIFY_ACCEPTED && g_subscription.authenticated;
-    if (id == IAP2_MSG_IDENTIFY_END) g_dest_prepared = false;
-    if (rgd || dest) {
+    if (id == IAP2_MSG_IDENTIFY_END) g_dest_prepared = g_vehicle_prepared = false;
+    if (rgd || request) {
         __atomic_store_n(&g_owner_pid, (int)getpid(), __ATOMIC_RELAXED);
         g_rgd_seen = g_rgd_seen || rgd;
     }
@@ -472,7 +635,7 @@ void mhi2_capture_driver_frame(const uint8_t *data, size_t len, int authenticate
 
     if (authed) enqueue(generation, NULL, IAP2_MSG_AUTH_COMPLETE, NULL, 0);
     if (session) enqueue(generation, NULL, id, NULL, 0);
-    if (rgd || dest) enqueue(generation, NULL, 0, data, len);
+    if (rgd || request) enqueue(generation, NULL, 0, data, len);
     else if (clear)
         enqueue(generation, id == IAP2_MSG_IDENTIFY_START ? "new_identify" :
                             id == IAP2_MSG_IDENTIFY_END ? "identify_rejected" :
@@ -503,6 +666,10 @@ void mhi2_capture_shutdown(void) {
     pthread_mutex_unlock(&g_queue_lock);
 
     if (dest_on()) dest_module_def.on_shutdown();
+    if (vehicle_on()) {
+        vehicle_module_def.on_shutdown();
+        vehicle_discard(true);
+    }
 
     /* Waits for a frame the worker is processing; later ones are skipped. */
     pthread_mutex_lock(&g_rgd_lock);

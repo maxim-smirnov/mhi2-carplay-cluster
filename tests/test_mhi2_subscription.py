@@ -32,7 +32,8 @@ class SubscriptionTest(unittest.TestCase):
     def test_state_and_blocked_sender(self):
         self.compile_run('tests/mhi2_subscription_fixture.c', [
             'hook/mhi2/subscription.c', 'hook/routeguidance/rgd_hook.c',
-            'hook/routeguidance/rgd_tlv.c', 'hook/destination/dest_hook.c', 'hook/framework/iap2_protocol.c',
+            'hook/routeguidance/rgd_tlv.c', 'hook/destination/dest_hook.c',
+            'hook/vehicle/vehicle_hook.c', 'hook/framework/iap2_protocol.c',
             'hook/framework/signal_guard.c'])
 
     def test_transport(self):

@@ -100,6 +100,13 @@ int main(void) {
     assert(mhi2_transport_send(request, sizeof(request)) == EINVAL);
     request[5] = 0xDB; /* the phone's message, not ours */
     assert(mhi2_transport_send(request, sizeof(request)) == EINVAL && sends == 2);
+    uint8_t vehicle[11] = {0x40,0x40,0,11,0xA1,1,0,5,0,6,1};
+    expected_frame = vehicle; expected_length = sizeof(vehicle);
+    assert(mhi2_transport_send(vehicle, sizeof(vehicle)) == 0 && sends == 3);
+    vehicle[4] = vehicle[5] = 0xFF; /* 0xFFFF; 0xFFFB is ours */
+    assert(mhi2_transport_send(vehicle, sizeof(vehicle)) == EINVAL);
+    vehicle[5] = 0xFB;
+    assert(mhi2_transport_send(vehicle, sizeof(vehicle)) == 0 && sends == 4);
     expected_frame = stop; expected_length = sizeof(stop);
     reset();
     open_error = ENOENT;

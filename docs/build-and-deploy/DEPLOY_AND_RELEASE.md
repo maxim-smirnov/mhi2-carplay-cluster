@@ -276,6 +276,8 @@ the card; one that is not on the card is removed from the unit:
   `[ident]` section with receive IDs `0x5201,0x5202,0x5204` and send IDs
   `0x5200,0x5203`. `iap2-dest.cfg` does the same for destination sharing
   (receive `0x10DB`, send `0x10DA,0x10DC,0x10DD`), `iap2-rgi-dest.cfg` for both.
+  The `-vehicle` copies add vehicle data (receive `0xA100,0xA102`, send `0xA101`) and
+  `PASCD` in the `[location]` sentence list, alone or with the other two.
   If the stock file already has `[ident]`, it writes none and all requests stay
   off;
 - `/mnt/app/root/hooks/maneuver_render` and `flag_atlas.rgba`;
@@ -307,6 +309,8 @@ start):
 | `/mnt/app/carplay_tt_rgi` | also request route guidance: `MHI2_RGI_SUBSCRIBE=1`, `MHI2_IAP2_DEVICE=/dev/ipod0` and `config=` pointed at `iap2-rgi.cfg` |
 | `/mnt/app/carplay_tt_norgi` | while requesting, send stop on the next timer tick; remove it to request again |
 | `/mnt/app/carplay_tt_dest` | offer "Share with Audi" in Apple Maps, see below: `MHI2_DEST_SHARE=1` and `config=` pointed at `iap2-dest.cfg`, or `iap2-rgi-dest.cfg` together with `carplay_tt_rgi` |
+| `/mnt/app/carplay_tt_vehicle` | also send vehicle data to the phone, see below: `MHI2_VEHICLE_DATA=1` and `config=` pointed at the matching `iap2-*vehicle.cfg` |
+| `/mnt/app/carplay_tt_diesel` | with `carplay_tt_vehicle`: tell the phone the car is a diesel; without it, petrol |
 | `/mnt/app/carplay_tt_keys` | console key shortcuts while CarPlay is connected, see below; works at once |
 
 With `carplay_tt_keys`, a short press of NAV opens CarPlay Maps, MEDIA opens Now
@@ -322,6 +326,12 @@ What a shared place does depends on the coding:
   confirmation popup asks before navigation starts;
 - without it that popup does not exist. The Audi map opens at the place instead;
   press the knob for "Destination details" and "Start route guidance".
+
+With `carplay_tt_vehicle`, the phone gets the wheel speed about once a second, and the
+range, outside temperature and low-fuel warning when they change
+([how it works](../connect-and-usb/VEHICLE_DATA_TO_PHONE.md)). Each goes out only after
+the phone asks for it. Audi's own low-fuel popup still appears during CarPlay guidance:
+the filter for it covers the MMI popup manager, not the one in the TT's cockpit.
 
 Requests are off by default; passive capture comes first on the car. The CarLife
 config is never changed. Requests go through `/dev/ipod0`, `mm-ipod`'s default node

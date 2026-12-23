@@ -20,6 +20,7 @@ class DestinationTest(unittest.TestCase):
             executable = str(Path(tmp) / 'fixture')
             sources = ['tests/mhi2_destination_fixture.c', 'hook/mhi2/capture.c',
                        'hook/mhi2/subscription.c', 'hook/destination/dest_hook.c',
+                       'hook/vehicle/vehicle_hook.c',
                        'hook/routeguidance/rgd_hook.c', 'hook/routeguidance/rgd_tlv.c',
                        'hook/framework/iap2_protocol.c', 'hook/framework/bus.c',
                        'hook/framework/signal_guard.c']

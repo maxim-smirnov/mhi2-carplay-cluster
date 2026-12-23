@@ -34,7 +34,7 @@ class CaptureTest(unittest.TestCase):
             executable = str(Path(tmp) / 'capture')
             sources = ['tests/mhi2_capture_fixture.c', 'hook/mhi2/capture.c', 'hook/mhi2/subscription.c',
                        'hook/routeguidance/rgd_hook.c', 'hook/routeguidance/rgd_tlv.c',
-                       'hook/destination/dest_hook.c',
+                       'hook/destination/dest_hook.c', 'hook/vehicle/vehicle_hook.c',
                        'hook/framework/iap2_protocol.c', 'hook/framework/bus.c',
                        'hook/framework/signal_guard.c']
             subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu99', '-O1', '-g',

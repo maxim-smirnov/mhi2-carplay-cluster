@@ -29,7 +29,7 @@ HOOKS=$APP/root/hooks
 ETC=/mnt/system/etc
 DMDT=$APP/eso/bin/apps/dmdt
 CARD=${D%/mod}
-KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk carplay_tt_keys carplay_tt_dest"
+KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk carplay_tt_keys carplay_tt_dest carplay_tt_vehicle carplay_tt_diesel"
 echo "custom.sh: CarPlay (MHI2 TT) tools"
 
 # ---- 1. markers ----
@@ -101,7 +101,7 @@ if can_write "$CARD"; then
     run dmdt_ts.txt dmdt ts 0 "$OUT/screen0"
     mkdir -p "$OUT/config"
     for f in "$ETC"/mm/iap2*.cfg "$ETC"/usblauncher_otg.lua "$ETC"/eso/production/*.json \
-             "$HOOKS"/iap2-rgi.cfg "$HOOKS"/iap2-dest.cfg "$HOOKS"/iap2-rgi-dest.cfg; do
+             "$HOOKS"/iap2-*.cfg; do
         [ -f "$f" ] && cp "$f" "$OUT/config/" 2>/dev/null
     done
     for f in "$SRC"/carplay_* "$SRC"/maneuver_render.log* "$SRC"/iap2.log*; do
