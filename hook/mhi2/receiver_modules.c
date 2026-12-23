@@ -18,8 +18,9 @@ hook_result_t bus_init(void) { return HOOK_OK; }
 void bus_shutdown(void) {}
 
 /* The build renames the full list in audio_codec.c. On a cable the TT's receiver takes 48 kHz
- * stereo for music and 16 kHz for voice, in both directions, so nothing else is offered here:
- * another rate would have to go through its audio driver untested. */
+ * stereo for music and 16 kHz for voice, so nothing else is offered here. Voice has to be 16 kHz:
+ * CAudioInputThread reads the microphone at 48 kHz and keeps every third sample, whatever the
+ * stream asked for. */
 uint64_t cp_audio_codec_formats_all(void);
 uint64_t cp_audio_codec_formats(void) {
     return cp_audio_codec_formats_all() & (CP_AUDIO_AAC_48K | CP_AUDIO_OPUS_16K);

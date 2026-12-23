@@ -386,7 +386,7 @@ messages.
 
 ### Audi TT: wireless CarPlay
 
-Wireless CarPlay on the TT has its picture, controls and music. The iPhone finds the car
+Wireless CarPlay on the TT has its picture, controls and sound. The iPhone finds the car
 over Bluetooth as a CarPlay car, the daemon identifies it, answers the authentication challenge with
 the unit's own chip (`/dev/i2c8`) and hands over the hotspot name, password and channel. The iPhone
 then connects over the hotspot to a second copy of the unit's own CarPlay receiver, `dio_manager`.
@@ -401,7 +401,12 @@ it again.
 Music comes as AAC, which nothing on the TT can decode, so the library brings FAAD2 for it. It feeds
 the receiver's own buffer ([audio_stream.c](../../hook/wireless/audio_stream.c)), and the unit plays
 it on the same output as over the cable. The iPhone is offered what the receiver takes there: 48 kHz
-stereo for music and 16 kHz for Siri and calls. Voice has not been tested over Wi-Fi yet.
+stereo for music and 16 kHz for voice.
+
+Voice comes as Opus and plays on the unit's own outputs: `ANN4` for Siri, `TEL2` for calls and
+`ANN3` for navigation prompts, which play over the music. Siri and calls send the car's microphone
+(`MIC2`) back. The receiver always reads it at 48 kHz and keeps every third sample, so 16 kHz is the
+only voice rate that works.
 
 The cable has priority: plugging in an iPhone stops the wireless receiver until the cable is out.
 
