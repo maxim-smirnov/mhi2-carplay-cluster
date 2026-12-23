@@ -1,6 +1,14 @@
 --- a/com/luka/carplay/connectivity/CarPlaySettingsUi.java
 +++ b/com/luka/carplay/connectivity/CarPlaySettingsUi.java
-@@ -145,7 +145,7 @@
+@@ -25,6 +25,7 @@
+ import com.luka.carplay.core.AltScreenModule;
+ import com.luka.carplay.core.CarPlayApp;
+ import com.luka.carplay.framework.Log;
++import com.luka.carplay.tt.TtSettings;
+ import com.luka.carplay.input.ConsoleKeyCarPlay;
+ import com.luka.carplay.input.CursorPad;
+ import com.luka.carplay.rgd.RouteGuidance;
+@@ -145,7 +146,7 @@
  
      public static final int ALTSCREEN_OFF = 0;
      public static final int ALTSCREEN_ON = 1;
@@ -9,7 +17,7 @@
  
      public static final int ALT_URL_MAP_WHEN_RGI = 0;
      public static final int ALT_URL_CARDS_ALWAYS = 1;
-@@ -190,7 +190,7 @@
+@@ -190,7 +191,7 @@
      public static final int DEST_SHARING_STAY_CARPLAY = 1;
      public static final int DEST_SHARING_DEFAULT = DEST_SHARING_AUDI_NAV;
  
@@ -18,17 +26,29 @@
      public static final int USB_CARPLAY_DEFAULT      = 1;
      public static final int WIFI_INTERNET_DEFAULT    = 0;
  
-@@ -790,8 +790,7 @@
+@@ -578,7 +579,7 @@
+     private static volatile int currentCursorSpeed     = CURSOR_SPEED_DEFAULT;
+     private static volatile int currentKeyHold         = KEY_HOLD_DEFAULT;
+     /* Replaced as a whole on every change, so readers never see a half-written set. */
+-    private static volatile int[] currentKeyActions    = defaultKeyActions(true, false);
++    private static volatile int[] currentKeyActions    = defaultKeyActions(true, true);
+ 
+     private CarPlaySettingsUi() {}
+ 
+@@ -790,6 +791,12 @@
  
      /** The action of a console key (ConsoleKeyCarPlay.KEY_* -> ACTION_*). */
      public static int keyAction(int key) {
--        int[] actions = currentKeyActions;
--        return ConsoleKeyCarPlay.validKey(key) ? actions[key] : ConsoleKeyCarPlay.ACTION_OFF;
-+        return com.luka.carplay.tt.TtKeys.action(key);
++        /* TT: behind the CarPlay keys switch, read on every press. */
++        return TtSettings.isOn(TtSettings.KEYS) ? chosenKeyAction(key) : ConsoleKeyCarPlay.ACTION_OFF;
++    }
++
++    /** What the settings page shows for the key, also while the switch is off. */
++    public static int chosenKeyAction(int key) {
+         int[] actions = currentKeyActions;
+         return ConsoleKeyCarPlay.validKey(key) ? actions[key] : ConsoleKeyCarPlay.ACTION_OFF;
      }
- 
-     /** True when holding a mapped key does its car function instead of the CarPlay action. */
-@@ -815,7 +814,7 @@
+@@ -815,7 +822,7 @@
  
      /** True when the MMI touchpad should drive the cursor; false = DPAD focus movement. */
      public static boolean isTouchpadCursorMode() {
@@ -37,7 +57,7 @@
      }
  
      /** Selected cursor speed index (0=Very Slow, 1=Slow, 2=Normal, 3=Fast). */
-@@ -877,9 +876,7 @@
+@@ -877,9 +884,7 @@
      public static void boot(IFrameworkAccess framework) {
          try {
              fw = framework;
@@ -48,7 +68,7 @@
              try {
                  FlushValuesDict.register(NAMESPACE, KEY_UPMIX);
                  FlushValuesDict.register(NAMESPACE, KEY_SPATIAL);
-@@ -907,18 +904,6 @@
+@@ -907,18 +912,6 @@
              } catch (Throwable t) {
                  Log.w(TAG, "flush key not registered: " + t);
              }
@@ -67,7 +87,16 @@
              currentLevel = read();
              currentSpatial = readSpatial();
              currentAltScreen = readBounded(KEY_ALTSCREEN, ALTSCREEN_DEFAULT, 0, 1);
-@@ -970,12 +955,6 @@
+@@ -938,7 +931,7 @@
+             currentCursorSpeed = readBounded(KEY_CURSOR_SPEED, CURSOR_SPEED_DEFAULT,
+                 CURSOR_SPEED_VERY_SLOW, CURSOR_SPEED_FAST);
+             int[] keyActions = defaultKeyActions(readBounded(KEY_CONSOLE_KEYS, 1, 0, 1) != 0,
+-                readBounded(KEY_RADIO_KEY, 0, 0, 1) != 0);
++                readBounded(KEY_RADIO_KEY, 1, 0, 1) != 0);
+             for (int k = 0; k < keyActions.length; k++) {
+                 keyActions[k] = keyActionFromStored(
+                     readBounded(KEY_KEY_ACTION_BASE + k, 0, 0, ConsoleKeyCarPlay.ACTION_COUNT), keyActions[k]);
+@@ -970,12 +963,6 @@
              try {
                  if (CarPlayApp.isActive()) ConsoleKeyCarPlay.install(fw);
              } catch (Throwable t) { Log.w(TAG, "console keys boot sync: " + t); }

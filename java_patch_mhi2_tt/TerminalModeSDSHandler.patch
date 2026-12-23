@@ -1,0 +1,48 @@
+--- a/de/audi/app/sdsmanager/apps/terminalmode/TerminalModeSDSHandler.java
++++ b/de/audi/app/sdsmanager/apps/terminalmode/TerminalModeSDSHandler.java
+@@ -10,6 +10,7 @@
+ import com.luka.carplay.connectivity.CarPlaySettingsUi;
+ import com.luka.carplay.core.CarPlayApp;
+ import com.luka.carplay.framework.Log;
++import com.luka.carplay.tt.TtSettings;
+ import de.audi.app.sdsmanager.common.Logger;
+ import de.audi.atip.base.IFrameworkAccess;
+ import de.audi.atip.interapp.combi.bap.audio.CombiBAPServiceSDS;
+@@ -83,7 +84,7 @@
+             boolean wantCombi;
+             boolean notify = false;
+             synchronized (this) {
+-                wantCombi = this.carPlayActive && this.terminalModeSpeechActive;
++                wantCombi = isCarPlayActive() && this.terminalModeSpeechActive;
+                 if (wantCombi != this.combiSdsActive) {
+                     this.combiSdsActive = wantCombi;
+                     notify = true;
+@@ -96,8 +97,9 @@
+         }
+     }
+ 
++    /** Read on every key press, so the switch works without a restart. */
+     public boolean isCarPlayActive() {
+-        return this.carPlayActive;
++        return this.carPlayActive && TtSettings.isOn(TtSettings.SIRI);
+     }
+ 
+     public static boolean isCombiSdsActive() {
+@@ -122,7 +124,7 @@
+         if (handler instanceof TerminalModeSDSHandler) {
+             return ((TerminalModeSDSHandler)handler).isCarPlayActive();
+         }
+-        return CarPlayApp.isActive();
++        return false;
+     }
+ 
+     /** Prevent SDSHMIListener.resetTempCombiState() (tempCombiTimer expiry or disabler
+@@ -156,7 +158,7 @@
+      *  (SDSHMIListener.handlePTTShort only forwards to TerminalMode when this is true).
+      *  BAP Combi SDS state (14/6) still tracks actual terminalModeSpeechActive only. */
+     public boolean isTerminalModeSpeechActive() {
+-        return this.terminalModeDeviceActive && (this.terminalModeSpeechActive || this.carPlayActive);
++        return this.terminalModeDeviceActive && (this.terminalModeSpeechActive || isCarPlayActive());
+     }
+ 
+     private static void updateCombiSDSState(boolean active) {

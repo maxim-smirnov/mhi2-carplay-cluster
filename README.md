@@ -38,12 +38,26 @@ The TT has an older MMI than the MHI2Q cars (Tegra 3, firmware MU1339), and the 
 | **Route guidance** | The next turn from a CarPlay navigation app, drawn in Audi's own maneuver tile |
 | **Share with Audi** | Send a place from Apple Maps to Audi navigation |
 | **Car data to iPhone** | Wheel speed, range, outside temperature and fuel warning; petrol or diesel |
-| **CarPlay keys** | `NAV` opens Maps, `MEDIA` Now Playing and `TEL` Phone. Hold the key for its Audi function |
+| **CarPlay keys** | `NAV` opens Maps, `MEDIA` Now Playing and `TEL` Phone. Each key, also `MENU` and `RADIO`, can open another screen. Hold a key for its Audi function |
 | **Touchpad cursor** | Slide a finger to move a cursor over CarPlay, press the knob to tap, drag with two fingers |
 | **Album art** | The cover of the CarPlay song on the media tab. Needs cover art coded in the MMI |
 | **CarPlay calls** | Caller, accept, hang up, hold, swap and mute, with signal, carrier and iPhone battery, in the Virtual Cockpit. No recents or favorites there |
+| **Siri key** | A short press of the voice key on the wheel opens Siri instead of the Audi voice control. A second press ends it |
 
-All seven are off after the install. Switch them in **Telephone → Options → Connection manager → Options → CarPlay settings**. The keys work at once, the others after you reconnect the iPhone.
+All eight are off after the install. Switch them in **Telephone → Options → Connection manager → Options → CarPlay settings**. The CarPlay keys and the Siri key work at once, the others after you reconnect the iPhone.
+
+The same page has options for them, which work at once and are greyed out while their feature is off:
+
+| Option | Choices |
+|---|---|
+| **Turn preview** | Always next turn, Follow road when far or Hidden when far |
+| **Preview timing** | Early, Medium or Late, for the last two previews |
+| **Shared place** | Open Audi navigation or stay in CarPlay |
+| **MENU, NAV, MEDIA, TEL, RADIO key** | Off, CarPlay Home, Maps, Now Playing or Phone |
+| **Hold key for Audi function** | On or off |
+| **Cursor speed** | Very slow, Slow, Normal or Fast |
+
+A few small changes have no switch: with CarPlay connected, the MMI no longer shows its "Your iPhone is in Apple CarPlay mode" page or asks for a Bluetooth phonebook password, and CarPlay keeps the screen when the parking sensor panel opens.
 
 Wireless CarPlay, the CarPlay map in the cluster, UpMix and sound profiles, and app presets are not part of the TT build.
 

@@ -43,8 +43,8 @@ input requires the overlay to be ready. [Cursor renderer](../../hook/touch_curso
 ## Audi TT
 
 On the Audi TT the cursor is the **Touchpad cursor** switch in **CarPlay settings**, off
-by default. The gestures are the same, except that pinch is not available and there is no
-speed setting. It takes effect when the iPhone is connected again.
+by default. The gestures are the same, except that pinch is not available. The switch takes
+effect when the iPhone is connected again, **Cursor speed** at once.
 
 The TT has no QNX Screen, so the ring is drawn differently. `touch_cursor` is a small
 OpenKODE program that owns window 97 and draws the ring once at rest and once pressed.

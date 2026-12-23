@@ -1,5 +1,7 @@
 package com.luka.carplay.tt;
 
+import com.luka.carplay.connectivity.CarPlaySettingsUi;
+import com.luka.carplay.input.ConsoleKeyCarPlay;
 import de.audi.atip.base.IFrameworkAccess;
 import de.audi.atip.hmi.HMIService;
 import de.audi.atip.hmi.event.EventDispatcher;
@@ -23,9 +25,80 @@ import java.lang.reflect.*;
 
 /* The TT settings page on the TT's own stock screen and options drawer, without graphics. */
 public final class TtSettingsTest {
-    static final String[] NAMES = {TtSettings.RGI, TtSettings.DEST, TtSettings.VEHICLE,
-        TtSettings.DIESEL, TtSettings.KEYS, TtSettings.CURSOR,
-        TtSettings.COVER, TtSettings.CALLS};
+    /* The switch of each row, null for an option. */
+    static final String[] NAMES = {TtSettings.RGI, null, null, TtSettings.DEST, null, TtSettings.VEHICLE,
+        TtSettings.DIESEL, TtSettings.KEYS, null, null, null, null, null, null, TtSettings.CURSOR, null,
+        TtSettings.COVER, TtSettings.CALLS, TtSettings.SIRI};
+    static final int PREVIEW = 1, TIMING = 2, SHARED = 4, ENGINE = 6, KEYS = 7, MENU = 8, NAV = 9, MEDIA = 10,
+        TEL = 11, RADIO = 12, HOLD = 13, CURSOR = 14, SPEED = 15;
+    static final int[] CHOICES = {0, 3, 3, 0, 2, 0, 2, 0, 5, 5, 5, 5, 5, 0, 0, 4, 0, 0, 0};
+    static final int[] FIRST = {0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 3, 4, 0, 1, 0, 2, 0, 0, 0};
+
+    static ChoiceModel[] models;
+    static MenuController menu;
+
+    static MenuItemController item(int row) { return (MenuItemController) menu.getChildren().get(row); }
+
+    static void pick(int row, int value) {
+        models[row].itemSelected(value, 0);
+        check(models[row].getValue() == value, "row " + row + " shows " + models[row].getValue());
+    }
+
+    static void enabled(boolean on, int... rows) {
+        for (int row : rows) check(item(row).isEnabled() == on, "row " + row + " enabled " + !on);
+    }
+
+    static void options() {
+        enabled(false, PREVIEW, TIMING);
+        pick(0, 1);
+        enabled(true, PREVIEW);
+        enabled(false, TIMING);
+        pick(PREVIEW, 1);
+        check(CarPlaySettingsUi.isRgiFarStraight(), "follow road");
+        enabled(true, TIMING);
+        pick(PREVIEW, 2);
+        check(CarPlaySettingsUi.isRgiFarHidden(), "hidden");
+        pick(TIMING, 2);
+        check(CarPlaySettingsUi.getRgiFarTiming() == CarPlaySettingsUi.RGI_FAR_TIMING_LATE, "late");
+        pick(PREVIEW, 0);
+        enabled(false, TIMING);
+
+        enabled(false, SHARED);
+        pick(3, 1);
+        enabled(true, SHARED);
+        pick(SHARED, 1);
+        check(CarPlaySettingsUi.getDestSharingMode() == CarPlaySettingsUi.DEST_SHARING_STAY_CARPLAY, "stay");
+
+        enabled(false, MENU, NAV, MEDIA, TEL, RADIO, HOLD);
+        pick(KEYS, 1);
+        enabled(true, MENU, NAV, MEDIA, TEL, RADIO, HOLD);
+        int[] keys = {ConsoleKeyCarPlay.KEY_MENU, ConsoleKeyCarPlay.KEY_NAV, ConsoleKeyCarPlay.KEY_MEDIA,
+            ConsoleKeyCarPlay.KEY_TEL, ConsoleKeyCarPlay.KEY_RADIO};
+        int[] actions = {ConsoleKeyCarPlay.ACTION_OFF, ConsoleKeyCarPlay.ACTION_HOME, ConsoleKeyCarPlay.ACTION_MAPS,
+            ConsoleKeyCarPlay.ACTION_NOWPLAYING, ConsoleKeyCarPlay.ACTION_PHONE};
+        for (int k = 0; k < keys.length; k++) {
+            for (int a = 0; a < actions.length; a++) {
+                pick(MENU + k, a);
+                check(CarPlaySettingsUi.keyAction(keys[k]) == actions[a], "key " + k + " action " + a);
+            }
+        }
+        pick(HOLD, 0);
+        check(!CarPlaySettingsUi.isKeyHoldStock(), "hold off");
+        pick(HOLD, 1);
+
+        enabled(false, SPEED);
+        pick(CURSOR, 1);
+        enabled(true, SPEED);
+        double before = CarPlaySettingsUi.cursorGain();
+        pick(SPEED, 3);
+        check(CarPlaySettingsUi.cursorGain() > before, "faster");
+        pick(0, 0);
+        pick(3, 0);
+        pick(KEYS, 0);
+        pick(CURSOR, 0);
+        enabled(false, PREVIEW, TIMING, SHARED, MENU, NAV, MEDIA, TEL, RADIO, HOLD, SPEED);
+        check(models[RADIO].getValue() == 4, "a choice is kept while the feature is off");
+    }
 
     static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
 
@@ -94,6 +167,17 @@ public final class TtSettingsTest {
         throw new AssertionError("no menu");
     }
 
+    /* Every text once, and a hint has to fit two lines. */
+    static void texts(AbstractScreenFactory factory) {
+        int n = 1;
+        for (int i = 0; i < NAMES.length; i++) {
+            check(factory.getText(TtSettingsUi.TEXT_TITLE + 2 * i + 2).length() <= 90, "hint " + i);
+            n += 2 + CHOICES[i];
+        }
+        for (int i = 0; i < n; i++) check(TtSettingsUi.text(TtSettingsUi.TEXT_TITLE + i).length() > 0, "text " + i);
+        check(TtSettingsUi.text(TtSettingsUi.TEXT_TITLE + n) == null, "number of texts");
+    }
+
     public static void main(String[] args) throws Exception {
         File dir = File.createTempFile("tt-settings", null);
         check(dir.delete(), "dir");
@@ -103,33 +187,35 @@ public final class TtSettingsTest {
         ConnectivityModelBank bank = TtSettingsUi.newBank();
         int stock = ((int[]) get(AbstractModelBank.class, new ConnectivityModelBank(), "modelIDs")).length;
         check(((int[]) get(AbstractModelBank.class, bank, "modelIDs")).length == stock + NAMES.length, "model ids");
-        ChoiceModel[] models = new ChoiceModel[NAMES.length];
+        models = new ChoiceModel[NAMES.length];
         for (int i = 0; i < NAMES.length; i++) {
             call(bank, "createModel", new Class[]{int.class}, 600 + i);
             models[i] = (ChoiceModel) ((Object[]) get(AbstractModelBank.class, bank, "models"))[600 + i];
-            check(models[i].getID() == TtSettingsUi.MODEL_ROW + i && models[i].getValue() == 0, NAMES[i] + " not off");
+            check(models[i].getID() == TtSettingsUi.MODEL_ROW + i && models[i].getValue() == FIRST[i], "row " + i + " starts with " + models[i].getValue());
         }
 
         AbstractScreenFactory factory = TtSettingsUi.newFactory(fw);
-        MenuController menu = page(factory, true);
+        menu = page(factory, true);
         for (int i = 0; i < menu.getChildren().size(); i++)
             check(!(menu.getChildren().get(i) instanceof MultiLineMenuItemController), "stock text still on the page");
         for (int i = 0; i < NAMES.length; i++)
-            check(((MenuItemController) menu.getChildren().get(i)).isEnabled() == (i != 3), "enabled " + i);
+            check(item(i).isEnabled() == (NAMES[i] != null && i != ENGINE), "enabled " + i);
+        options();
         for (int i = 0; i < NAMES.length; i++) {
-            MenuItemController item = (MenuItemController) menu.getChildren().get(i);
-            check(item.getType() == (i == 3 ? MenuItemController.TYPE_COMBO_BOX : MenuItemController.TYPE_CHECKBOX), "type " + i);
-            check(factory.getText(item.getLabelId()).length() > 0, "label " + i);
+            check(item(i).getType() == (CHOICES[i] > 0 ? MenuItemController.TYPE_COMBO_BOX
+                : MenuItemController.TYPE_CHECKBOX), "type " + i);
+            check(factory.getText(item(i).getLabelId()).length() > 0, "label " + i);
+            if (NAMES[i] == null) continue;
 
-            models[i].itemSelected(1, 0);
-            check(models[i].getValue() == 1 && TtSettings.isOn(NAMES[i]), NAMES[i] + " not switched on");
+            pick(i, 1);
             check(new File(dir, "carplay_tt/" + NAMES[i]).isFile(), NAMES[i] + " file");
-            for (int k = i + 1; k < NAMES.length; k++) check(!TtSettings.isOn(NAMES[k]), NAMES[k] + " switched too");
+            for (int k = i + 1; k < NAMES.length; k++)
+                check(NAMES[k] == null || !TtSettings.isOn(NAMES[k]), NAMES[k] + " switched too");
         }
-        MenuItemController diesel = (MenuItemController) menu.getChildren().get(3);
-        check(diesel.isEnabled(), "engine must follow car data");
-        models[2].itemSelected(0, 0);
-        check(!diesel.isEnabled() && !TtSettings.isOn(NAMES[2]) && models[2].getValue() == 0, "car data off");
+        enabled(true, ENGINE);
+        pick(5, 0);
+        enabled(false, ENGINE);
+        texts(factory);
 
         // Switched by the tools card: the next opening shows it.
         TtSettings.set(NAMES[0], false);
@@ -142,10 +228,11 @@ public final class TtSettingsTest {
         check(models[0].getValue() == 0, "a failed write shows as on");
 
         // Fails after the stock text is gone from the page: a fresh stock page opens instead.
-        String[] switches = (String[]) get(TtSettingsUi.class, null, "SWITCHES");
-        switches[1] = null;
+        Object[] table = (Object[]) get(TtSettingsUi.class, null, "TABLE");
+        Object kept = table[1];
+        table[1] = null;
         menu = page(factory, false);
-        switches[1] = NAMES[1];
+        table[1] = kept;
         int stockRows = 0;
         for (int i = 0; i < menu.getChildren().size(); i++) {
             check(!(menu.getChildren().get(i) instanceof MenuItemController), "a row of ours is left");
@@ -168,7 +255,7 @@ public final class TtSettingsTest {
             }
         }
         check(found, "no options entry");
-        for (int i = 0; i < NAMES.length; i++) new File(dir, "carplay_tt/" + NAMES[i]).delete();
+        for (int i = 0; i < NAMES.length; i++) if (NAMES[i] != null) new File(dir, "carplay_tt/" + NAMES[i]).delete();
         new File(dir, "carplay_tt").delete();
         dir.delete();
         System.out.println("TT settings page PASS");

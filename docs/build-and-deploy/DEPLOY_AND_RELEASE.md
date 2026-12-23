@@ -314,8 +314,9 @@ install keeps them, an uninstall removes them:
 | Touchpad cursor | `carplay_tt_cursor` | the touchpad moves a cursor over CarPlay, see below: starts `touch_cursor` |
 | Album art | `carplay_tt_cover` | the cover of the CarPlay song on the media tab, if cover art is coded: `MHI2_COVER_ART=1` and `MHI2_IAP2_DEVICE=/dev/ipod0` ([how it works](../altscreen-and-video/COVER_ART_PIPELINE.md#audi-tt)) |
 | CarPlay calls | `carplay_tt_calls` | CarPlay calls in the Virtual Cockpit: `MHI2_CALLS=1` and `MHI2_IAP2_DEVICE=/dev/ipod0` ([how it works](../cluster-and-rgi/CARPLAY_TELEPHONY.md#audi-tt)) |
+| Siri key | `carplay_tt_siri` | a short press of the voice key opens Siri while CarPlay is connected; works at once ([how it works](../connect-and-usb/VEHICLE_DATA_TO_PHONE.md#audi-tt-siri-key)) |
 
-All but the CarPlay keys apply from the next phone plug on. The marker files for testing stay in
+All but the CarPlay keys and the Siri key apply from the next phone plug on. The marker files for testing stay in
 `/mnt/app` and have no row. They are read from the next phone plug on too
 (`carplay_tt_nokdk` at HMI start):
 
@@ -331,7 +332,13 @@ The tools card switches both kinds by name.
 With `carplay_tt_keys`, a short press of NAV opens CarPlay Maps, MEDIA opens Now
 Playing and TEL opens Phone. Hold the key for its Audi function: 0.6 s for MEDIA,
 about 1.1 s for NAV and TEL, whose press the HMI delays by 0.5 s because they also
-start the service key combinations. RADIO, MENU and BACK stay stock.
+start the service key combinations. RADIO and MENU stay stock until you choose a screen for them;
+BACK always does.
+
+The page also has options for these features: turn preview and its timing, what to show
+after a shared place, a screen for each key, the hold rule and the cursor speed. They work at once.
+They are values in the HMI's own storage (namespace 1009), as on the MHI2Q, not files, so the tools
+card does not show them and an uninstall leaves them there, unused.
 
 With `carplay_tt_cursor`, sliding a finger on the touchpad moves a ring over CarPlay and
 pressing the knob taps under it. Two fingers drag, turning the knob hides the ring.
@@ -345,7 +352,8 @@ What a shared place does depends on the coding:
 
 - with the emergency call module (car functions 50 and 51), Audi's own
   confirmation popup asks before navigation starts;
-- without it that popup does not exist. The Audi map opens at the place instead;
+- without it that popup does not exist. The Audi map opens at the place instead,
+  or waits there with "Stay in CarPlay";
   press the knob for "Destination details" and "Start route guidance".
 
 With `carplay_tt_vehicle`, the phone gets the wheel speed about once a second, and the

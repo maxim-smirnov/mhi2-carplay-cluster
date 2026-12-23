@@ -1,7 +1,7 @@
 /*
  * TtSettingsUi - CarPlay settings on the TT: Connection manager -> Options -> "CarPlay settings". It takes the
  * place of the stock "About CarPlay" entry (drawer 2500001) and page (screen 2500140), as in
- * CarPlaySettingsUi, with only the switches the TT build has.
+ * CarPlaySettingsUi, with the switches the TT build has and luka's options for them.
  *
  * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
  */
@@ -9,6 +9,7 @@ package com.luka.carplay.tt;
 
 import com.luka.carplay.connectivity.CarPlaySettingsUi;
 import com.luka.carplay.framework.Log;
+import com.luka.carplay.input.ConsoleKeyCarPlay;
 import com.luka.carplay.input.CursorPad;
 import de.audi.atip.base.IFrameworkAccess;
 import de.audi.atip.hmi.IDrawerContextConnectivity;
@@ -44,41 +45,148 @@ public final class TtSettingsUi {
 
     /* Ids of module 25 above everything the stock module and CarPlaySettingsUi use. */
     public static final int TEXT_TITLE = 2501600;
-    private static final int TEXT_ROW = TEXT_TITLE + 1;            // label, hint of each row
-    private static final int TEXT_CHOICE = TEXT_TITLE + 21;        // petrol, diesel
+    private static final int TEXT_ROW = TEXT_TITLE + 1;            // label, hint of each row, then the choices
     public static final int MODEL_ROW = 2500600;
     private static final int INDEX_ROW = MODEL_ROW - 2500000;
     private static final int INTERNAL_ID_ROW = 2509960;
 
-    private static final String[] SWITCHES = {
-        TtSettings.RGI, TtSettings.DEST, TtSettings.VEHICLE, TtSettings.DIESEL, TtSettings.KEYS,
-        TtSettings.CURSOR, TtSettings.COVER, TtSettings.CALLS
-    };
-    public static final int ROWS = SWITCHES.length;
-    private static final int ROW_VEHICLE = 2;
-    private static final int ROW_DIESEL = 3;
-    private static final int ROW_CURSOR = 5;
+    /** One row: a switch (a file of TtSettings) or an option, which CarPlaySettingsUi stores. */
+    private static class Row {
+        final String file, label, hint;
+        final String[] choices;     // null: a checkbox
+        int textChoice;
 
-    private static final String[] TEXTS = new String[TEXT_CHOICE + 2 - TEXT_TITLE];
-    static {
-        String[] rows = {
-            "Route guidance", "Apple Maps turns in the cockpit. Reconnect the iPhone to apply.",
-            "Share with Audi", "Send places from Apple Maps to Audi navigation. Reconnect the iPhone to apply.",
-            "Car data to iPhone", "Speed, range, temperature, fuel warning. Reconnect the iPhone to apply.",
-            "Engine", "Sent to the iPhone with the car data. Reconnect the iPhone to apply.",
-            "CarPlay keys", "NAV, MEDIA and TEL open CarPlay. Hold a key for its Audi function.",
-            "Touchpad cursor", "Move a cursor with the touchpad, press the knob to tap. Reconnect the iPhone to apply.",
-            "Album art", "Song cover on the media tab. Reconnect the iPhone to apply.",
-            "CarPlay calls", "Calls in the Virtual Cockpit. Reconnect the iPhone to apply."
+        Row(String file, String label, String hint, String[] choices) {
+            this.file = file;
+            this.label = label;
+            this.hint = hint;
+            this.choices = choices;
+        }
+
+        int get() { return TtSettings.isOn(file) ? 1 : 0; }
+
+        void set(int value) {
+            boolean wanted = value != 0;
+            boolean now = TtSettings.set(file, wanted);
+            Log.i(TAG, file + (now ? " on" : " off") + (now != wanted ? " (could not be saved)" : ""));
+        }
+
+        boolean enabled() { return true; }
+    }
+
+    /** What a console key opens. "Media App" is missing: the MHI2Q hook fills in its URL. */
+    private static final class KeyRow extends Row {
+        private static final String[] LABELS = {"Off", "CarPlay Home", "Maps", "Now Playing", "Phone"};
+        private static final int[] ACTIONS = {
+            ConsoleKeyCarPlay.ACTION_OFF, ConsoleKeyCarPlay.ACTION_HOME, ConsoleKeyCarPlay.ACTION_MAPS,
+            ConsoleKeyCarPlay.ACTION_NOWPLAYING, ConsoleKeyCarPlay.ACTION_PHONE
         };
+        private final int key;
+
+        KeyRow(int key) {
+            super(null, ConsoleKeyCarPlay.keyName(key) + " key", key == ConsoleKeyCarPlay.KEY_MENU
+                ? "Short press on the CarPlay screen (Off = Audi function)"
+                : "Short press while CarPlay is connected (Off = Audi function)", LABELS);
+            this.key = key;
+        }
+
+        int get() {
+            int action = CarPlaySettingsUi.chosenKeyAction(key);
+            for (int i = 0; i < ACTIONS.length; i++) if (ACTIONS[i] == action) return i;
+            return 0;
+        }
+
+        void set(int value) { CarPlaySettingsUi.selectKeyAction(key, ACTIONS[value]); }
+
+        boolean enabled() { return TtSettings.isOn(TtSettings.KEYS); }
+    }
+
+    private static final Row[] TABLE = {
+        new Row(TtSettings.RGI, "Route guidance", "Apple Maps turns in the cockpit. Reconnect the iPhone to apply.", null),
+        new Row(null, "Turn preview", "Show next turn, straight arrow, or nothing until near",
+                new String[] {"Always next turn", "Follow road when far", "Hidden when far"}) {
+            int get() {
+                return CarPlaySettingsUi.isRgiFarHidden() ? CarPlaySettingsUi.RGI_FAR_HIDDEN
+                    : CarPlaySettingsUi.isRgiFarStraight() ? CarPlaySettingsUi.RGI_FAR_STRAIGHT
+                    : CarPlaySettingsUi.RGI_FAR_NEXT;
+            }
+            void set(int value) { CarPlaySettingsUi.selectRgiFar(value); }
+            boolean enabled() { return TtSettings.isOn(TtSettings.RGI); }
+        },
+        new Row(null, "Preview timing", "When turns appear with Follow road or Hidden",
+                new String[] {"Early", "Medium", "Late"}) {
+            int get() { return CarPlaySettingsUi.getRgiFarTiming(); }
+            void set(int value) { CarPlaySettingsUi.selectRgiFarTiming(value); }
+            boolean enabled() {
+                return TtSettings.isOn(TtSettings.RGI)
+                    && (CarPlaySettingsUi.isRgiFarStraight() || CarPlaySettingsUi.isRgiFarHidden());
+            }
+        },
+        new Row(TtSettings.DEST, "Share with Audi",
+            "Send places from Apple Maps to Audi navigation. Reconnect the iPhone to apply.", null),
+        new Row(null, "Shared place", "What to show after a place arrives",
+                new String[] {"Audi navigation", "Stay in CarPlay"}) {
+            int get() { return CarPlaySettingsUi.getDestSharingMode(); }
+            void set(int value) { CarPlaySettingsUi.selectDestSharing(value); }
+            boolean enabled() { return TtSettings.isOn(TtSettings.DEST); }
+        },
+        new Row(TtSettings.VEHICLE, "Car data to iPhone",
+            "Speed, range, temperature, fuel warning. Reconnect the iPhone to apply.", null),
+        new Row(TtSettings.DIESEL, "Engine", "Sent to the iPhone with the car data. Reconnect the iPhone to apply.",
+                new String[] {"Petrol", "Diesel"}) {
+            boolean enabled() { return TtSettings.isOn(TtSettings.VEHICLE); }
+        },
+        new Row(TtSettings.KEYS, "CarPlay keys", "The keys below open CarPlay screens", null),
+        new KeyRow(ConsoleKeyCarPlay.KEY_MENU),
+        new KeyRow(ConsoleKeyCarPlay.KEY_NAV),
+        new KeyRow(ConsoleKeyCarPlay.KEY_MEDIA),
+        new KeyRow(ConsoleKeyCarPlay.KEY_TEL),
+        new KeyRow(ConsoleKeyCarPlay.KEY_RADIO),
+        new Row(null, "Hold key for Audi function", "Hold a key to use its Audi function", null) {
+            int get() { return CarPlaySettingsUi.isKeyHoldStock() ? 1 : 0; }
+            void set(int value) { CarPlaySettingsUi.selectKeyHold(value); }
+            boolean enabled() { return TtSettings.isOn(TtSettings.KEYS); }
+        },
+        new Row(TtSettings.CURSOR, "Touchpad cursor",
+                "Move a cursor with the touchpad, press the knob to tap. Reconnect the iPhone to apply.", null) {
+            void set(int value) {
+                super.set(value);
+                CursorPad.touchpadModeChanged();
+            }
+        },
+        new Row(null, "Cursor speed", "Adjust touchpad cursor speed",
+                new String[] {"Very slow", "Slow", "Normal", "Fast"}) {
+            int get() { return CarPlaySettingsUi.getCursorSpeed(); }
+            void set(int value) { CarPlaySettingsUi.selectCursorSpeed(value); }
+            boolean enabled() { return TtSettings.isOn(TtSettings.CURSOR); }
+        },
+        new Row(TtSettings.COVER, "Album art", "Song cover on the media tab. Reconnect the iPhone to apply.", null),
+        new Row(TtSettings.CALLS, "CarPlay calls", "Calls in the Virtual Cockpit. Reconnect the iPhone to apply.", null),
+        new Row(TtSettings.SIRI, "Siri key", "A short press of the voice key opens Siri, not the Audi voice control.", null)
+    };
+    public static final int ROWS = TABLE.length;
+
+    private static final String[] TEXTS;
+    static {
+        int n = 1 + 2 * ROWS;
+        for (int i = 0; i < ROWS; i++) {
+            TABLE[i].textChoice = TEXT_TITLE + n;
+            if (TABLE[i].choices != null) n += TABLE[i].choices.length;
+        }
+        TEXTS = new String[n];
         TEXTS[0] = "CarPlay settings";
-        System.arraycopy(rows, 0, TEXTS, TEXT_ROW - TEXT_TITLE, rows.length);
-        TEXTS[TEXT_CHOICE - TEXT_TITLE] = "Petrol";
-        TEXTS[TEXT_CHOICE + 1 - TEXT_TITLE] = "Diesel";
+        for (int i = 0; i < ROWS; i++) {
+            Row row = TABLE[i];
+            TEXTS[1 + 2 * i] = row.label;
+            TEXTS[2 + 2 * i] = row.hint;
+            if (row.choices != null) {
+                System.arraycopy(row.choices, 0, TEXTS, row.textChoice - TEXT_TITLE, row.choices.length);
+            }
+        }
     }
 
     private static final ChoiceModel[] models = new ChoiceModel[ROWS];
-    private static volatile MenuItemController dieselItem;
+    private static final MenuItemController[] items = new MenuItemController[ROWS];
 
     private TtSettingsUi() {
     }
@@ -97,17 +205,19 @@ public final class TtSettingsUi {
         return i >= 0 && i < TEXTS.length ? TEXTS[i] : null;
     }
 
-    /** What a click does: switch the file, then show what the file says. */
+    /** What a click does: store the value, then show what is stored. */
     static void select(ChoiceModel model, int row, int value) {
-        boolean wanted = value != 0;
-        boolean now = TtSettings.set(SWITCHES[row], wanted);
-        model.setValue(now ? 1 : 0);
-        Log.i(TAG, SWITCHES[row] + (now ? " on" : " off") + (now != wanted ? " (could not be saved)" : ""));
-        if (row == ROW_VEHICLE) {
-            MenuItemController item = dieselItem;
-            if (item != null) item.setEnabled(now);
+        TABLE[row].set(value);
+        model.setValue(TABLE[row].get());
+        syncEnabled();
+    }
+
+    /** An option can be changed while its feature is on. */
+    private static void syncEnabled() {
+        for (int i = 0; i < ROWS; i++) {
+            MenuItemController item = items[i];
+            if (item != null) item.setEnabled(TABLE[i].enabled());
         }
-        if (row == ROW_CURSOR) CursorPad.touchpadModeChanged();
     }
 
     static final class Bank extends ConnectivityModelBank {
@@ -141,7 +251,7 @@ public final class TtSettingsUi {
                     }
                 }
             });
-            model.setValue(TtSettings.isOn(SWITCHES[row]) ? 1 : 0);
+            model.setValue(TABLE[row].get());
             this.models[index] = model;
             TtSettingsUi.models[row] = model;
         }
@@ -241,19 +351,18 @@ public final class TtSettingsUi {
                 MenuItemController item = createItem(row, terminal);
                 addView(screen, MODEL_ROW + row, item);
                 menu.addWithPosition(item, row);
-                if (row == ROW_DIESEL) {
-                    item.setEnabled(TtSettings.isOn(TtSettings.VEHICLE));
-                    dieselItem = item;
-                }
+                items[row] = item;
                 // The tools card may have switched it since the model was made.
                 ChoiceModel model = models[row];
-                if (model != null) model.setValue(TtSettings.isOn(SWITCHES[row]) ? 1 : 0);
+                if (model != null) model.setValue(TABLE[row].get());
             }
+            syncEnabled();
             CarPlaySettingsUi.updateScreenTitleAndBreadcrumb(screen, TEXT_TITLE, 0);
         }
 
         private MenuItemController createItem(int row, int terminal) {
-            boolean combo = row == ROW_DIESEL;
+            String[] choices = TABLE[row].choices;
+            boolean combo = choices != null;
             MenuItemController item = new MenuItemController();
             CompositeRendererHigh renderer = new CompositeRendererHigh(item);
             item.setRenderer(renderer);
@@ -265,7 +374,9 @@ public final class TtSettingsUi {
                 bitmaps[42] = 129;
                 bitmaps[43] = 332;
                 item.setBitmaps(bitmaps);
-                item.setTextIds(new int[] {TEXT_CHOICE, TEXT_CHOICE + 1});
+                int[] texts = new int[choices.length];
+                for (int i = 0; i < texts.length; i++) texts[i] = TABLE[row].textChoice + i;
+                item.setTextIds(texts);
             } else {
                 item.setMapping(new int[][] {{0}, {1}});
             }

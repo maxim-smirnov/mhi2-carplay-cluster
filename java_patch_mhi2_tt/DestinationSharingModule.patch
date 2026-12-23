@@ -1,13 +1,16 @@
 --- a/com/luka/carplay/core/DestinationSharingModule.java
 +++ b/com/luka/carplay/core/DestinationSharingModule.java
-@@ -655,6 +655,10 @@
+@@ -655,6 +655,13 @@
                  synchronized (NAVI_LOCK) {
                      navi.showDestinationInMap(dest.lon, dest.lat, dest.name);
                  }
 +                /* TT: the only path without the eCall unit. The call above only prepares
-+                 * the map; CarPlay still fills the one screen, so open navigation too. */
-+                boolean switched = ConsoleKeyCarPlay.openStockNav(fw.framework());
-+                Log.i(TAG, "switch to Audi map: " + switched);
++                 * the map; CarPlay still fills the one screen, so open navigation too,
++                 * unless the driver chose to stay; the place then waits in navigation. */
++                if (CarPlaySettingsUi.getDestSharingMode() == CarPlaySettingsUi.DEST_SHARING_AUDI_NAV) {
++                    boolean switched = ConsoleKeyCarPlay.openStockNav(fw.framework());
++                    Log.i(TAG, "switch to Audi map: " + switched);
++                }
              }
          } catch (Throwable t) {
              Log.w(TAG, "NaviADBService handoff failed: " + t);

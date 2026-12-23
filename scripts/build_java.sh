@@ -109,15 +109,17 @@ printf '%s\n' "$GEN_APP" >> "$SOURCES_LIST"
     -Xlint:-options \
     @"$SOURCES_LIST"
 "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" TouchpadWidgetPatch "$STOCK_JAR" "$OUTPUT_DIR"
-# The TT keeps its stock device, audio, preset and speech classes: these patches serve
+# The TT keeps its stock device, audio and preset classes: these patches serve
 # wireless CarPlay, the audio hook and the MHI2Q settings menu, which it does not have.
 if [ "$VARIANT" != mhi2_tt ]; then
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" TransportDevicePatch "$STOCK_JAR" "$OUTPUT_DIR"
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" AudioLatencyPatch "$STOCK_JAR" "$OUTPUT_DIR"
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" ThreeDModePatch "$STOCK_JAR" "$OUTPUT_DIR"
     "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" PresetPatch "$STOCK_JAR" "$OUTPUT_DIR"
-    "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" SDSCombiPatch "$STOCK_JAR" "$OUTPUT_DIR"
 fi
+"$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" SDSCombiPatch "$STOCK_JAR" "$OUTPUT_DIR"
+# The TT needs the voice-key part only, which follows its Siri switch.
+[ "$VARIANT" != mhi2_tt ] || rm "$OUTPUT_DIR/de/audi/app/sdsmanager/apps/SDSAdapter.class"
 # Compact generated metrics/Unicode tables live inside the hook JAR. Ordinary
 # builds never read firmware fonts or invoke the offline generator.
 cp -R "$PROJECT_DIR/java_resources/." "$OUTPUT_DIR/"

@@ -1,0 +1,21 @@
+--- a/de/audi/app/terminalmode/smartphone/carplay/CarPlaySpeechRequestHandler.java
++++ b/de/audi/app/terminalmode/smartphone/carplay/CarPlaySpeechRequestHandler.java
+@@ -25,6 +25,7 @@
+ 
+ import com.luka.carplay.core.CarPlayApp;
+ import com.luka.carplay.framework.Log;
++import com.luka.carplay.tt.TtSettings;
+ import de.audi.app.terminalmode.IContext;
+ import de.audi.app.terminalmode.dsi.carplay.ICarplayDSIController;
+ import de.audi.app.terminalmode.dsi.carplay.SiriAction;
+@@ -52,6 +53,10 @@
+ 
+     /** Short-release fallback: start Siri via stock long-press path. */
+     public void cancelPrewarm() {
++        if (!TtSettings.isOn(TtSettings.SIRI)) {
++            pttReleasedAfterLongPress();    /* stock: SIRI STOP only */
++            return;
++        }
+         if (tapThroughStockLongPress()) return;
+         disarmTapStop();
+         this.dioDSIController.requestSIRIAction(SiriAction.SIRIACTION_START);

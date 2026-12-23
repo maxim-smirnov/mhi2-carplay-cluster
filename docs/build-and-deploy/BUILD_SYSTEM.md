@@ -190,8 +190,8 @@ writes the install, uninstall and tools cards; see [TT installation](DEPLOY_AND_
 `java_patch_mhi2_tt/` overlays the shared `java_patch/` sources, like the CN
 variant; its [README](../../java_patch_mhi2_tt/README.md) lists every change. Output is `build/carplay_hook_mhi2_tt.jar`.
 Classes in the TT's MMI-in-cluster skin live in `hmi.evohighmmikombi` instead of
-`hmi.evohigh`; the build renames them. The TT jar gets none of the stock-class
-bytecode patches.
+`hmi.evohigh`; the build renames them. Of the stock-class bytecode patches the TT jar
+gets `TouchpadWidgetPatch` and the `SDSHMIListener` part of `SDSCombiPatch`.
 
 These are off on the TT: wireless CarPlay, sound profiles and UpMix, preset shortcuts
 and the map on the cluster. The CarPlay settings page has only the TT's own switches

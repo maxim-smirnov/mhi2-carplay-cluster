@@ -22,6 +22,7 @@ public final class TtSettings {
     public static final String CURSOR = "carplay_tt_cursor";
     public static final String COVER = "carplay_tt_cover";
     public static final String CALLS = "carplay_tt_calls";
+    public static final String SIRI = "carplay_tt_siri";
 
     private static final String DIR = "/mnt/persist/carplay_tt";
     private static String dir = DIR;

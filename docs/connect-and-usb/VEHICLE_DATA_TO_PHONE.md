@@ -80,6 +80,16 @@ Stock: the short press of the wheel voice key opens the car's own voice control,
 
 Result with CarPlay connected: short press starts Siri, a second short press ends it, the long press stays hold-to-talk Siri. The car's own voice control is reachable only without CarPlay. **[code]** Confirmed by the owner in the car on 2026-10-14: Siri opens on a short press and hears the driver. **[car]**
 
+### Audi TT Siri key
+
+The TT's `SDSHMIListener`, `SDSAdapter` and `SDSAppHandler` are the same as on the EU MU1329, so the TT uses the same two classes, behind the switch `carplay_tt_siri`. The switch is read on every key press and is off after an install. **[code]**
+
+- Off: stock. The short press opens the Audi voice control, or ends a Siri that is listening, and `cancelPrewarm()` sends only SIRI STOP.
+- On: as above, and the Virtual Cockpit gets the external voice state (14) while Siri listens.
+- The jar carries the `SDSHMIListener` part of `SDSCombiPatch`, which hides the "voice control not available" message while the key belongs to Siri. The `SDSAdapter` part would change the stock voice control for everyone and is left out.
+
+Not tested in a TT yet. **[open]**
+
 ## 🧩 Enhanced Siri
 
 The phone side was decoded on 2026-10-10: [Enhanced Siri Contract](../altscreen-and-video/ENHANCED_SIRI_CONTRACT.md). The phone must itself propose `enhancedSiri` for this car, the `'zll '` message framing is undecoded, and the pre-trigger audio would need a second microphone open beside stock's. Only the first, harmless step is built: the control SETUP now logs the phone's feature proposal (`control SETUP: phone proposes N features [...]; enhancedSiri PROPOSED|not proposed`, WARN). If it says `not proposed`, the feature stops there. **[code]** / **[open]**
