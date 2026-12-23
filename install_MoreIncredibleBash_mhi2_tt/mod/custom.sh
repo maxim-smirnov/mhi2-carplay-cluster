@@ -9,9 +9,11 @@
 #   maneuver_render             the renderer in the cluster maneuver tile (+ flag_atlas.rgba);
 #                               DisplayManagerMIB2High arms the tile when it is installed
 #   touch_cursor                the touchpad cursor's window
-# Any of them puts a wrapper in place of mm-ipod (stock binary kept as mm-ipod.orig): it loads
+#   wireless-daemon             the Bluetooth part of wireless CarPlay: also patches a copy of the
+#                               unit's btstack and puts a wrapper in its place
+# Any of the first three puts a wrapper in place of mm-ipod (stock binary kept as mm-ipod.orig): it loads
 # the capture and starts the window programs. A part not on the card is removed from the unit.
-# Reversible: uninstall removes what was added and puts the stock mm-ipod back.
+# Reversible: uninstall removes what was added and puts the stock mm-ipod and btstack back.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
 set -u
 PATH=/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin
@@ -52,6 +54,10 @@ LIB=libcarplay_iap2_capture.so
 RENDERER=maneuver_render
 ATLAS=flag_atlas.rgba
 CURSOR=touch_cursor
+# Wireless CarPlay, Bluetooth part (optional). connectivity_launcher starts btstack.
+BTSTACK=/mnt/app/eso/bin/apps/btstack
+WIRELESS=$HOOKS/wireless
+WIRELESS_FILES="wireless-daemon wireless_autoconf btstack_graft.bin btstack_graft.json btstack_patcher.py"
 # The switches of the CarPlay settings page; an install keeps them.
 SWITCHES=/mnt/persist/carplay_tt
 STOCK_IAP2=${STOCK_IAP2:-/etc/mm/iap2.cfg}
@@ -190,6 +196,85 @@ native_uninstall() {
     fi
     rm -f "$HOOKS/$LIB" $IAP2_CFGS "$HOOKS/$RENDERER" "$HOOKS/$ATLAS" "$HOOKS/$CURSOR" ||
         { echo "FAILED remove the native files"; return 1; }
+}
+
+# ---- Wireless CarPlay, Bluetooth part ----------------------------------------
+is_bt_wrapper() {
+    grep -q 'carplay-tt btstack wrapper' "$1" 2>/dev/null
+}
+
+# The patcher runs in M.I.B.'s MicroPython.
+find_mp() {
+    mp=${CARPLAY_MICROPYTHON:-}
+    [ -n "$mp" ] && return 0
+    for c in "$D/../apps/sbin/beta/micropython" /fs/sda0/apps/sbin/beta/micropython \
+             /fs/sdb0/apps/sbin/beta/micropython; do
+        [ -f "$c" ] && { mp=$c; return 0; }
+    done
+    return 1
+}
+
+# Everything is staged first; the last step puts the wrapper in place of btstack. A unit this
+# does not fit keeps its Bluetooth as it is.
+wireless_install() {
+    for f in $WIRELESS_FILES; do
+        [ -f "$RES/$f" ] || { echo "FAILED: $f not on the card (copy mod/ again)"; return 1; }
+    done
+    for f in btstack-wrapper.sh wireless-start.sh; do
+        [ -r "$D/$f" ] || { echo "FAILED: $f not on the card (copy mod/ again)"; return 1; }
+    done
+    if is_bt_wrapper "$BTSTACK"; then
+        src=$WIRELESS/stock/btstack
+        is_elf "$src" || { echo "FAILED: the btstack wrapper is in place but $src is missing"; return 1; }
+    elif is_elf "$BTSTACK"; then
+        src=$BTSTACK
+    else
+        echo "  note: $BTSTACK is not the stock binary (another mod?); wireless CarPlay left out"
+        return 0
+    fi
+    find_mp || {
+        echo "  note: no M.I.B. micropython on the card; wireless CarPlay left out"
+        wireless_uninstall; return; }
+    "$mp" -X heapsize=32M "$RES/btstack_patcher.py" check "$RES" "$src" > /dev/null || {
+        echo "  note: this btstack is not supported; wireless CarPlay left out"
+        wireless_uninstall; return; }
+
+    new=$WIRELESS.carplay-new
+    rm -rf "$new"
+    if ! { mkdir -p "$new/stock" && cp "$src" "$new/stock/btstack" &&
+           "$mp" -X heapsize=32M "$RES/btstack_patcher.py" patch "$RES" "$src" "$new/btstack" > /dev/null &&
+           cp "$RES/wireless-daemon" "$RES/wireless_autoconf" "$D/wireless-start.sh" "$new/" &&
+           chmod 755 "$new/stock/btstack" "$new"/*; }; then
+        rm -rf "$new"; echo "FAILED prepare $WIRELESS (Bluetooth is unchanged)"; return 1
+    fi
+    t=$BTSTACK.carplay-new.$$
+    if ! { cp "$D/btstack-wrapper.sh" "$t" && chmod 755 "$t"; }; then
+        rm -rf "$new" "$t"; echo "FAILED prepare the btstack wrapper (Bluetooth is unchanged)"; return 1
+    fi
+    # Never without a btstack that starts: the old directory goes only after the new one is in place.
+    old=$WIRELESS.carplay-old
+    rm -rf "$old"
+    [ ! -d "$WIRELESS" ] || mv "$WIRELESS" "$old" ||
+        { rm -rf "$new" "$t"; echo "FAILED replace $WIRELESS"; return 1; }
+    if ! { mv "$new" "$WIRELESS" && sync && mv -f "$t" "$BTSTACK"; }; then
+        rm -rf "$new" "$t"
+        [ ! -d "$old" ] || { rm -rf "$WIRELESS"; mv "$old" "$WIRELESS"; }
+        echo "FAILED install the btstack wrapper"; return 1
+    fi
+    rm -rf "$old"
+    echo "  $WIRELESS"
+    echo "  $BTSTACK (wrapper; the stock binary is wireless/stock/btstack)"
+}
+
+wireless_uninstall() {
+    if is_bt_wrapper "$BTSTACK"; then
+        is_elf "$WIRELESS/stock/btstack" ||
+            { echo "FAILED: no $WIRELESS/stock/btstack - left the wrapper in place"; return 1; }
+        mv -f "$WIRELESS/stock/btstack" "$BTSTACK" || { echo "FAILED restore $BTSTACK"; return 1; }
+        echo "  restored the stock $BTSTACK"
+    fi
+    rm -rf "$WIRELESS" "$WIRELESS.carplay-new" "$WIRELESS.carplay-old" ||
+        { echo "FAILED remove $WIRELESS"; return 1; }
 }
 
 # ---- Platform train ----------------------------------------------------------
@@ -334,6 +419,11 @@ install)
         echo "  no $LIB, $RENDERER or $CURSOR on the card: native parts not installed"
         native_uninstall || { sync; echo "FAILED: the jar is installed, the old native parts remain"; exit 1; }
     fi
+    if [ -f "$RES/wireless-daemon" ]; then
+        wireless_install || { sync; echo "FAILED: everything but wireless CarPlay is installed"; exit 1; }
+    else
+        wireless_uninstall || { sync; echo "FAILED: the old wireless parts remain"; exit 1; }
+    fi
     sync
     echo "DONE (install). Reboot the HU to load."
     [ $HAVE_RENDERER = 1 ] || echo "Note: the cluster maneuver tile stays off until the renderer is installed."
@@ -343,6 +433,7 @@ install)
 uninstall)
     mount -uw /mnt/app 2>/dev/null || { echo "FAILED remount app"; exit 1; }
     native_uninstall || exit 1
+    wireless_uninstall || exit 1
     rm -f "$DEST" "$JARS/._$JAR" || { echo "FAILED remove $DEST"; exit 1; }
     echo "  removed $DEST"
     rm -rf "$SWITCHES" || echo "  could not remove $SWITCHES"

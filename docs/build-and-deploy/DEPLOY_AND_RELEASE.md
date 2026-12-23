@@ -235,16 +235,17 @@ Merged originals were removed from the tree after this note absorbed them; they 
 ## Audi TT installation
 
 The TT card installs `carplay_hook_mhi2_tt.jar`, the iAP2 capture
-(`libcarplay_iap2_capture.so`) and the maneuver renderer (`maneuver_render`).
-Build all three and write the cards:
+(`libcarplay_iap2_capture.so`), the maneuver renderer (`maneuver_render`) with the
+touchpad cursor, and the [Bluetooth part of wireless CarPlay](#audi-tt-wireless-carplay-bluetooth-part).
+Build them and write the cards:
 
 ```sh
 JXE2JAR=/path/to/jxe2jar QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/prepare_mhi2_tt_install.sh
 ```
 
 This (or `make tt`) writes `build/install_mhi2_tt/mod/`, `build/uninstall_mhi2_tt/mod/`
-and `build/tools_mhi2_tt/mod/`, each with a zip next to it. `SKIP_BUILD=1` reuses what `build/` holds; `NO_CAPTURE=1`
-or `NO_RENDERER=1` leaves that part off the card. The install card carries a
+and `build/tools_mhi2_tt/mod/`, each with a zip next to it. `SKIP_BUILD=1` reuses what `build/` holds; `NO_CAPTURE=1`,
+`NO_RENDERER=1` or `NO_WIRELESS=1` leaves that part off the card. The install card carries a
 `VERSION` (printed by the installer) and `SHA256SUMS`.
 
 ### Install
@@ -315,8 +316,9 @@ install keeps them, an uninstall removes them:
 | Album art | `carplay_tt_cover` | the cover of the CarPlay song on the media tab, if cover art is coded: `MHI2_COVER_ART=1` and `MHI2_IAP2_DEVICE=/dev/ipod0` ([how it works](../altscreen-and-video/COVER_ART_PIPELINE.md#audi-tt)) |
 | CarPlay calls | `carplay_tt_calls` | CarPlay calls in the Virtual Cockpit: `MHI2_CALLS=1` and `MHI2_IAP2_DEVICE=/dev/ipod0` ([how it works](../cluster-and-rgi/CARPLAY_TELEPHONY.md#audi-tt)) |
 | Siri key | `carplay_tt_siri` | a short press of the voice key opens Siri while CarPlay is connected; works at once ([how it works](../connect-and-usb/VEHICLE_DATA_TO_PHONE.md#audi-tt-siri-key)) |
+| Wireless CarPlay (test) | `carplay_tt_wireless` | the Bluetooth part of wireless CarPlay, [see below](#audi-tt-wireless-carplay-bluetooth-part). CarPlay itself does not start yet. Applies after a restart |
 
-All but the CarPlay keys and the Siri key apply from the next phone plug on. The marker files for testing stay in
+The CarPlay keys and the Siri key work at once, wireless CarPlay after a restart, the others from the next phone plug on. The marker files for testing stay in
 `/mnt/app` and have no row. They are read from the next phone plug on too
 (`carplay_tt_nokdk` at HMI start):
 
@@ -382,11 +384,46 @@ at a time on their own thread; a stalled request is logged after two seconds and
 further requests wait for it while capture continues. Shutdown sends no
 messages.
 
+### Audi TT: wireless CarPlay, Bluetooth part
+
+This is the first step of wireless CarPlay on the TT. The iPhone finds the car over Bluetooth as a
+CarPlay car, the daemon identifies it, answers the authentication challenge with the unit's own chip
+(`/dev/i2c8`) and hands over the hotspot name, password and channel. Nothing on the TT answers
+the AirPlay connection that follows, so the CarPlay screen does not appear.
+
+It needs M.I.B.'s MicroPython on the card (`apps/sbin/beta/micropython`), so copy `mod/` onto the
+M.I.B. card for it. The installer patches a copy of the unit's own `btstack` and checks every
+address it uses against the code first. Without MicroPython, or on a `btstack` that does not
+match, it leaves wireless CarPlay out and Bluetooth as it was.
+
+| File | |
+|---|---|
+| `/mnt/app/eso/bin/apps/btstack` | `mod/btstack-wrapper.sh`, started by `connectivity_launcher` |
+| `/mnt/app/root/hooks/wireless/stock/btstack` | the stock binary; the uninstall moves it back |
+| `/mnt/app/root/hooks/wireless/btstack` | the patched copy ([how it works](../wireless-carplay/BTSTACK_GRAFT.md)) |
+| `/mnt/app/root/hooks/wireless/wireless-daemon` | the iAP2 daemon, as on the MHI2Q ([how it works](../wireless-carplay/IAP2_DAEMON.md)) |
+| `/mnt/app/root/hooks/wireless/wireless_autoconf` | reads the hotspot settings into `/mnt/persist/carplay_tt/wireless.env` (mode 0600) |
+
+With the switch off the wrapper runs the stock binary and nothing else. With it on, it runs the
+patched one and starts `wireless-start.sh`, which waits for the hotspot and keeps the daemon running.
+If `btstack` has to start a fourth time since boot, the wrapper goes back to the stock
+binary until the next restart, so a crash cannot leave the car without Bluetooth.
+
+The TT's `dio_manager.json` has no display name for the car, so `wireless-start.sh` gives the
+daemon one with the name, manufacturer and version from `/etc/mm/iap2.cfg`, the same as over USB.
+
+The MMI's Wi-Fi hotspot has to be on, with a password set in the MMI at least once. A
+factory-fresh unit in the emulator has none stored, and the log then says `incomplete or
+invalid AP persistence records`. The transmit power stays as it is; the daemon does add
+Apple's information element to the hotspot's beacon. Logs: `/tmp/carplay_wireless.log` and
+`/tmp/carplay_autoconf.log`; the tools card copies both.
+
 ### Uninstall and recovery
 
 Copy `build/uninstall_mhi2_tt/mod/` to the card and run it the same way. It puts
-the stock `mm-ipod` back from `mm-ipod.orig`, removes the jar, the capture files
-and the renderer, and renames the `*.carplay-off` jars back; a full restart
+the stock `mm-ipod` back from `mm-ipod.orig` and the stock `btstack` from
+`/mnt/app/root/hooks/wireless/stock/`, removes the jar, the capture files,
+the renderer and the wireless files, and renames the `*.carplay-off` jars back; a full restart
 unloads the jar.
 
 If CarPlay does not start after the install, `touch
@@ -397,6 +434,9 @@ hand:
 mount -uw /mnt/app
 cp /mnt/app/armle/usr/sbin/mm-ipod.orig /mnt/app/armle/usr/sbin/mm-ipod
 ```
+
+If Bluetooth misbehaves with **Wireless CarPlay (test)** on, switch it off (the tools card can
+too: `-carplay_tt_wireless`) and restart: the stock `btstack` runs again.
 
 If the HMI does not come up, delete
 `/mnt/app/eso/hmi/lsd/jars/carplay_hook_mhi2_tt.jar` over telnet and restart, or

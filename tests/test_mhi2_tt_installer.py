@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the TT card scripts against a temporary root and fake E2P reader."""
 from pathlib import Path
+import json
 import os
 import re
 import subprocess
@@ -16,7 +17,16 @@ from prepare_mhi2_iap2_config import prepare  # noqa: E402
 WRAPPER = ROOT / 'install_MoreIncredibleBash_mhi2_tt/mod/mm-ipod-wrapper.sh'
 STOCK_CFG = ('[accessory]\nname=AUDI MMI\n\n[transport]\nid=1234\n[location]\n'
              ';types=GPGGA,GPRMC,GPGSV\ntypes=GPGGA,GPRMC\n[power]\ntypes=BatteryChargeLevel\n')
+BT_WRAPPER = WRAPPER.with_name('btstack-wrapper.sh')
+START = WRAPPER.with_name('wireless-start.sh')
 ELF = b'\x7fELF stock mm-ipod'
+BTSTACK = b'\x7fELF stock btstack'
+# Stands in for M.I.B.'s MicroPython running btstack_patcher.py.
+PATCHER = '''[ "${BT_LAYOUT:-0}" = 0 ] || exit $BT_LAYOUT
+case $4 in
+check) exit 0 ;;
+patch) [ -z "${FAIL_PATCH:-}" ] || exit 1; { cat "$6"; echo grafted; } > "$7" ;;
+esac'''
 
 
 class InstallerTest(unittest.TestCase):
@@ -56,6 +66,19 @@ class InstallerTest(unittest.TestCase):
         self.stock_cfg.write_text(STOCK_CFG)
         self.env['STOCK_IAP2'] = str(self.stock_cfg)
         (self.card / 'mm-ipod-wrapper.sh').write_bytes(WRAPPER.read_bytes())
+        self.btstack = self.app / 'eso/bin/apps/btstack'
+        self.btstack.parent.mkdir(parents=True)
+        self.btstack.write_bytes(BTSTACK)
+        self.wireless = self.hooks / 'wireless'
+
+    def add_wireless(self):
+        for name in ('wireless-daemon', 'wireless_autoconf', 'btstack_graft.bin',
+                     'btstack_graft.json', 'btstack_patcher.py'):
+            (self.card / 'carplay' / name).write_bytes(name.encode())
+        for path in (BT_WRAPPER, START):
+            (self.card / path.name).write_bytes(path.read_bytes())
+        self.command('micropython', PATCHER)
+        self.env['CARPLAY_MICROPYTHON'] = str(self.bin / 'micropython')
 
     def command(self, name, body):
         path = self.bin / name
@@ -318,6 +341,75 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse((self.hooks / 'libcarplay_iap2_capture.so').exists())
         self.assertEqual(self.dest.read_bytes(), b'new jar')
 
+    def test_wireless_install_update_and_uninstall(self):
+        self.add_wireless()
+        for how in ({'uninstall': True}, {'action': 'uninstall'}):
+            for run in ('install', 'update'):
+                with self.subTest(how=how, run=run):
+                    result = self.run_card()
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self.btstack.read_bytes(), BT_WRAPPER.read_bytes())
+                    self.assertTrue(os.access(self.btstack, os.X_OK))
+                    self.assertEqual((self.wireless / 'stock/btstack').read_bytes(), BTSTACK)
+                    self.assertEqual((self.wireless / 'btstack').read_bytes(), BTSTACK + b'grafted\n')
+                    self.assertTrue(os.access(self.wireless / 'btstack', os.X_OK))
+                    self.assertEqual({p.name for p in self.wireless.iterdir()},
+                                     {'stock', 'btstack', 'wireless-daemon', 'wireless_autoconf',
+                                      'wireless-start.sh'})
+                    self.assertEqual([p.name for p in self.hooks.iterdir()], ['wireless'])
+            result = self.run_card(**how)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.btstack.read_bytes(), BTSTACK)
+            self.assertFalse(self.wireless.exists())
+
+    def test_card_without_wireless_restores_btstack(self):
+        self.add_wireless()
+        self.assertEqual(self.run_card().returncode, 0)
+        (self.card / 'carplay/wireless-daemon').unlink()
+        result = self.run_card()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.btstack.read_bytes(), BTSTACK)
+        self.assertFalse(self.wireless.exists())
+
+    def test_wireless_left_out_where_it_does_not_fit(self):
+        self.add_wireless()
+        for case, setup in (('layout', lambda: self.env.update(BT_LAYOUT='4')),
+                            ('other mod', lambda: self.btstack.write_bytes(b'#!/bin/sh\n'))):
+            with self.subTest(case=case):
+                setup()
+                before = self.btstack.read_bytes()
+                result = self.run_card()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('wireless CarPlay left out', result.stdout)
+                self.assertEqual(self.btstack.read_bytes(), before)
+                self.assertFalse(self.wireless.exists())
+                self.assertEqual(self.dest.read_bytes(), b'new jar')
+
+    def test_failed_patch_keeps_bluetooth(self):
+        self.add_wireless()
+        self.env['FAIL_PATCH'] = '1'
+        result = self.run_card()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Bluetooth is unchanged', result.stdout)
+        self.assertEqual(self.btstack.read_bytes(), BTSTACK)
+        del self.env['FAIL_PATCH']
+        self.assertEqual(self.run_card().returncode, 0)
+        # The same during an update: the installed one keeps running.
+        self.env['FAIL_PATCH'] = '1'
+        self.assertNotEqual(self.run_card().returncode, 0)
+        self.assertEqual(self.btstack.read_bytes(), BT_WRAPPER.read_bytes())
+        self.assertEqual((self.wireless / 'stock/btstack').read_bytes(), BTSTACK)
+        self.assertEqual([p.name for p in self.hooks.iterdir()], ['wireless'])
+
+    def test_uninstall_without_stock_btstack_stops(self):
+        self.add_wireless()
+        self.assertEqual(self.run_card().returncode, 0)
+        (self.wireless / 'stock/btstack').unlink()
+        for how in ({'uninstall': True}, {'action': 'uninstall'}):
+            with self.subTest(how=how):
+                self.assertNotEqual(self.run_card(**how).returncode, 0)
+                self.assertTrue((self.wireless / 'btstack').exists())
+
     def test_existing_ident_section_leaves_requests_off(self):
         self.add_lib()
         self.stock_cfg.write_text(STOCK_CFG + '[ident]\nsendmsgs=0x1234\n')
@@ -337,6 +429,7 @@ class FirmwareDryRunTest(unittest.TestCase):
     command = InstallerTest.command
     run_card = InstallerTest.run_card
     add_lib = InstallerTest.add_lib
+    add_wireless = InstallerTest.add_wireless
 
     def setUp(self):
         InstallerTest.setUp(self)
@@ -365,6 +458,108 @@ class FirmwareDryRunTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.ipod.read_bytes(), self.stock_ipod)
         self.assertFalse(self.orig.exists())
+
+
+    def test_wireless_on_the_unit_btstack(self):
+        graft = ROOT / 'wireless/graft/out'
+        if not (graft / 'btstack_graft.bin').exists():
+            self.skipTest('build the graft first: wireless/graft/build_universal_blob.py')
+        self.add_wireless()
+        for path in (graft / 'btstack_graft.bin', graft / 'btstack_graft.json',
+                     ROOT / 'deploy/binpatch/btstack_patcher.py'):
+            (self.card / 'carplay' / path.name).write_bytes(path.read_bytes())
+        self.env['CARPLAY_MICROPYTHON'] = sys.executable
+        stock = (Path(FIRMWARE) / 'app50/eso/bin/apps/btstack').read_bytes()
+        self.btstack.write_bytes(stock)
+        result = self.run_card()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('note:', result.stdout)
+        self.assertEqual((self.wireless / 'stock/btstack').read_bytes(), stock)
+        self.assertGreater((self.wireless / 'btstack').stat().st_size, len(stock))
+        self.assertEqual(self.run_card(uninstall=True).returncode, 0)
+        self.assertEqual(self.btstack.read_bytes(), stock)
+
+
+class BtstackWrapperTest(unittest.TestCase):
+    """The installed btstack wrapper and daemon loop, with their paths moved to a temp root."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.wireless = root / 'app/root/hooks/wireless'
+        (self.wireless / 'stock').mkdir(parents=True)
+        self.switch = root / 'persist/carplay_tt/carplay_tt_wireless'
+        self.switch.parent.mkdir(parents=True)
+        self.tmpdir = root / 'tmp'
+        self.tmpdir.mkdir()
+        self.wrapper = root / 'btstack'
+        for source, target in ((BT_WRAPPER, self.wrapper), (START, self.wireless / 'wireless-start.sh')):
+            target.write_text(source.read_text().replace('/mnt/app/root', str(root / 'app/root'))
+                              .replace('/mnt/persist', str(root / 'persist'))
+                              .replace('/tmp/', str(self.tmpdir) + '/').replace('sleep ', 'sleep 0.0'))
+        self.program('stock/btstack', 'echo stock $*')
+        self.program('btstack', 'echo patched $*')
+        self.program('wireless-daemon', 'exit 0')
+        self.program('wireless_autoconf', 'exit 78')
+
+    def program(self, name, body):
+        path = self.wireless / name
+        path.write_text('#!/bin/sh\n' + body + '\n')
+        path.chmod(0o755)
+
+    def start(self):
+        return subprocess.run(['ksh', str(self.wrapper), 'btstack', '1'], text=True, timeout=10,
+                              stdout=subprocess.PIPE, check=True).stdout.strip()
+
+    def test_stock_without_the_switch_or_the_parts(self):
+        self.assertEqual(self.start(), 'stock btstack 1')
+        self.switch.touch()
+        (self.wireless / 'wireless-daemon').unlink()
+        self.assertEqual(self.start(), 'stock btstack 1')
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_patched_with_the_switch_then_stock_after_three_starts(self):
+        self.switch.touch()
+        self.addCleanup(lambda: self.switch.unlink(missing_ok=True))
+        self.assertEqual([self.start() for _ in range(5)],
+                         ['patched btstack 1'] * 3 + ['stock btstack 1'] * 2)
+
+    def loop(self):
+        cfg = Path(self.tmp.name) / 'iap2.cfg'
+        cfg.write_text('# comment\n[accessory]\nname=AUDI MMI\nmanufacturer=HARMAN\n'
+                       'firmware_version=2.0\n\n[transport]\nname=Lightning Connector\n')
+        process = subprocess.Popen(['ksh', str(self.wireless / 'wireless-start.sh')], text=True,
+                                   env=dict(os.environ, STOCK_IAP2=str(cfg)), stdout=subprocess.PIPE)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_loop_runs_the_daemon_with_the_unit_settings(self):
+        self.switch.touch()
+        self.program('wireless_autoconf', f'''[ "$1" = --output ] || exit 2
+n=$(cat {self.tmpdir}/n 2>/dev/null); echo x$n > {self.tmpdir}/n
+[ "$n" = xx ] || exit 75
+echo "export CP_SSID='Audi 1' CP_MODEL='MHI2Q' CP_SERIAL='MHI2Q-024D'" > "$2"''')
+        self.program('wireless-daemon', f'''echo "$CP_SSID|$CP_MODEL|$CP_SERIAL|$CP_AIRPLAY_PORT|$CP_WIFI_TX_POWER" > {self.tmpdir}/env
+cp "$IPL_CONFIG_DIR_DIO_MANAGER/dio_manager.json" {self.tmpdir}/identity
+rm -f {self.switch}''')
+        out, _ = self.loop().communicate(timeout=10)
+        self.assertEqual((self.tmpdir / 'env').read_text(), 'Audi 1|MHI2-TT|MHI2-TT-024D|5000|off\n')
+        identity = json.loads((self.tmpdir / 'identity').read_text())['iap2']['accessoryIdentification']
+        self.assertEqual(identity, {'displayName': 'AUDI MMI', 'manufacturer': 'HARMAN',
+                                    'firmwareVersion': '2.0'})
+        self.assertEqual(out.count('no hotspot settings yet (75)'), 1)
+        self.assertIn('switched off', out)
+        self.assertFalse((self.tmpdir / 'carplay_wireless.pid').exists())
+
+    def test_one_loop_at_a_time(self):
+        self.switch.touch()
+        (self.tmpdir / 'carplay_wireless.pid').write_text(f'{os.getpid()}\n')
+        proc = Path(self.tmp.name) / 'proc'
+        (proc / str(os.getpid())).mkdir(parents=True)
+        subprocess.run(['ksh', str(self.wireless / 'wireless-start.sh')], timeout=5, check=True,
+                       env=dict(os.environ, CARPLAY_PROC=str(proc)))
+        self.assertEqual((self.tmpdir / 'carplay_wireless.pid').read_text(), f'{os.getpid()}\n')
 
 
 class WrapperTest(unittest.TestCase):

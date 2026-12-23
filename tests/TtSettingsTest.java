@@ -28,11 +28,11 @@ public final class TtSettingsTest {
     /* The switch of each row, null for an option. */
     static final String[] NAMES = {TtSettings.RGI, null, null, TtSettings.DEST, null, TtSettings.VEHICLE,
         TtSettings.DIESEL, TtSettings.KEYS, null, null, null, null, null, null, TtSettings.CURSOR, null,
-        TtSettings.COVER, TtSettings.CALLS, TtSettings.SIRI};
+        TtSettings.COVER, TtSettings.CALLS, TtSettings.SIRI, TtSettings.WIRELESS};
     static final int PREVIEW = 1, TIMING = 2, SHARED = 4, ENGINE = 6, KEYS = 7, MENU = 8, NAV = 9, MEDIA = 10,
         TEL = 11, RADIO = 12, HOLD = 13, CURSOR = 14, SPEED = 15;
-    static final int[] CHOICES = {0, 3, 3, 0, 2, 0, 2, 0, 5, 5, 5, 5, 5, 0, 0, 4, 0, 0, 0};
-    static final int[] FIRST = {0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 3, 4, 0, 1, 0, 2, 0, 0, 0};
+    static final int[] CHOICES = {0, 3, 3, 0, 2, 0, 2, 0, 5, 5, 5, 5, 5, 0, 0, 4, 0, 0, 0, 0};
+    static final int[] FIRST = {0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 3, 4, 0, 1, 0, 2, 0, 0, 0, 0};
 
     static ChoiceModel[] models;
     static MenuController menu;

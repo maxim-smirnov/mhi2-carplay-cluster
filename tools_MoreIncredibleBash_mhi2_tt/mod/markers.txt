@@ -17,6 +17,7 @@
 #   carplay_tt_cover       the cover of the CarPlay song on the media tab (next phone plug)
 #   carplay_tt_calls       CarPlay calls in the Virtual Cockpit (next phone plug)
 #   carplay_tt_siri        a short press of the voice key opens Siri (at once)
+#   carplay_tt_wireless    wireless CarPlay, Bluetooth part only (next restart)
 #
 # Example: request route guidance with full logs
 #+carplay_verbose

@@ -162,7 +162,9 @@ public final class TtSettingsUi {
         },
         new Row(TtSettings.COVER, "Album art", "Song cover on the media tab. Reconnect the iPhone to apply.", null),
         new Row(TtSettings.CALLS, "CarPlay calls", "Calls in the Virtual Cockpit. Reconnect the iPhone to apply.", null),
-        new Row(TtSettings.SIRI, "Siri key", "A short press of the voice key opens Siri, not the Audi voice control.", null)
+        new Row(TtSettings.SIRI, "Siri key", "A short press of the voice key opens Siri, not the Audi voice control.", null),
+        new Row(TtSettings.WIRELESS, "Wireless CarPlay (test)",
+            "Bluetooth part only, CarPlay does not start yet. Restart the MMI to apply.", null)
     };
     public static final int ROWS = TABLE.length;
 

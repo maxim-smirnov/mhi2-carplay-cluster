@@ -70,11 +70,13 @@ class ToolsTest(unittest.TestCase):
         (self.app / 'carplay_verbose').touch()
         out = self.run_card('# comment\n+carplay_tt_rgi\n-carplay_verbose\n+evil\n'
                             '+../escape\n*carplay_tt_norgi\n+carplay_tt_keys\n+carplay_tt_cursor\n'
-                            '+carplay_tt_cover\n+carplay_tt_calls\n+carplay_tt_siri\n')
+                            '+carplay_tt_cover\n+carplay_tt_calls\n+carplay_tt_siri\n'
+                            '+carplay_tt_wireless\n')
         self.assertTrue((self.persist / 'carplay_tt' / 'carplay_tt_cursor').exists())
         self.assertTrue((self.persist / 'carplay_tt' / 'carplay_tt_cover').exists())
         self.assertTrue((self.persist / 'carplay_tt' / 'carplay_tt_calls').exists())
         self.assertTrue((self.persist / 'carplay_tt' / 'carplay_tt_siri').exists())
+        self.assertTrue((self.persist / 'carplay_tt' / 'carplay_tt_wireless').exists())
         self.assertTrue((self.persist / 'carplay_tt' / 'carplay_tt_rgi').exists())
         self.assertTrue((self.persist / 'carplay_tt' / 'carplay_tt_keys').exists())
         self.assertFalse((self.app / 'carplay_verbose').exists())

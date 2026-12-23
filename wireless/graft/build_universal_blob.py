@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -18,6 +20,18 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 OUT_DIR = HERE / 'out'
 STATE_BYTES = 0x20000
+
+
+def linker() -> list[str]:
+    """ld.lld when installed, else GNU ld for ARM ELF. GRAFT_LD overrides both."""
+    named = os.environ.get('GRAFT_LD')
+    if named:
+        return [named]
+    if shutil.which('ld.lld'):
+        return ['ld.lld', '-flavor', 'gnu']
+    if shutil.which('arm-none-eabi-ld'):
+        return ['arm-none-eabi-ld']
+    raise RuntimeError('no ARM linker: install lld or arm-none-eabi binutils, or set GRAFT_LD')
 
 
 def run(*args: str) -> None:
@@ -57,7 +71,9 @@ def main() -> None:
             '}\n'
         )
         cflags = [
-            'clang', '-target', 'armv7-none-eabi', '-march=armv7-a', '-marm',
+            os.environ.get('GRAFT_CC', 'clang'), '-target', 'armv7-none-eabi', '-march=armv7-a', '-marm',
+            # The Audi TT's btstack gets SIGBUS on any unaligned access.
+            '-mno-unaligned-access',
             '-O2', '-ffreestanding', '-fno-builtin', '-fno-unwind-tables',
             '-fno-asynchronous-unwind-tables', '-fno-stack-protector',
             '-fPIC', '-fvisibility=hidden', '-DMHI2Q_GRAFT_DYNAMIC',
@@ -67,7 +83,7 @@ def main() -> None:
         linked = tmp / 'graft_dyn.elf'
         run(*cflags, '-c', str(HERE / 'graft.c'), '-o', str(obj_g))
         run(*cflags, '-c', str(HERE / 'eir.c'), '-o', str(obj_e))
-        run('ld.lld', '-flavor', 'gnu', '-m', 'armelf', '-shared', '-Bsymbolic',
+        run(*linker(), '-m', 'armelf', '-shared', '-Bsymbolic',
             '--no-undefined', '--hash-style=sysv', '-T', str(ld_path),
             str(obj_g), str(obj_e), '-o', str(linked))
 

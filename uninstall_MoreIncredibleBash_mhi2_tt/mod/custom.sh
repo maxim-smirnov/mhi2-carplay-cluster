@@ -1,8 +1,8 @@
 #!/bin/sh
 # M.I.B. -> Advanced Settings -> Run Custom Script.  QNX 6.5 /bin/sh is ksh.
 # CarPlay uninstaller for the MHI2 TT.
-#   - put the stock mm-ipod back;
-#   - remove the files we added and own (jar, iAP2 capture, renderer, cursor, settings);
+#   - put the stock mm-ipod and btstack back;
+#   - remove the files we added and own (jar, iAP2 capture, renderer, cursor, wireless, settings);
 #   - switch back on the jars the install renamed to *.carplay-off.
 # Idempotent: re-running is a no-op once everything is restored.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
@@ -27,6 +27,8 @@ OFF=.carplay-off
 SBIN=/mnt/app/armle/usr/sbin
 HOOKS=/mnt/app/root/hooks
 LIB=libcarplay_iap2_capture.so
+BTSTACK=/mnt/app/eso/bin/apps/btstack
+WIRELESS=$HOOKS/wireless
 SWITCHES=/mnt/persist/carplay_tt
 
 echo "custom.sh: CarPlay (MHI2 TT) uninstall"
@@ -41,6 +43,14 @@ fi
 rm -f "$HOOKS/$LIB" "$HOOKS"/iap2-*.cfg "$HOOKS/maneuver_render" "$HOOKS/flag_atlas.rgba" \
     "$HOOKS/touch_cursor" ||
     { echo "FAILED remove the native files"; exit 1; }
+if grep -q 'carplay-tt btstack wrapper' "$BTSTACK" 2>/dev/null; then
+    [ -s "$WIRELESS/stock/btstack" ] ||
+        { echo "FAILED: no $WIRELESS/stock/btstack - left the wrapper in place"; exit 1; }
+    mv -f "$WIRELESS/stock/btstack" "$BTSTACK" || { echo "FAILED restore $BTSTACK"; exit 1; }
+    echo "  restored the stock $BTSTACK"
+fi
+rm -rf "$WIRELESS" "$WIRELESS.carplay-new" "$WIRELESS.carplay-old" ||
+    { echo "FAILED remove $WIRELESS"; exit 1; }
 rm -rf "$SWITCHES" || echo "  could not remove $SWITCHES"
 
 if [ -e "$JARS/$JAR" ]; then

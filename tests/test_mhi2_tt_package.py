@@ -9,6 +9,7 @@ import unittest
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+WIRELESS = ('wireless-daemon', 'wireless_autoconf', 'btstack_graft.bin', 'btstack_graft.json')
 
 
 class PackageTest(unittest.TestCase):
@@ -21,10 +22,12 @@ class PackageTest(unittest.TestCase):
         (self.build / 'mhi2_tt/libcarplay_iap2_capture.so').write_bytes(b'lib')
         (self.build / 'mhi2_tt/maneuver_render').write_bytes(b'renderer')
         (self.build / 'mhi2_tt/touch_cursor').write_bytes(b'cursor')
+        for name in WIRELESS:
+            (self.build / 'mhi2_tt' / name).write_bytes(name.encode())
 
     def package(self, **extra):
         env = dict(os.environ, SKIP_BUILD='1', BUILD_DIR=str(self.build), **extra)
-        for name in ('NO_CAPTURE', 'NO_RENDERER'):
+        for name in ('NO_CAPTURE', 'NO_RENDERER', 'NO_WIRELESS'):
             if name not in extra:
                 env.pop(name, None)
         return subprocess.run(['bash', str(ROOT / 'scripts/prepare_mhi2_tt_install.sh')],
@@ -41,11 +44,12 @@ class PackageTest(unittest.TestCase):
             'mod/custom.sh', 'mod/command.sh', 'mod/mm-ipod-wrapper.sh',
             'mod/carplay/carplay_hook_mhi2_tt.jar', 'mod/carplay/libcarplay_iap2_capture.so',
             'mod/carplay/maneuver_render', 'mod/carplay/flag_atlas.rgba',
-            'mod/carplay/touch_cursor',
+            'mod/carplay/touch_cursor', 'mod/btstack-wrapper.sh', 'mod/wireless-start.sh',
+            'mod/carplay/btstack_patcher.py', *(f'mod/carplay/{name}' for name in WIRELESS),
             'mod/carplay/VERSION', 'mod/carplay/SHA256SUMS'})
         self.assertEqual(renderer, b'renderer')
         self.assertIn(f'{hashlib.sha256(b"renderer").hexdigest()}  maneuver_render', sums)
-        self.assertEqual(len(sums.splitlines()), 6)
+        self.assertEqual(len(sums.splitlines()), 11)
         card = ROOT / 'install_MoreIncredibleBash_mhi2_tt/mod/custom.sh'
         self.assertEqual((self.build / 'install_mhi2_tt/mod/custom.sh').read_bytes(),
                          card.read_bytes())
@@ -56,13 +60,13 @@ class PackageTest(unittest.TestCase):
                              {'mod/custom.sh', 'mod/command.sh', 'mod/markers.txt'})
 
     def test_parts_left_out(self):
-        result = self.package(NO_CAPTURE='1', NO_RENDERER='1')
+        result = self.package(NO_CAPTURE='1', NO_RENDERER='1', NO_WIRELESS='1')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         carplay = {p.name for p in (self.build / 'install_mhi2_tt/mod/carplay').iterdir()}
         self.assertEqual(carplay, {'carplay_hook_mhi2_tt.jar', 'VERSION', 'SHA256SUMS'})
 
     def test_missing_output_fails(self):
-        for name in ('touch_cursor', 'maneuver_render'):
+        for name in ('wireless-daemon', 'touch_cursor', 'maneuver_render'):
             (self.build / 'mhi2_tt' / name).unlink()
             result = self.package()
             self.assertNotEqual(result.returncode, 0)

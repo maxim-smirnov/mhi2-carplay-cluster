@@ -40,6 +40,7 @@ The BSP client libraries (`libscreen`, `libEGL`, `libGLESv2`, `libOmxCore`) expo
 | `scripts/build_hook.sh` | `hook/`, `apac_decoder/`, `wireless/receiver_bridge/` | `build/wireless/libcarplay_hook.so` (+ `libcarplay_apac.so`) | Unified wired + wireless + audio + APAC hook build (always compiles the full feature set; wireless paths stay inert unless `CARPLAY_DIO_OWNER_MODE=wireless`). |
 | `scripts/build_hook_common.sh` | — | — | The one shared compile+verify core, `carplay_build_hook()`, sourced by `scripts/build_hook.sh`. |
 | `scripts/build_mhi2_capture.sh` | `hook/mhi2/`, shared RGD and bus | `build/mhi2_tt/libcarplay_iap2_capture.so` | Experimental TT capture/subscription; see [TT builds](#audi-tt-builds). |
+| `scripts/build_mhi2_wireless.sh` | `wireless/graft/`, `wireless/daemon/`, `wireless_autoconf.c` | `build/mhi2_tt/{btstack_graft.bin,btstack_graft.json,wireless_autoconf,wireless-daemon}` | Bluetooth part of wireless CarPlay on the TT; see [TT builds](#audi-tt-builds). |
 | `scripts/build_java.sh` | `java_patch/` (+ `java_patch_cn/*.patch`) + `java_resources/` | `build/carplay_hook.jar` (US/EU) + `build/carplay_hook_cn.jar` (CN), each with a `-build.json` receipt | Targets Foundation 1.1 with `-source 1.4 -target 1.4`. It takes no arguments. |
 | `scripts/build_renderers.sh [grid]` | `maneuver_render/`, `altscreen_render/`, `common/` | `build/maneuver_render`, `build/altscreen_render` (+ `build/libmaneuver_scene.a`) | The `grid` argument adds `-DCR_DEBUG_GRID` to the maneuver build. |
 | `scripts/apac_flags.sh` | — | — | The single source of the APAC compiler flags. The hook core and `apac_decoder/bench/build_qnx_bench.sh` both source it. |
@@ -182,9 +183,14 @@ its location. Keep this local input outside version control. Without it,
 ./scripts/audit_java_variants.sh
 QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_capture.sh
 QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_renderer.sh
+QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_mhi2_wireless.sh
 ```
 
-`make tt` (`scripts/prepare_mhi2_tt_install.sh`) builds the jar and both native parts and
+The last one also needs the toolchain image with Rust (`qnx-run.sh build rust`) for the daemon, and
+clang with an ARM linker for the graft: `ld.lld`, or `arm-none-eabi-ld`. `GRAFT_CC` and `GRAFT_LD`
+name others.
+
+`make tt` (`scripts/prepare_mhi2_tt_install.sh`) builds the jar and the native parts and
 writes the install, uninstall and tools cards; see [TT installation](DEPLOY_AND_RELEASE.md#audi-tt-installation).
 
 `java_patch_mhi2_tt/` overlays the shared `java_patch/` sources, like the CN
@@ -193,7 +199,8 @@ Classes in the TT's MMI-in-cluster skin live in `hmi.evohighmmikombi` instead of
 `hmi.evohigh`; the build renames them. Of the stock-class bytecode patches the TT jar
 gets `TouchpadWidgetPatch` and the `SDSHMIListener` part of `SDSCombiPatch`.
 
-These are off on the TT: wireless CarPlay, sound profiles and UpMix, preset shortcuts
+These are off on the TT: wireless CarPlay beyond its
+[Bluetooth part](DEPLOY_AND_RELEASE.md#audi-tt-wireless-carplay-bluetooth-part), sound profiles and UpMix, preset shortcuts
 and the map on the cluster. The CarPlay settings page has only the TT's own switches
 (`com.luka.carplay.tt.TtSettingsUi`). The TT uses the stock maneuver tile; see
 [TT route guidance](../cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance).

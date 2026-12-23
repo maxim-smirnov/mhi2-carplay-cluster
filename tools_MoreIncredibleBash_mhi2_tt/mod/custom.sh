@@ -30,12 +30,12 @@ HOOKS=$APP/root/hooks
 ETC=/mnt/system/etc
 DMDT=$APP/eso/bin/apps/dmdt
 CARD=${D%/mod}
-KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk carplay_tt_keys carplay_tt_dest carplay_tt_vehicle carplay_tt_diesel carplay_tt_cursor carplay_tt_cover carplay_tt_calls carplay_tt_siri"
+KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk carplay_tt_keys carplay_tt_dest carplay_tt_vehicle carplay_tt_diesel carplay_tt_cursor carplay_tt_cover carplay_tt_calls carplay_tt_siri carplay_tt_wireless"
 # These have a row on the CarPlay settings page, which keeps them in persistent storage.
 SWITCHES=/mnt/persist/carplay_tt
 marker() {
     case $1 in
-    carplay_tt_rgi|carplay_tt_dest|carplay_tt_vehicle|carplay_tt_diesel|carplay_tt_keys|carplay_tt_cursor|carplay_tt_cover|carplay_tt_calls|carplay_tt_siri) echo "$SWITCHES/$1" ;;
+    carplay_tt_rgi|carplay_tt_dest|carplay_tt_vehicle|carplay_tt_diesel|carplay_tt_keys|carplay_tt_cursor|carplay_tt_cover|carplay_tt_calls|carplay_tt_siri|carplay_tt_wireless) echo "$SWITCHES/$1" ;;
     *) echo "$APP/$1" ;;
     esac
 }
@@ -93,7 +93,7 @@ if can_write "$CARD"; then
     echo "date $(date 2>&1)" > "$OUT/info.txt"
     run train.txt cat /net/rcc/mnt/efs-persist/SWDL/CachedTrain.txt
     run e2p_train.txt on -f rcc /usr/apps/modifyE2P r 3A0 19
-    run files.txt ls -la "$SBIN" "$HOOKS" "$APP/eso/hmi/lsd/jars" "$APP" "$SWITCHES"
+    run files.txt ls -la "$SBIN" "$HOOKS" "$HOOKS/wireless" "$APP/eso/bin/apps/btstack" "$APP/eso/hmi/lsd/jars" "$APP" "$SWITCHES"
     run pidin_ar.txt pidin ar
     run sloginfo.txt sloginfo
     run dev_ipod.txt ls -l /dev/ipod*
@@ -132,6 +132,8 @@ for k in $KNOWN; do [ -e "$(marker "$k")" ] && on="$on $k"; done
 echo "  jar:       $(state "$APP/eso/hmi/lsd/jars/carplay_hook_mhi2_tt.jar")"
 echo "  mm-ipod:   $ipod (mm-ipod.orig: $(state "$SBIN/mm-ipod.orig"))"
 echo "  capture:   $(state "$HOOKS/libcarplay_iap2_capture.so")  renderer: $(state "$HOOKS/maneuver_render")  cursor: $(state "$HOOKS/touch_cursor")"
+if grep -q 'carplay-tt btstack wrapper' "$APP/eso/bin/apps/btstack" 2>/dev/null; then bt=wrapper; else bt=stock; fi
+echo "  btstack:   $bt"
 echo "  markers:  ${on:- none}"
 pidin ar 2>/dev/null > "$SRC/carplay_tt_pidin.$$"
 echo "  running:   mm-ipod: $(grep -c 'mm-ipod' "$SRC/carplay_tt_pidin.$$")  renderer: $(grep -c 'maneuver_render' "$SRC/carplay_tt_pidin.$$")  cursor: $(grep -c 'touch_cursor' "$SRC/carplay_tt_pidin.$$")"
@@ -154,4 +156,5 @@ show "$SRC/maneuver_render.log" 'platform_kd: OK'
 show "$SRC/touch_cursor.log" 'FAIL'
 show "$SRC/touch_cursor.log" 'touch_cursor: ready'
 show "$SRC/carplay_java.log" 'CursorPad'
+show "$SRC/carplay_wireless.log" '[a-z]'
 [ -n "$OUT" ] && echo "DONE: saved to $OUT" || echo "DONE (nothing saved)"
