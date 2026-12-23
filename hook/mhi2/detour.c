@@ -7,6 +7,7 @@
 #include "../framework/logging.h"
 #include <sys/elf.h>
 #include <process.h>
+#include <sys/dispatch.h>
 #include <sys/mman.h>
 
 #if !defined(__QNX__) || !defined(__arm__)
@@ -105,10 +106,14 @@ static int identify_last(void *instance, void *packet) {
     return rc;
 }
 
-static void install_subscription(const uint8_t *base, void *handle, size_t page_size) {
+static bool requests_enabled(void) {
     const char *rgi = getenv("MHI2_RGI_SUBSCRIBE");
     const char *dest = getenv("MHI2_DEST_SHARE");
-    bool enabled = (rgi && !strcmp(rgi, "1")) || (dest && !strcmp(dest, "1"));
+    return (rgi && !strcmp(rgi, "1")) || (dest && !strcmp(dest, "1"));
+}
+
+static void install_subscription(const uint8_t *base, void *handle, size_t page_size) {
+    bool enabled = requests_enabled();
     const char *device = getenv("MHI2_IAP2_DEVICE");
     if (!enabled || !device || strncmp(device, "/dev/ipod", 9)) return;
     uint32_t *table = dlsym(handle, "ident_info_funcs");
@@ -183,7 +188,8 @@ static void install_capture(void *handle, const char *filename, int mode) {
         return;
     }
     uint8_t *site = (uint8_t *)base + MHI2_CAPTURE_VA;
-    uintptr_t start = (uintptr_t)site / (uintptr_t)page_size * (uintptr_t)page_size;
+    uint8_t *unknown_id = (uint8_t *)base + MHI2_UNKNOWN_ID_VA; /* below the capture site */
+    uintptr_t start = (uintptr_t)unknown_id / (uintptr_t)page_size * (uintptr_t)page_size;
     uintptr_t end = ((uintptr_t)site + 8 + (uintptr_t)page_size - 1) /
                     (uintptr_t)page_size * (uintptr_t)page_size;
     size_t span = (size_t)(end - start);
@@ -191,14 +197,14 @@ static void install_capture(void *handle, const char *filename, int mode) {
         end > (uintptr_t)base + MHI2_TEXT_VA + MHI2_TEXT_SIZE) {
         dlclose(pin);
         munmap(trampoline, (size_t)page_size);
-        LOG_WARN(LOG_MODULE, "Capture page is not wholly inside verified driver text");
+        LOG_WARN(LOG_MODULE, "Capture pages are not wholly inside verified driver text");
         return;
     }
 
-    /* Do not assume the loader's text mapping is private. Copy this verified
-     * text-only page to an anonymous mapping at the SAME virtual address.
+    /* Do not assume the loader's text mapping is private. Copy these verified
+     * text-only pages to an anonymous mapping at the SAME virtual address.
      * No driver worker has started yet; all original instructions/literals
-     * in the page are restored before the initial dlopen returns. */
+     * in the pages are restored before the initial dlopen returns. */
     uint8_t *copy = malloc(span);
     if (!copy) {
         dlclose(pin);
@@ -219,11 +225,22 @@ static void install_capture(void *handle, const char *filename, int mode) {
     free(copy);
 
     uint32_t original[2];
+    const uint32_t reject = MHI2_UNKNOWN_ID_OLD, accept = MHI2_UNKNOWN_ID_NEW;
     uint32_t branch[2] = {0xe51ff004u, (uint32_t)(uintptr_t)trampoline}; /* ldr pc,[pc,#-4] */
+    if (memcmp(unknown_id, &reject, sizeof(reject))) {
+        /* Cannot happen after the text checksum; leave the driver as it was. */
+        LOG_WARN(LOG_MODULE, "Unexpected instruction at driver+0x%X, capture disabled", MHI2_UNKNOWN_ID_VA);
+        if (mprotect((void *)start, span, PROT_READ | PROT_EXEC))
+            LOG_ERROR(LOG_MODULE, "Cannot restore private driver page to RX errno=%d", errno);
+        g_pinned_driver = pin;
+        return;
+    }
     memcpy(original, site, sizeof(original));
+    memcpy(unknown_id, &accept, sizeof(accept));
     memcpy(site, branch, sizeof(branch));
     if (sync_code((void *)start, span)) {
         memcpy(site, original, sizeof(original));
+        memcpy(unknown_id, &reject, sizeof(reject));
         if (sync_code((void *)start, span))
             LOG_ERROR(LOG_MODULE, "Driver instruction-cache rollback failed errno=%d", errno);
         LOG_WARN(LOG_MODULE, "Capture code synchronization failed; restored original instructions");
@@ -254,4 +271,22 @@ HOOK_EXPORT void *dlopen(const char *filename, int mode) {
     }
     errno = saved_errno;
     return handle;
+}
+
+/* transport.c opens mm-ipod's own node from inside mm-ipod. QNX skips a server's own
+ * names when that server resolves a path, unless it attached them with this flag, and
+ * the open fails with ENOENT. mm-ipod attaches /dev/ipod# before it loads the driver.
+ * Our worker is not one of its server threads, so it cannot wait on itself. */
+HOOK_EXPORT int resmgr_attach(dispatch_t *dpp, resmgr_attr_t *attr, const char *path,
+                              enum _file_type type, unsigned flags,
+                              const resmgr_connect_funcs_t *connect_funcs,
+                              const resmgr_io_funcs_t *io_funcs, RESMGR_HANDLE_T *handle) {
+    static int (*real)(dispatch_t *, resmgr_attr_t *, const char *, enum _file_type, unsigned,
+                       const resmgr_connect_funcs_t *, const resmgr_io_funcs_t *,
+                       RESMGR_HANDLE_T *);
+    if (!real) *(void **)&real = dlsym(RTLD_NEXT, "resmgr_attach");
+    if (!real) { errno = ENOSYS; return -1; }
+    if (path && !strncmp(path, "/dev/ipod", 9) && requests_enabled() && enabled_in_mm_ipod())
+        flags |= _RESMGR_FLAG_SELF;
+    return real(dpp, attr, path, type, flags, connect_funcs, io_funcs, handle);
 }

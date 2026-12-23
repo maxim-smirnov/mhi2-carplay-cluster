@@ -8,6 +8,14 @@
 #define MHI2_TEXT_VA        0x04d54u
 #define MHI2_TEXT_SIZE      0x1d32cu
 #define MHI2_TEXT_CRC32     0xb53c3c17u
+/* link_handle_reply answers EINVAL (mov r0, #22) for a message id that is not in the
+ * driver's own table, such as route guidance 0x52xx and destination 0x10DB. The caller
+ * then leaves before MHI2_CAPTURE_VA and never returns the packet to the receive pool,
+ * so a few such messages stop all input. With 0 the message goes on to the capture
+ * point and the stock switch ignores it and recycles the packet. */
+#define MHI2_UNKNOWN_ID_VA  0x11b04u
+#define MHI2_UNKNOWN_ID_OLD 0xe3a00016u /* mov r0, #22 */
+#define MHI2_UNKNOWN_ID_NEW 0xe3a00000u /* mov r0, #0 */
 #define MHI2_CAPTURE_VA     0x1340cu
 #define MHI2_RESUME_VA      0x13414u
 #define MHI2_IDENT_TABLE_VA 0xa9c40u

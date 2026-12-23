@@ -1,6 +1,7 @@
 {
     global:
         dlopen;
+        resmgr_attach;
         carplay_on_iap2_msg;
     local:
         *;

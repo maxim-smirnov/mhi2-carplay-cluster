@@ -47,7 +47,9 @@ int mhi2_transport_send(const uint8_t *frame, size_t len) {
         read_be16(frame + 2) != len || !known_request(read_be16(frame + 4), len))
         return EINVAL;
     if (arm_timeout()) return errno;
-    int fd = open(device, O_RDWR | O_NONBLOCK);
+    /* The node is a directory (it holds eap/), so an open for writing fails with
+     * EISDIR. A message does not need write access. */
+    int fd = open(device, O_RDONLY | O_NONBLOCK);
     int error = errno;
     cancel_timeout();
     if (fd == -1) return error;

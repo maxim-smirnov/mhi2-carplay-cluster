@@ -29,7 +29,7 @@ static int mock_timeout(clockid_t clock, int flags, const void *event,
 }
 static int mock_open(const char *path, int flags) {
     assert(armed && !strcmp(path, "/dev/ipod0"));
-    assert(flags == (O_RDWR | O_NONBLOCK));
+    assert(flags == (O_RDONLY | O_NONBLOCK)); /* a directory node: EISDIR for writing */
     ++opens;
     errno = open_error;
     return open_error ? -1 : 27;

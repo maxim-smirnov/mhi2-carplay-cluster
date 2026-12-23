@@ -324,8 +324,15 @@ What a shared place does depends on the coding:
   press the knob for "Destination details" and "Start route guidance".
 
 Requests are off by default; passive capture comes first on the car. The CarLife
-config is never changed. `/dev/ipod0` is `mm-ipod`'s default node for the first
-device (`/dev/ipod#`); check it on the unit.
+config is never changed. Requests go through `/dev/ipod0`, `mm-ipod`'s default node
+for the first device (`/dev/ipod#`). `mm-ipod` opens its own node there, so with
+requests on, the library adds `_RESMGR_FLAG_SELF` when the node is attached; the node
+is a directory and only opens read-only.
+
+The stock driver answers a message ID it does not know, such as route guidance and
+destination messages, with an error and never frees its receive buffer. After about
+ten of them it stops receiving. The capture changes that one result in memory, so the
+message reaches the capture point and the buffer is reused.
 
 Logs: `/tmp/carplay_mm_ipod.log` for the capture (the common `carplay_verbose`
 marker enables INFO) and `/tmp/maneuver_render.log` for the renderer, with the
