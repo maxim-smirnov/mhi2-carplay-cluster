@@ -279,6 +279,9 @@ wireless_install() {
     "$mp" -X heapsize=32M "$RES/btstack_patcher.py" check "$RES" "$src" > /dev/null || {
         echo "  note: this btstack is not supported; wireless CarPlay left out"
         wireless_uninstall; return; }
+    # Without the firewall lines no phone gets through, so this comes before any change.
+    mount -uw /mnt/system 2>/dev/null ||
+        { echo "FAILED remount system (Bluetooth and CarPlay are unchanged)"; return 1; }
     # Where the receiver library finds its functions in this unit's libairplay.so.
     new=$WIRELESS.carplay-new
     rm -rf "$new"
@@ -312,7 +315,6 @@ wireless_install() {
         { rm -f "$DIO.carplay-new"; echo "FAILED install the dio_manager wrapper"; return 1; }
     echo "  $WIRELESS"
     echo "  $BTSTACK, $DIO (wrappers; the stock binaries are in wireless/stock)"
-    mount -uw /mnt/system 2>/dev/null || { echo "FAILED remount system"; return 1; }
     edit_firewall add
 }
 

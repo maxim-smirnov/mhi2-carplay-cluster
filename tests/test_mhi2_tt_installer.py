@@ -400,6 +400,14 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assert_wireless_removed()
 
+    def test_firewall_that_cannot_change_leaves_bluetooth_alone(self):
+        self.add_wireless()
+        self.command('mount', 'case $2 in */system) exit 1 ;; esac')
+        result = self.run_card()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('FAILED remount system', result.stdout)
+        self.assert_wireless_removed()
+
     def test_uninstall_cleans_the_ssh_installers_firewall_copy(self):
         self.add_wireless()
         for how in ({'uninstall': True}, {'action': 'uninstall'}):
