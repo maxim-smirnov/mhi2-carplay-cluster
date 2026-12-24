@@ -7,7 +7,9 @@
 #   NO_CAPTURE=1 / NO_RENDERER=1                          # leave that part off the card (the cursor goes with the renderer)
 #   NO_WIRELESS=1                                         # leave wireless CarPlay off the card
 #
-# Output: build/install_mhi2_tt/mod/ + build/install_mhi2_tt.zip
+# Output: build/card_mhi2_tt/ + build/card_mhi2_tt.zip: everything on one card, to copy over
+#         a M.I.B. 3.7.1 card. The same parts as separate cards:
+#         build/install_mhi2_tt/mod/ + build/install_mhi2_tt.zip
 #         build/uninstall_mhi2_tt/mod/ + build/uninstall_mhi2_tt.zip
 #         build/tools_mhi2_tt/mod/ + build/tools_mhi2_tt.zip
 # Copy mod/ (or the zip's contents) to the root of an empty FAT32 card.
@@ -43,7 +45,8 @@ fi
 INSTALL="$BUILD/install_mhi2_tt"
 UNINSTALL="$BUILD/uninstall_mhi2_tt"
 TOOLS="$BUILD/tools_mhi2_tt"
-rm -rf "$INSTALL" "$INSTALL.zip" "$UNINSTALL" "$UNINSTALL.zip" "$TOOLS" "$TOOLS.zip"
+CARD="$BUILD/card_mhi2_tt"
+rm -rf "$INSTALL" "$INSTALL.zip" "$UNINSTALL" "$UNINSTALL.zip" "$TOOLS" "$TOOLS.zip" "$CARD" "$CARD.zip"
 mkdir -p "$INSTALL/mod/carplay" "$UNINSTALL/mod" "$TOOLS/mod"
 
 SRC="$PROJECT_DIR/install_MoreIncredibleBash_mhi2_tt/mod"
@@ -63,20 +66,26 @@ cp "$PROJECT_DIR/tools_MoreIncredibleBash_mhi2_tt/mod/"* "$TOOLS/mod/"
 VERSION="$(git -C "$PROJECT_DIR" describe --always --dirty 2>/dev/null || echo unknown) $(date -u +%Y-%m-%dT%H:%MZ)"
 echo "$VERSION" > "$INSTALL/mod/carplay/VERSION"
 
-python3 -I - "$INSTALL" "$UNINSTALL" "$TOOLS" <<'PY'
-import hashlib, pathlib, sys, zipfile
-install, uninstall, tools = (pathlib.Path(p) for p in sys.argv[1:])
+python3 -I - "$INSTALL" "$UNINSTALL" "$TOOLS" "$CARD" "$PROJECT_DIR" <<'PY'
+import hashlib, pathlib, shutil, sys, zipfile
+install, uninstall, tools, one, project = (pathlib.Path(p) for p in sys.argv[1:])
 carplay = install / 'mod/carplay'
 sums = ''.join(f'{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n'
                for f in sorted(carplay.iterdir()) if f.name != 'SHA256SUMS')
 (carplay / 'SHA256SUMS').write_text(sums)
-for card in (install, uninstall, tools):
+skip = shutil.ignore_patterns('.DS_Store')
+shutil.copytree(project / 'card_MoreIncredibleBash_mhi2_tt', one, ignore=skip)
+shutil.copytree(project / 'rescue_MoreIncredibleBash_mhi2_tt', one / 'rescue', ignore=skip)
+for name, card in (('install', install), ('uninstall', uninstall), ('tools', tools)):
+    shutil.copytree(card / 'mod', one / 'mod' / name)
+for card in (install, uninstall, tools, one):
     with zipfile.ZipFile(f'{card}.zip', 'w', zipfile.ZIP_DEFLATED) as z:
-        for f in sorted((card / 'mod').rglob('*')):
+        for f in sorted(card.rglob('*')):
             if f.is_file():
                 z.write(f, f.relative_to(card).as_posix())
 PY
 
+echo "One card:       $CARD  ($CARD.zip)"
 echo "Install card:   $INSTALL/mod  ($INSTALL.zip)"
 echo "Uninstall card: $UNINSTALL/mod  ($UNINSTALL.zip)"
 echo "Tools card:     $TOOLS/mod  ($TOOLS.zip)"

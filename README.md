@@ -65,16 +65,16 @@ The CarPlay map in the cluster, UpMix and sound profiles, and app presets are no
 
 **Status:** tested on the host and in an emulator running the TT firmware, not yet in a car.
 
-**Install:** there is no download yet, so build the cards yourself. You need the TT's stock HMI jar and the QNX toolchain, see [TT builds](docs/build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds).
+**Install:** there is no download yet, so build the card yourself. You need the TT's stock HMI jar and the QNX toolchain, see [TT builds](docs/build-and-deploy/BUILD_SYSTEM.md#audi-tt-builds).
 
 ```sh
-# install, uninstall and tools cards in build/
+# the card, in build/card_mhi2_tt/
 JXE2JAR=/path/to/jxe2jar QNX_TOOLCHAIN_VARIANT=8.5 make tt
 # host tests
 make test-tt
 ```
 
-Copy the install card's `mod/` folder to an empty FAT32 card and run it from M.I.B. The installer accepts only `MHI2` units of the `AU43x` train, and the uninstall card puts the stock files back. The [installation guide](docs/build-and-deploy/DEPLOY_AND_RELEASE.md#audi-tt-installation) has the details, including the tools card, which collects logs.
+Copy the contents of `build/card_mhi2_tt/` over a M.I.B. 3.7.1 card and run it from M.I.B. The first run installs, every later one saves logs to the card, and the word `uninstall` in `mod/action.txt` puts the stock files back. It accepts only `MHI2` units of the `AU43x` train. The [installation guide](docs/build-and-deploy/DEPLOY_AND_RELEASE.md#audi-tt-installation) has the details.
 
 More: [route guidance on the TT](docs/cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance) · [Java changes](java_patch_mhi2_tt/README.md) · [rescue card](rescue_MoreIncredibleBash_mhi2_tt/README.md)
 

@@ -29,7 +29,7 @@ SBIN=$APP/armle/usr/sbin
 HOOKS=$APP/root/hooks
 ETC=/mnt/system/etc
 DMDT=$APP/eso/bin/apps/dmdt
-CARD=${D%/mod}
+CARD=${CARPLAY_CARD:-${D%/mod}}
 KNOWN="carplay_verbose carplay_tt_rgi carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk carplay_tt_keys carplay_tt_dest carplay_tt_vehicle carplay_tt_diesel carplay_tt_cursor carplay_tt_cover carplay_tt_calls carplay_tt_siri carplay_tt_wireless"
 # These have a row on the CarPlay settings page, which keeps them in persistent storage.
 SWITCHES=/mnt/persist/carplay_tt

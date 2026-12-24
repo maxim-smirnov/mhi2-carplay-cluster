@@ -125,7 +125,7 @@ class InstallerTest(unittest.TestCase):
 
     def test_no_printf_in_unit_scripts(self):
         # The unit has no printf: no ksh builtin and no binary on any PATH.
-        for card in ('install', 'uninstall', 'tools', 'rescue'):
+        for card in ('card', 'install', 'uninstall', 'tools', 'rescue'):
             for path in (ROOT / f'{card}_MoreIncredibleBash_mhi2_tt').rglob('*.sh'):
                 for number, line in enumerate(path.read_text().splitlines(), 1):
                     code = line.split('#', 1)[0] if line.lstrip().startswith('#') else line

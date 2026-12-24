@@ -237,20 +237,32 @@ Merged originals were removed from the tree after this note absorbed them; they 
 The TT card installs `carplay_hook_mhi2_tt.jar`, the iAP2 capture
 (`libcarplay_iap2_capture.so`), the maneuver renderer (`maneuver_render`) with the
 touchpad cursor, and the [first parts of wireless CarPlay](#audi-tt-wireless-carplay).
-Build them and write the cards:
+Build them and write the card:
 
 ```sh
 JXE2JAR=/path/to/jxe2jar QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/prepare_mhi2_tt_install.sh
 ```
 
-This (or `make tt`) writes `build/install_mhi2_tt/mod/`, `build/uninstall_mhi2_tt/mod/`
-and `build/tools_mhi2_tt/mod/`, each with a zip next to it. `SKIP_BUILD=1` reuses what `build/` holds; `NO_CAPTURE=1`,
+This (or `make tt`) writes `build/card_mhi2_tt/`, one card for everything. Copy its contents
+over a M.I.B. 3.7.1 card. What a run does depends on the unit:
+
+- **First run**, or a card with another version: saves the stock state to `<card>/tt_logs/`,
+  installs, and turns on full logs (`carplay_verbose`).
+- **Later runs**: save logs to the next `<card>/tt_logs/NNN/` and print a summary.
+- `uninstall` instead of `auto` in `mod/action.txt`: saves the logs, then removes everything.
+- The `rescue` folder has the files for a unit whose HMI does not boot. They do nothing there;
+  copy them to the card's root only when needed.
+
+The installed version is kept in `/mnt/persist/carplay_tt/installed`.
+
+The same parts also come as separate cards, `build/install_mhi2_tt/mod/`,
+`build/uninstall_mhi2_tt/mod/` and `build/tools_mhi2_tt/mod/`, each with a zip next to it. `SKIP_BUILD=1` reuses what `build/` holds; `NO_CAPTURE=1`,
 `NO_RENDERER=1` or `NO_WIRELESS=1` leaves that part off the card. The install card carries a
 `VERSION` (printed by the installer) and `SHA256SUMS`.
 
 ### Install
 
-Unplug the phone, then copy `mod/` to the root of an empty FAT32 card. Run
+Unplug the phone. Run
 **GEM → M.I.B. → Advanced Settings → Run Custom Script** (or **Run individual
 script** on older M.I.B. versions), read the log on screen, and restart the
 unit fully. Before changing anything the installer:

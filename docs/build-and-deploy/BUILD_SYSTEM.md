@@ -192,7 +192,7 @@ clang with an ARM linker for the graft: `ld.lld`, or `arm-none-eabi-ld`. `GRAFT_
 name others.
 
 `make tt` (`scripts/prepare_mhi2_tt_install.sh`) builds the jar and the native parts and
-writes the install, uninstall and tools cards; see [TT installation](DEPLOY_AND_RELEASE.md#audi-tt-installation).
+writes the card; see [TT installation](DEPLOY_AND_RELEASE.md#audi-tt-installation).
 
 `java_patch_mhi2_tt/` overlays the shared `java_patch/` sources, like the CN
 variant; its [README](../../java_patch_mhi2_tt/README.md) lists every change. Output is `build/carplay_hook_mhi2_tt.jar`.

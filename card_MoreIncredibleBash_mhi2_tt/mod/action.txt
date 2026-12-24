@@ -1,0 +1,5 @@
+# Normally leave this file alone: a run installs when this version is not on the unit yet,
+# and saves logs to tt_logs/ when it is. Other words:
+#   uninstall  save logs, then remove everything and put the stock files back
+#   install    install again
+auto

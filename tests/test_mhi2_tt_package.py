@@ -60,6 +60,13 @@ class PackageTest(unittest.TestCase):
         with zipfile.ZipFile(self.build / 'tools_mhi2_tt.zip') as z:
             self.assertEqual(set(z.namelist()),
                              {'mod/custom.sh', 'mod/command.sh', 'mod/markers.txt'})
+        with zipfile.ZipFile(self.build / 'card_mhi2_tt.zip') as z:
+            one = set(z.namelist())
+        self.assertEqual({n for n in one if n.startswith('mod/install/')},
+                         {n.replace('mod/', 'mod/install/', 1) for n in names})
+        self.assertLessEqual({'README.txt', 'mod/custom.sh', 'mod/command.sh', 'mod/action.txt',
+                              'mod/tools/custom.sh', 'mod/uninstall/custom.sh',
+                              'rescue/Swdlautorun.txt', 'rescue/Launcher/stuff.sh'}, one)
 
     def test_parts_left_out(self):
         result = self.package(NO_CAPTURE='1', NO_RENDERER='1', NO_WIRELESS='1')
