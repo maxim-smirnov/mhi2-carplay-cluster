@@ -66,6 +66,8 @@ WIRELESS_FILES="wireless-daemon wireless_autoconf btstack_graft.bin btstack_graf
 PROFILE=airplay210.profile
 # The switches of the CarPlay settings page; an install keeps them.
 SWITCHES=/mnt/persist/carplay_tt
+# The receiver keeps the pairing with each iPhone here; the stock software has no such folder.
+PAIRING=/mnt/persist/carplay
 # The unit loads one of these, depending on how it is online.
 PF_FILES="/mnt/system/etc/pf.conf /mnt/system/etc/pf.ecm0.conf /mnt/system/etc/pf.mlan0.conf /mnt/system/etc/pf.ppp0.conf"
 STOCK_IAP2=${STOCK_IAP2:-/etc/mm/iap2.cfg}
@@ -182,7 +184,7 @@ native_install() {
     fi
     if [ "$IPOD_STATE" = stock ]; then
         t=$SBIN/mm-ipod.orig.carplay-new.$$
-        if ! { cp "$SBIN/mm-ipod" "$t" && chmod 755 "$t" && mv -f "$t" "$SBIN/mm-ipod.orig"; }; then
+        if ! { cp -p "$SBIN/mm-ipod" "$t" && mv -f "$t" "$SBIN/mm-ipod.orig" && sync; }; then
             rm -f "$t"; echo "FAILED keep the stock mm-ipod as mm-ipod.orig"; return 1
         fi
     fi
@@ -238,12 +240,13 @@ edit_firewall() {
     for f in $PF_FILES; do
         [ -f "$f" ] || continue
         t=$f.carplay-new
+        cp -p "$f" "$t" || { rm -f "$t"; echo "FAILED copy $f"; return 1; }    # keeps the mode
         if [ $1 = add ]; then
             sed -f "$D/wireless-firewall.sed" "$f" > "$t" && grep -q 'carplay-tt$' "$t"
         else
-            grep -q 'carplay-tt$' "$f" || continue
+            grep -q 'carplay-tt$' "$f" || { rm -f "$t"; continue; }
             sed '/carplay-tt$/d' "$f" > "$t" && [ -s "$t" ]
-        fi && chmod 644 "$t" && mv -f "$t" "$f" || { rm -f "$t"; echo "FAILED edit $f"; return 1; }
+        fi && mv -f "$t" "$f" || { rm -f "$t"; echo "FAILED edit $f"; return 1; }
         echo "  $f ($1 the CarPlay ports)"
     done
 }
@@ -274,11 +277,11 @@ wireless_install() {
         echo "  note: this CarPlay receiver is not supported; wireless CarPlay left out"
         wireless_uninstall; return; }
 
-    if ! { cp "$src" "$new/stock/btstack" && cp "$dio" "$new/stock/dio_manager" &&
+    if ! { cp -p "$src" "$new/stock/btstack" && cp -p "$dio" "$new/stock/dio_manager" &&
            "$mp" -X heapsize=32M "$RES/btstack_patcher.py" patch "$RES" "$src" "$new/btstack" > /dev/null &&
            cp "$RES/wireless-daemon" "$RES/wireless_autoconf" "$RES/libcarplay_receiver.so" \
               "$D/wireless-start.sh" "$new/" &&
-           chmod 755 "$new"/stock/* "$new"/* && mv -f "$new/$PROFILE" "$HOOKS/" &&
+           chmod 755 "$new"/[!s]* "$new/wireless-start.sh" && mv -f "$new/$PROFILE" "$HOOKS/" &&
            cp "$D/btstack-wrapper.sh" "$BTSTACK.carplay-new" && chmod 755 "$BTSTACK.carplay-new" &&
            cp "$D/dio-wrapper.sh" "$DIO.carplay-new" && chmod 755 "$DIO.carplay-new"; }; then
         rm -rf "$new" "$BTSTACK.carplay-new" "$DIO.carplay-new"
@@ -480,7 +483,7 @@ uninstall)
     wireless_uninstall || exit 1
     rm -f "$DEST" "$JARS/._$JAR" || { echo "FAILED remove $DEST"; exit 1; }
     echo "  removed $DEST"
-    rm -rf "$SWITCHES" || echo "  could not remove $SWITCHES"
+    rm -rf "$SWITCHES" "$PAIRING" || echo "  could not remove $SWITCHES"
     for j in $OFF_JARS; do
         if [ -e "$JARS/$j$OFF" ] && [ ! -e "$JARS/$j" ]; then
             mv -f "$JARS/$j$OFF" "$JARS/$j" || { echo "FAILED switch on $JARS/$j"; exit 1; }

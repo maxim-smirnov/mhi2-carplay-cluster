@@ -246,7 +246,8 @@ JXE2JAR=/path/to/jxe2jar QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/prepare_mhi2_tt_ins
 This (or `make tt`) writes `build/card_mhi2_tt/`, one card for everything. Copy its contents
 over a M.I.B. 3.7.1 card. What a run does depends on the unit:
 
-- **First run**, or a card with another version: saves the stock state to `<card>/tt_logs/`,
+- **First run**, or a card with another version: copies every stock file it will change to
+  `<card>/backup/` (without that copy it does not install), saves the stock state to `<card>/tt_logs/`,
   installs, and turns on full logs (`carplay_verbose`).
 - **Later runs**: save logs to the next `<card>/tt_logs/NNN/` and print a summary.
 - `uninstall` instead of `auto` in `mod/action.txt`: saves the logs, then removes everything.
@@ -254,6 +255,20 @@ over a M.I.B. 3.7.1 card. What a run does depends on the unit:
   copy them to the card's root only when needed.
 
 The installed version is kept in `/mnt/persist/carplay_tt/installed`.
+
+What an install changes, and where the original is:
+
+| Stock file | Kept on the unit | On the card |
+|---|---|---|
+| `/mnt/app/armle/usr/sbin/mm-ipod` | `mm-ipod.orig` next to it | `backup/mm-ipod` |
+| `/mnt/app/eso/bin/apps/btstack`, `dio_manager` | `/mnt/app/root/hooks/wireless/stock/` | `backup/` |
+| `/mnt/system/etc/pf*.conf` | five added lines with a mark, the rest is as it was | `backup/` |
+| the HMI's `lsd.jxe` | not changed, the jar is loaded before it | |
+
+If the unit's own copy of a program is missing, the card's uninstall takes it from `backup/`.
+The uninstall also deletes `/mnt/persist/carplay_tt` and `/mnt/persist/carplay` (switches, the
+wireless pairing). The options from the settings page stay in the HMI's own settings storage;
+without the jar nothing reads them.
 
 The same parts also come as separate cards, `build/install_mhi2_tt/mod/`,
 `build/uninstall_mhi2_tt/mod/` and `build/tools_mhi2_tt/mod/`, each with a zip next to it. `SKIP_BUILD=1` reuses what `build/` holds; `NO_CAPTURE=1`,

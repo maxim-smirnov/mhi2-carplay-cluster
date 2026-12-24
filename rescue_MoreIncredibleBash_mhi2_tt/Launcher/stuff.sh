@@ -36,6 +36,19 @@ on -f mmx /bin/sh -c "grep -q 'carplay-tt mm-ipod wrapper' $CPI && [ -f $CPI.ori
 sync 2>/dev/null
 ls -l /net/mmx$CPI* 2>&1 | $TEE -i -a $LOG
 
+# The same for Bluetooth (btstack) and the CarPlay receiver (dio_manager).
+echo -ne "\n--- CarPlay TT rescue: restoring the stock btstack and dio_manager --\n" | $TEE -i -a $LOG
+CPA=/mnt/app/eso/bin/apps
+CPS=/mnt/app/root/hooks/wireless/stock
+for f in btstack dio_manager; do
+    if grep -q "carplay-tt $f wrapper" /net/mmx$CPA/$f 2>/dev/null && [ -s /net/mmx$CPS/$f ]; then
+        mv -f /net/mmx$CPS/$f /net/mmx$CPA/$f 2>/dev/null
+    fi
+    on -f mmx /bin/sh -c "grep -q 'carplay-tt $f wrapper' $CPA/$f && [ -s $CPS/$f ] && mv -f $CPS/$f $CPA/$f; sync" 2>/dev/null
+done
+sync 2>/dev/null
+ls -l /net/mmx$CPA/btstack /net/mmx$CPA/dio_manager 2>&1 | $TEE -i -a $LOG
+
 echo -ne "\n--- Load PNG to display during finalscript --\n" | $TEE -i -a $LOG
 ${2}/apps/showimage -load 0 ${2}/mod/images/showimage/ finalscript.png SWDL
 echo -ne "\n--- Running basic backup --------------------\n" | $TEE -i -a $LOG

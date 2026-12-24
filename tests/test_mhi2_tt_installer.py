@@ -150,11 +150,14 @@ class InstallerTest(unittest.TestCase):
             with self.subTest(how=how):
                 switch.parent.mkdir(parents=True)
                 switch.touch()
+                pairing = self.root / 'persist/carplay/pairing'
+                pairing.mkdir(parents=True)
                 other.touch()
                 self.assertEqual(self.run_card().returncode, 0)
                 self.assertTrue(switch.exists())
                 self.assertEqual(self.run_card(**how).returncode, 0)
                 self.assertFalse(switch.parent.exists())
+                self.assertFalse(pairing.exists())
                 self.assertTrue(other.exists())
 
     def test_card_uninstaller_switches_jars_back_on(self):

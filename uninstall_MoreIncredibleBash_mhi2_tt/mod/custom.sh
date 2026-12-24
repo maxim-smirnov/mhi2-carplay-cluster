@@ -31,6 +31,7 @@ APPS=/mnt/app/eso/bin/apps
 PF_FILES="/mnt/system/etc/pf.conf /mnt/system/etc/pf.ecm0.conf /mnt/system/etc/pf.mlan0.conf /mnt/system/etc/pf.ppp0.conf"
 WIRELESS=$HOOKS/wireless
 SWITCHES=/mnt/persist/carplay_tt
+PAIRING=/mnt/persist/carplay
 
 echo "custom.sh: CarPlay (MHI2 TT) uninstall"
 echo "Remounting app read-write..."
@@ -59,11 +60,11 @@ rm -rf "$WIRELESS" "$WIRELESS.carplay-new" "$WIRELESS.carplay-old" "$HOOKS/airpl
 for f in $PF_FILES; do
     grep -q 'carplay-tt$' "$f" 2>/dev/null || continue
     mount -uw /mnt/system 2>/dev/null
-    sed '/carplay-tt$/d' "$f" > "$f.carplay-new" && [ -s "$f.carplay-new" ] && chmod 644 "$f.carplay-new" &&
+    cp -p "$f" "$f.carplay-new" && sed '/carplay-tt$/d' "$f" > "$f.carplay-new" && [ -s "$f.carplay-new" ] &&
         mv -f "$f.carplay-new" "$f" || { rm -f "$f.carplay-new"; echo "FAILED restore $f"; exit 1; }
     echo "  restored $f"
 done
-rm -rf "$SWITCHES" || echo "  could not remove $SWITCHES"
+rm -rf "$SWITCHES" "$PAIRING" || echo "  could not remove $SWITCHES"
 
 if [ -e "$JARS/$JAR" ]; then
     rm -f "$JARS/$JAR" "$JARS/._$JAR" || { echo "FAILED remove $JARS/$JAR"; exit 1; }

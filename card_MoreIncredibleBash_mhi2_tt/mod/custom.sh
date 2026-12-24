@@ -1,7 +1,8 @@
 #!/bin/sh
 # M.I.B. -> Advanced Settings -> Run Custom Script.  QNX 6.5 /bin/sh is ksh.
 # The Audi TT card: installer, tools and uninstaller in one.
-#   first run     saves the stock state to <card>/tt_logs/, installs, turns full logs on
+#   first run     copies every stock file that will change to <card>/backup/, saves the state to
+#                 <card>/tt_logs/, installs, turns full logs on
 #   later runs    save logs to <card>/tt_logs/ and print a summary
 # A card with another version installs again. mod/action.txt can ask for uninstall or install.
 # Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
@@ -38,6 +39,48 @@ first_word() {
         [ -n "$w" ] && { echo "$w"; return 0; }
     done < "$1"
 }
+# ---- Backup ------------------------------------------------------------------
+# The files the install changes. The unit keeps its own copy of the three programs and the mark
+# that takes the firewall lines out again; this is a second copy, off the unit.
+BACKUP=$CARPLAY_CARD/backup
+SBIN=$APP/armle/usr/sbin
+APPS=$APP/eso/bin/apps
+STOCK=$APP/root/hooks/wireless/stock
+ETC=/mnt/system/etc
+ORIGINALS="$SBIN/mm-ipod $APPS/btstack $APPS/dio_manager $ETC/pf.conf $ETC/pf.ecm0.conf $ETC/pf.mlan0.conf $ETC/pf.ppp0.conf"
+kept() { case $1 in */mm-ipod) echo "$1.orig" ;; *) echo "$STOCK/${1##*/}" ;; esac; }
+wrapped() { grep -q "carplay-tt ${1##*/} wrapper" "$1" 2>/dev/null; }
+size() { echo $(wc -c < "$1" 2>/dev/null); }
+
+# save_originals: one that is on the card already stays, so a later run cannot replace it.
+save_originals() {
+    mkdir -p "$BACKUP" 2>/dev/null && : > "$BACKUP/.test" 2>/dev/null || mount -uw "$CARPLAY_CARD" 2>/dev/null
+    mkdir -p "$BACKUP" || return 1
+    rm -f "$BACKUP/.test"
+    for f in $ORIGINALS; do
+        to=$BACKUP/${f##*/}
+        [ -f "$f" ] && [ ! -s "$to" ] || continue
+        from=$f
+        wrapped "$f" && from=$(kept "$f")
+        case $f in
+        *.conf) sed '/carplay-tt$/d' "$from" > "$to.new" && [ -s "$to.new" ] ;;
+        *) cp "$from" "$to.new" && [ "$(size "$from")" = "$(size "$to.new")" ] ;;
+        esac && mv -f "$to.new" "$to" || { rm -f "$to.new"; echo "FAILED copy $f to $to"; return 1; }
+        echo "  backup of $f"
+    done
+    sync
+}
+# lost_originals: puts back the unit's own copy of a program from the card, for the uninstall.
+lost_originals() {
+    for f in $SBIN/mm-ipod $APPS/btstack $APPS/dio_manager; do
+        k=$(kept "$f")
+        wrapped "$f" && [ ! -s "$k" ] && [ -s "$BACKUP/${f##*/}" ] || continue
+        mount -uw $APP 2>/dev/null
+        mkdir -p "${k%/*}" && cp "$BACKUP/${f##*/}" "$k" && chmod 755 "$k" &&
+            echo "  $k was missing: taken from the card"
+    done
+}
+
 line() { l=; [ -r "$1" ] && read -r l < "$1"; echo "$l"; }
 
 ACTION=$(first_word "$D/action.txt")
@@ -61,6 +104,8 @@ tools)
     exec /bin/sh "$D/tools/custom.sh" ;;
 install)
     echo "Installing. Takes a few minutes, leave the card in..."
+    save_originals || { echo "FAILED: no backup on the card, so nothing was installed"
+                        echo "        (is the card full or write-protected?)"; exit 1; }
     /bin/sh "$D/tools/custom.sh" > /dev/null 2>&1       # the state before
     /bin/sh "$D/install/custom.sh" > "$LOG" 2>&1
     rc=$?
@@ -81,6 +126,7 @@ install)
     exit $rc ;;
 uninstall)
     /bin/sh "$D/tools/custom.sh" > /dev/null 2>&1       # the last logs
+    lost_originals
     /bin/sh "$D/uninstall/custom.sh" || exit 1
     for m in carplay_verbose carplay_tt_norgi carplay_tt_nocapture carplay_tt_norender carplay_tt_nokdk; do
         rm -f "$APP/$m"

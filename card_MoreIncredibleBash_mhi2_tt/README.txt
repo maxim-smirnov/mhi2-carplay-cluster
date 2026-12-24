@@ -2,7 +2,8 @@ CarPlay for the Audi TT - one SD card
 
 1. Put M.I.B. 3.7.1 on a FAT32 card, then copy everything from this folder over it.
 2. In the car, phone unplugged: GEM, M.I.B., Advanced Settings, Run individual script.
-   It installs. Restart the unit.
+   It copies the stock files it will change to backup/ on this card, then installs.
+   Restart the unit. Keep a copy of the backup folder on a computer.
 3. Turn features on in the car: Telephone, Options, Connection manager, Options,
    CarPlay settings. Replug the phone after a change. Wireless CarPlay needs a restart.
 4. Run the same script again whenever you want the logs saved to tt_logs/ on the card.
