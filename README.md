@@ -74,7 +74,7 @@ JXE2JAR=/path/to/jxe2jar QNX_TOOLCHAIN_VARIANT=8.5 make tt
 make test-tt
 ```
 
-Copy the contents of `build/card_mhi2_tt/` over a M.I.B. 3.7.1 card and run it from M.I.B. The first run installs, every later one saves logs to the card, and the word `uninstall` in `mod/action.txt` puts the stock files back. It accepts only `MHI2` units of the `AU43x` train. The [installation guide](docs/build-and-deploy/DEPLOY_AND_RELEASE.md#audi-tt-installation) has the details.
+Copy the contents of `build/card_mhi2_tt/` over a M.I.B. card (3.7.1 or newer) and run it from M.I.B. The first run installs, every later one saves logs to the card, and the word `uninstall` in `mod/action.txt` puts the stock files back. It accepts only `MHI2` units of the `AU43x` train. The [installation guide](docs/build-and-deploy/DEPLOY_AND_RELEASE.md#audi-tt-installation) has the details.
 
 More: [route guidance on the TT](docs/cluster-and-rgi/RGI_AND_BAP_BRIDGE.md#audi-tt-route-guidance) · [Java changes](java_patch_mhi2_tt/README.md) · [rescue card](rescue_MoreIncredibleBash_mhi2_tt/README.md)
 

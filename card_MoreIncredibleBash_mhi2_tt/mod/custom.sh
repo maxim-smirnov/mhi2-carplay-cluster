@@ -81,6 +81,20 @@ lost_originals() {
     done
 }
 
+# Two M.I.B. functions can undo a part later: its SSH installer writes the firewall files again
+# from its own copy, and its NavActiveIgnore.jar replaces a class this build relies on.
+undone() {
+    for j in NavActiveIgnore.jar navignore_audi.jar navignore_vw.jar; do
+        [ -e "${JAR%/*}/$j" ] && { why=$j; return 0; }
+    done
+    wrapped "$APPS/btstack" || return 1
+    for f in $ORIGINALS; do
+        case $f in *.conf) ;; *) continue ;; esac
+        [ -f "$f" ] && ! grep -q 'carplay-tt$' "$f" && { why=${f##*/}; return 0; }
+    done
+    return 1
+}
+
 line() { l=; [ -r "$1" ] && read -r l < "$1"; echo "$l"; }
 
 ACTION=$(first_word "$D/action.txt")
@@ -90,7 +104,11 @@ case ${ACTION:-auto} in
 auto)
     # The same version counts as installed even without the jar: the rescue card removes it,
     # and installing again by itself would bring the trouble back.
-    if [ "$(line "$STAMP")" = "$VERSION" ]; then ACTION=tools; else ACTION=install; fi ;;
+    if [ "$(line "$STAMP")" != "$VERSION" ]; then ACTION=install
+    elif [ -e "$JAR" ] && undone; then
+        echo "Another tool undid a part of the install: $why. Repairing."
+        ACTION=install
+    else ACTION=tools; fi ;;
 install|uninstall) ;;
 *)
     echo "FAILED: mod/action.txt must say auto, install or uninstall"

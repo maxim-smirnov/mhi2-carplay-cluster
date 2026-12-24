@@ -176,7 +176,7 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(self.conflict.read_bytes(), b'conflict')
 
     def test_stock_jars_are_known(self):
-        for name in ('AppDevelopment.jar', 'lang_data.zip', 'xTcpLog.jar'):
+        for name in ('AppDevelopment.jar', 'backup_AppDevelopment.jar', 'lang_data.zip', 'xTcpLog.jar'):
             (self.jars / name).write_bytes(b'stock')
         result = self.run_card()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -399,6 +399,18 @@ class InstallerTest(unittest.TestCase):
             result = self.run_card(**how)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assert_wireless_removed()
+
+    def test_uninstall_cleans_the_ssh_installers_firewall_copy(self):
+        self.add_wireless()
+        for how in ({'uninstall': True}, {'action': 'uninstall'}):
+            with self.subTest(how=how):
+                self.assertEqual(self.run_card().returncode, 0)
+                copy = self.etc / 'pf.conf.bu'      # SSH was installed after this build
+                copy.write_bytes((self.etc / 'pf.conf').read_bytes())
+                self.assertEqual(self.run_card(**how).returncode, 0)
+                self.assertEqual(copy.read_text(), PF)
+                copy.unlink()
+                self.assert_wireless_removed()
 
     def test_card_without_wireless_restores_btstack(self):
         self.add_wireless()

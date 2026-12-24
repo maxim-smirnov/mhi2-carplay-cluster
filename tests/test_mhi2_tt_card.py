@@ -145,6 +145,21 @@ class CardTest(unittest.TestCase):
         self.run_card()
         self.assertEqual(self.backup()['btstack'], b'\x7fELF bt')
 
+    def test_repairs_what_another_tool_undid(self):
+        self.run_card()
+        self.wrap()
+        firewall = [self.root / 'system/etc' / n for n in ('pf.conf', 'pf.mlan0.conf')]
+        for path in firewall:
+            path.write_text('block\npass # carplay-tt\n')
+        self.assertEqual(self.run_card()[0], ['tools'])
+        firewall[1].write_text('block\n')
+        calls, out = self.run_card()
+        self.assertEqual(calls, ['tools', 'install', 'tools'])
+        self.assertIn('pf.mlan0.conf', out)
+        firewall[1].write_text('block\npass # carplay-tt\n')
+        self.jar.with_name('NavActiveIgnore.jar').touch()
+        self.assertIn('NavActiveIgnore.jar', self.run_card()[1])
+
     def test_no_install_without_a_backup(self):
         (self.root / 'card/backup').write_text('a file in the way')
         calls, out = self.run_card(code=1)

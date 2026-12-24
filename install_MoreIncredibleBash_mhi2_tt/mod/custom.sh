@@ -40,7 +40,8 @@ DEST=$JARS/$JAR
 # lsd.sh puts every *.jar and *.zip under this dir (subdirs too) on j9's bootclasspath.
 # The stock MU1339 files:
 STOCK_JARS="AppDevelopment.jar DevelopmentStubEvo.jar RemoteHMI-Libs-Ext.jar diag.jar
-    lang_data.zip locale.zip xEventRecorder.jar xEventRecorderEvo.jar xTcpKeyPanel.jar xTcpLog.jar"
+    lang_data.zip locale.zip xEventRecorder.jar xEventRecorderEvo.jar xTcpKeyPanel.jar xTcpLog.jar
+    backup_AppDevelopment.jar"      # the stock one, when M.I.B. updated the engineering menu
 # Jars that replace the same HMI classes: the MHI2Q variants of this project and M.I.B.'s
 # NavActiveIgnore (it replaces org.dsi.ifc.carplay.AppState, which the cluster lifecycle
 # relies on). Install renames them to *.carplay-off, which lsd.sh does not load; uninstall
@@ -235,6 +236,14 @@ find_mp() {
     return 1
 }
 
+# M.I.B.'s SSH installer keeps a copy of each rule file and puts it back when SSH goes: without
+# our lines, please.
+strip_ssh_copy() {
+    grep -q 'carplay-tt$' "$1.bu" 2>/dev/null || return 0
+    cp -p "$1.bu" "$1.bu.new" && sed '/carplay-tt$/d' "$1.bu" > "$1.bu.new" && [ -s "$1.bu.new" ] &&
+        mv -f "$1.bu.new" "$1.bu" || rm -f "$1.bu.new"
+}
+
 # edit_firewall add|remove: the CarPlay lines in the unit's rule files, each marked carplay-tt.
 edit_firewall() {
     for f in $PF_FILES; do
@@ -244,6 +253,7 @@ edit_firewall() {
         if [ $1 = add ]; then
             sed -f "$D/wireless-firewall.sed" "$f" > "$t" && grep -q 'carplay-tt$' "$t"
         else
+            strip_ssh_copy "$f"
             grep -q 'carplay-tt$' "$f" || { rm -f "$t"; continue; }
             sed '/carplay-tt$/d' "$f" > "$t" && [ -s "$t" ]
         fi && mv -f "$t" "$f" || { rm -f "$t"; echo "FAILED edit $f"; return 1; }

@@ -244,7 +244,7 @@ JXE2JAR=/path/to/jxe2jar QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/prepare_mhi2_tt_ins
 ```
 
 This (or `make tt`) writes `build/card_mhi2_tt/`, one card for everything. Copy its contents
-over a M.I.B. 3.7.1 card. What a run does depends on the unit:
+over a M.I.B. card, 3.7.1 or newer. What a run does depends on the unit:
 
 - **First run**, or a card with another version: copies every stock file it will change to
   `<card>/backup/` (without that copy it does not install), saves the stock state to `<card>/tt_logs/`,
@@ -255,6 +255,11 @@ over a M.I.B. 3.7.1 card. What a run does depends on the unit:
   copy them to the card's root only when needed.
 
 The installed version is kept in `/mnt/persist/carplay_tt/installed`.
+
+Two M.I.B. functions can undo a part of the install: its SSH installer writes the firewall files
+again from its own copy, and its `NavActiveIgnore.jar` replaces a class this build relies on. The
+next run of the card notices both and installs again. M.I.B.'s CarPlay Maps (since 3.8.0) is for
+VW, Skoda and SEAT and refuses the TT's firmware.
 
 What an install changes, and where the original is:
 

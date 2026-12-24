@@ -58,11 +58,14 @@ done
 rm -rf "$WIRELESS" "$WIRELESS.carplay-new" "$WIRELESS.carplay-old" "$HOOKS/airplay210.profile" ||
     { echo "FAILED remove $WIRELESS"; exit 1; }
 for f in $PF_FILES; do
-    grep -q 'carplay-tt$' "$f" 2>/dev/null || continue
-    mount -uw /mnt/system 2>/dev/null
-    cp -p "$f" "$f.carplay-new" && sed '/carplay-tt$/d' "$f" > "$f.carplay-new" && [ -s "$f.carplay-new" ] &&
-        mv -f "$f.carplay-new" "$f" || { rm -f "$f.carplay-new"; echo "FAILED restore $f"; exit 1; }
-    echo "  restored $f"
+    # M.I.B.'s SSH installer keeps its own copy of the file, perhaps with our lines.
+    for f in "$f" "$f.bu"; do
+        grep -q 'carplay-tt$' "$f" 2>/dev/null || continue
+        mount -uw /mnt/system 2>/dev/null
+        cp -p "$f" "$f.carplay-new" && sed '/carplay-tt$/d' "$f" > "$f.carplay-new" && [ -s "$f.carplay-new" ] &&
+            mv -f "$f.carplay-new" "$f" || { rm -f "$f.carplay-new"; echo "FAILED restore $f"; exit 1; }
+        echo "  restored $f"
+    done
 done
 rm -rf "$SWITCHES" "$PAIRING" || echo "  could not remove $SWITCHES"
 
