@@ -554,7 +554,7 @@ class BtstackWrapperTest(unittest.TestCase):
         self.wrapper = root / 'btstack'
         self.dio = root / 'dio_manager'
         for source, target in ((BT_WRAPPER, self.wrapper), (DIO_WRAPPER, self.dio), (START, self.wireless / 'wireless-start.sh')):
-            target.write_text(source.read_text().replace('/mnt/app/root', str(root / 'app/root'))
+            target.write_text(source.read_text().replace('/mnt/app', str(root / 'app'))
                               .replace('/mnt/persist', str(root / 'persist'))
                               .replace('/tmp/', str(self.tmpdir) + '/').replace('sleep ', 'sleep 0.0'))
         self.program('stock/btstack', 'echo stock $*')
@@ -611,6 +611,68 @@ rm -f {self.switch}''')
         self.assertIn('switched off', out)
         self.assertFalse((self.tmpdir / 'carplay_wireless.pid').exists())
 
+    def test_settings_reach_the_daemon_and_the_receiver(self):
+        """The switches of the cable, and a change of them between two sessions."""
+        self.switch.touch()
+        self.addCleanup(lambda: self.switch.unlink(missing_ok=True))
+        switches, session = self.switch.parent, self.tmpdir / 'carplay_wireless_session'
+        (self.wireless / 'libcarplay_receiver.so').touch()
+        library = self.wireless.parent / 'libcarplay_iap2_capture.so'
+        library.touch()
+        (switches / 'wireless.env').write_text('ready\n')
+        config = Path(self.tmp.name) / 'dio.json'
+        config.write_text('{}')
+        cable = Path(self.tmp.name) / 'app/armle/usr/sbin/mm-ipod'
+        cable.parent.mkdir(parents=True)
+        cable.write_text(f'#!/bin/sh\n# carplay-tt mm-ipod wrapper\necho "$@" >> {self.tmpdir}/windows\n')
+        self.program('wireless_autoconf', 'echo > "$2"')
+        daemon, receiver = self.tmpdir / 'daemon', self.tmpdir / 'receiver'
+        names = ('IAP2_DESTINATION_SHARING', 'CP_ROUTE_GUIDANCE', 'CP_VEHICLE_DATA', 'IAP2_VEHICLE_ENGINE')
+        self.program('wireless-daemon', f'echo "{"|".join("$" + n for n in names)}" >> {daemon}\nexec sleep 20')
+        names = ('MHI2_RGI_SUBSCRIBE', 'MHI2_DEST_SHARE', 'MHI2_VEHICLE_DATA', 'IAP2_VEHICLE_ENGINE',
+                 'MHI2_COVER_ART', 'MHI2_CALLS', 'CARPLAY_PHONE_LIBRARY')
+        # The unit's own does not end either when asked to while no phone is connected.
+        self.program('stock/dio_manager', f'''trap "" 15
+[ "${{CARPLAY_DIO_OWNER_MODE:-}}" = wireless ] || {{ until [ -e {self.tmpdir}/unplug ]; do sleep 0.05; done; exit; }}
+echo "{"|".join("${" + n + ":-}" for n in names)}" >> {receiver}
+exec sleep 20''')
+
+        def wait(file, count):
+            for _ in range(300):
+                lines = file.read_text().splitlines() if file.exists() else []
+                if len(lines) >= count:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(lines), count)
+            return lines[-1]
+        loop = self.loop({'STOCK_DIO_JSON': str(config)})
+        self.assertEqual(wait(daemon, 1), 'off|off|off|gasoline')
+        self.assertEqual(wait(receiver, 1), f'||||||{library}')
+        self.assertEqual((self.tmpdir / 'windows').read_text(), 'carplay-tt-windows\n')
+        session.touch()                 # CarPlay runs: nothing is restarted
+        for name in ('rgi', 'dest', 'vehicle', 'diesel', 'cover', 'calls'):
+            (switches / f'carplay_tt_{name}').touch()
+        time.sleep(0.4)
+        wait(receiver, 1)
+        session.unlink()
+        self.assertEqual(wait(receiver, 2), f'1|1|1|diesel|1|1|{library}')
+        self.assertEqual(wait(daemon, 2), 'on|on|on|diesel')
+        library.unlink()                # not installed: nothing the car could not answer
+        (switches / 'carplay_tt_diesel').unlink()
+        self.assertEqual(wait(receiver, 3), '1|1|1|gasoline|1|1|')
+        self.assertEqual(wait(daemon, 3), 'off|off|off|gasoline')
+        cable = subprocess.Popen(['ksh', str(self.dio)])
+        time.sleep(1)                   # a change while the cable is in use reaches the daemon too
+        (switches / 'carplay_tt_diesel').touch()
+        library.touch()
+        (self.tmpdir / 'unplug').touch()
+        cable.wait(timeout=10)
+        self.assertEqual(wait(daemon, 4), 'on|on|on|diesel')
+        self.switch.unlink()
+        pid = int((self.tmpdir / 'carplay_daemon.pid').read_text())
+        os.kill(pid, 15)
+        loop.communicate(timeout=10)
+
     def test_cable_takes_over_from_the_wireless_receiver(self):
         self.switch.touch()
         (self.wireless / 'libcarplay_receiver.so').touch()
@@ -619,10 +681,10 @@ rm -f {self.switch}''')
         config.write_text('{"mdnsd":{"env":{"directLink":"MDNS_DIRECTLINK_IFACE=carplay0"}}}')
         starts = self.tmpdir / 'starts'
         # The wireless copy waits, the one on the cable ends when told to.
-        self.program('stock/dio_manager', f'''echo "${{CARPLAY_DIO_OWNER_MODE:-cable}}" >> {starts}
-[ "${{CARPLAY_DIO_OWNER_MODE:-}}" = wireless ] || {{ until [ -e {self.tmpdir}/unplug ]; do sleep 0.05; done; exit 7; }}
+        self.program('stock/dio_manager', f'''[ "${{CARPLAY_DIO_OWNER_MODE:-}}" = wireless ] || {{ echo cable >> {starts}; until [ -e {self.tmpdir}/unplug ]; do sleep 0.05; done; exit 7; }}
 cp "$IPL_CONFIG_DIR_DIO_MANAGER/dio_manager.json" {self.tmpdir}/receiver.json
 echo "$LD_PRELOAD" > {self.tmpdir}/preload
+echo wireless >> {starts}
 exec sleep 20''')
 
         def wait_starts(expected):
@@ -710,6 +772,13 @@ class WrapperTest(unittest.TestCase):
         env, args = self.run_wrapper()
         self.assertEqual(env, ['', '', '', '', ''])
         self.assertEqual(args, self.ARGS)
+
+    def test_only_the_windows(self):
+        """wireless-start.sh asks for them; no phone is on the cable."""
+        (self.hooks / 'libcarplay_iap2_capture.so').write_bytes(b'lib')
+        out = subprocess.run(['sh', str(self.wrapper), 'carplay-tt-windows'], text=True, timeout=10,
+                             env=dict(os.environ, CARPLAY_PROC=str(self.proc)), stdout=subprocess.PIPE, check=True)
+        self.assertEqual(out.stdout, '')
 
     def test_capture_and_subscription(self):
         lib = self.hooks / 'libcarplay_iap2_capture.so'

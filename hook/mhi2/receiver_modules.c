@@ -2,7 +2,8 @@
  * The modules of the TT's dio_manager preload, and stand-ins for what it leaves out.
  *
  * Pairing, the encrypted session, the picture, the controls and sound are here. The other
- * features read iAP2 in mm-ipod (capture.c), which also owns the bus to Java.
+ * features read iAP2: phone_link.c loads the library mm-ipod gets on a cable (capture.c), which
+ * also owns the bus to Java.
  *
  * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
  */

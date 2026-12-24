@@ -18,6 +18,8 @@ void mhi2_cover_enable(int (*reader)(uint8_t* data, uint32_t capacity, uint32_t*
 bool mhi2_cover_wants(const uint8_t* frame, size_t len);
 /* On the frame worker. */
 void mhi2_cover_message(const uint8_t* frame, size_t len);
+/* Over Wi-Fi the file itself arrives, in the payloads of a file transfer. */
+void mhi2_cover_file(const uint8_t* data, size_t len);
 void mhi2_cover_reset(void);
 void mhi2_cover_stop(void);
 

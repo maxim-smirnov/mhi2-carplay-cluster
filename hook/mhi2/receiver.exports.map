@@ -18,6 +18,9 @@
         HTTPMessageReadMessage;
         HTTPServerCreate;
         HTTPServerSetDispatchQueue;
+        iap2_connect;
+        iap2_disconnect;
+        iap2_gps_data_send;
         RTPJitterBufferFree;
         RTPJitterBufferInit;
         RTPJitterBufferPutBusyNode;

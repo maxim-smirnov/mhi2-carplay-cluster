@@ -77,6 +77,12 @@ public final class CarPlayApp {
         return dm != null ? dm.getActiveDevice() : null;
     }
 
+    /** The HMI's own CarPlay part, or null when unavailable. */
+    public static IContext context() {
+        FrameworkRef r = fwRef;
+        return r != null ? r.context() : null;
+    }
+
     /** True when the MMI reports a right-hand-drive vehicle (stock sysConst 464).
      *  Used only as the traffic-side fallback when a CarPlay app omits TLV 0x08. */
     public static boolean isVehicleRightHandDrive() {

@@ -37,7 +37,7 @@ docker run --rm --pull=never --platform=linux/amd64 -v "$ROOT":/src "$IMAGE" bas
         -Wl,--no-undefined -Wl,-soname,libcarplay_iap2_capture.so \
         -Wl,--version-script=mhi2/capture.exports.map -lsocket -lm -lc -o "$SO"
     $NM -D --defined-only "$SO" | awk "NF >= 3 {print \$3}" | sort > /tmp/capture.actual
-    printf "%s\n" carplay_on_iap2_msg dlopen resmgr_attach > /tmp/capture.expected
+    printf "%s\n" carplay_on_iap2_msg dlopen mhi2_capture_link mhi2_capture_link_enable resmgr_attach > /tmp/capture.expected
     diff -u /tmp/capture.expected /tmp/capture.actual
     if $NM "$SO" | grep -Eq "emutls|__cxa_throw|__gxx_personality"; then
         echo "Unsupported TLS/C++ runtime in capture library" >&2; exit 1

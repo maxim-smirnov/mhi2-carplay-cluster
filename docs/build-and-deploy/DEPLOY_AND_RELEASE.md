@@ -375,7 +375,8 @@ destination messages, with an error and never frees its receive buffer. After ab
 ten of them it stops receiving. The capture changes that one result in memory, so the
 message reaches the capture point and the buffer is reused.
 
-Logs: `/tmp/carplay_mm_ipod.log` for the capture (the common `carplay_verbose`
+Logs: `/tmp/carplay_mm_ipod.log` for the capture, `/tmp/carplay_wireless_phone.log` for it in the
+wireless receiver (the common `carplay_verbose`
 marker enables INFO) and `/tmp/maneuver_render.log` for the renderer, with the
 previous run in `.log.1`. Missing message IDs, insufficient Identify capacity or
 an unmatched Identify table leave requests off. The hook waits for both
@@ -386,7 +387,7 @@ messages.
 
 ### Audi TT: wireless CarPlay
 
-Wireless CarPlay on the TT has its picture, controls and sound. The iPhone finds the car
+Wireless CarPlay on the TT does what CarPlay over the cable does. The iPhone finds the car
 over Bluetooth as a CarPlay car, the daemon identifies it, answers the authentication challenge with
 the unit's own chip (`/dev/i2c8`) and hands over the hotspot name, password and channel. The iPhone
 then connects over the hotspot to a second copy of the unit's own CarPlay receiver, `dio_manager`.
@@ -408,7 +409,32 @@ Voice comes as Opus and plays on the unit's own outputs: `ANN4` for Siri, `TEL2`
 (`MIC2`) back. The receiver always reads it at 48 kHz and keeps every third sample, so 16 kHz is the
 only voice rate that works.
 
-The cable has priority: plugging in an iPhone stops the wireless receiver until the cable is out.
+On a cable, `mm-ipod` reads the phone's messages: song, calls, network, route guidance and so on.
+Over Wi-Fi the daemon has them and passes them to the receiver, where
+[phone_link.c](../../hook/mhi2/phone_link.c) hands them on two ways:
+
+- [phone_status.c](../../hook/mhi2/phone_status.c) writes the files in `/ramdisk/pps/iap2` that
+  `mm-ipod` writes on a cable. `dio_manager` reads them and gives song, call and network to the HMI.
+  It only reads them while it is connected to the driver, so `phone_link.c` also stands in for the
+  driver's client library (`iap2_connect`), and passes the car's position on to a phone that asks.
+- `libcarplay_iap2_capture.so`, the library for `mm-ipod`, is loaded into the receiver. Route
+  guidance, **Share with Audi**, car data, calls and album art run the same code as on a cable.
+  Their messages go back to the phone through the daemon.
+
+The switches are the same, and `wireless-start.sh` also tells the daemon to offer the iPhone only
+what is switched on. A change applies after the running CarPlay session. The iPhone starts over
+Bluetooth and moves its messages into the CarPlay session once that is up; then Bluetooth can go.
+
+Each phone has its own row in the MMI's list, with the name it gave itself, and the MMI remembers
+per phone whether CarPlay was accepted. A phone you disconnect there stays in the list while it is
+near; pick it to connect again. The daemon looks for the phones that had CarPlay before, the last
+one first, but not for one you disconnected in the MMI, which remembers that choice as well: it does
+not come back by itself until you pick it. Deleting a phone in the MMI removes it from the search.
+Only one wireless phone is in the list at a time, and a second one waits until the first has left.
+
+The cable has priority: plugging in an iPhone ends wireless CarPlay, and it comes back when the
+cable is out. The MMI turns down a phone that appears while it still ends CarPlay with another, so
+`TtWireless` shows the new one only after that, at most 10 seconds later.
 
 It needs M.I.B.'s MicroPython on the card (`apps/sbin/beta/micropython`), so copy `mod/` onto the
 M.I.B. card for it. The installer patches a copy of the unit's own `btstack` and checks every
@@ -428,6 +454,8 @@ Bluetooth and `dio_manager` as they were. The unit's firewall gets five rules, m
 | `/mnt/app/root/hooks/wireless/libcarplay_receiver.so` | loaded into the wireless copy only |
 | `/mnt/app/root/hooks/airplay210.profile` | the addresses of the unit's own `libairplay.so`, written by the installer |
 | `/mnt/system/etc/pf*.conf` | the five firewall rules; the uninstall takes them out |
+| `/mnt/persist/carplay_tt/wireless_policy.conf` | the phones the daemon looks for, written by `TtWireless` |
+| `/mnt/persist/carplay_tt/wireless_peer_names.conf` | their names, written by the daemon |
 | `/mnt/app/root/hooks/wireless/wireless_autoconf` | reads the hotspot settings into `/mnt/persist/carplay_tt/wireless.env` (mode 0600) |
 
 With the switch off the wrapper runs the stock binary and nothing else. With it on, it runs the

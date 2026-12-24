@@ -19,6 +19,7 @@
 #   carplay_tt_cover    fetch the cover of the song from the phone for the media tab
 #   carplay_tt_calls    CarPlay calls in the Virtual Cockpit
 # A change takes effect on the next phone plug.
+# wireless-start.sh calls it with the one argument carplay-tt-windows: only start the windows.
 REAL=/mnt/app/armle/usr/sbin/mm-ipod.orig
 HOOKS=/mnt/app/root/hooks
 SWITCHES=/mnt/persist/carplay_tt
@@ -52,6 +53,7 @@ if [ ! -e /mnt/app/carplay_tt_norender ]; then
     start_once maneuver_render
     [ -e $SWITCHES/carplay_tt_cursor ] && start_once touch_cursor
 fi
+[ "$1" = carplay-tt-windows ] && exit 0
 
 if [ -e /mnt/app/carplay_tt_nocapture ] || [ ! -r "$LIB" ]; then
     exec "$REAL" "$@"

@@ -132,6 +132,7 @@ pub struct LoopbackReceiverControl {
     active_generation: Option<u32>,
     stream: Option<TcpStream>,
     stream_long_timeout: bool,
+    hmi: Option<crate::hmi_link::HmiLink>,
 }
 
 impl Clone for LoopbackReceiverControl {
@@ -146,6 +147,7 @@ impl Clone for LoopbackReceiverControl {
             active_generation: self.active_generation,
             stream: None,
             stream_long_timeout: false,
+            hmi: None,
         }
     }
 }
@@ -164,6 +166,7 @@ impl LoopbackReceiverControl {
             active_generation: None,
             stream: None,
             stream_long_timeout: false,
+            hmi: crate::hmi_link::HmiLink::from_env(),
         })
     }
 
@@ -215,13 +218,17 @@ impl LoopbackReceiverControl {
     ) -> io::Result<BridgeReply> {
         Self::exchange_payload(address, operation, generation, airplay_port, si, None)
     }
+    /// The phone's messages go to an SI-bound receiver, or to the TT's, which has no SI.
+    fn takes_messages(&self) -> bool {
+        self.si.is_some() || self.hmi.is_some()
+    }
     fn validate_payload(
         operation: u8,
-        si: Option<(u64, u32)>,
+        bound: bool,
         payload: Option<&[u8]>,
     ) -> io::Result<()> {
         if let Some(frame) = payload {
-            if si.is_none() || !matches!(operation,OP_NOW_PLAYING|OP_IAP2|OP_IAP2_POLL) ||
+            if !bound || !matches!(operation,OP_NOW_PLAYING|OP_IAP2|OP_IAP2_POLL) ||
                 (operation==OP_NOW_PLAYING && (frame.len()<6 || frame.len()>4096)) ||
                 (operation==OP_IAP2 && (frame.len()<6 || frame.len()>8192 || frame[0]>2 || frame[1..5]==[0;4])) ||
                 (operation==OP_IAP2_POLL && frame.len()!=4)
@@ -243,7 +250,7 @@ impl LoopbackReceiverControl {
         si: Option<(u64, u32)>,
         payload: Option<&[u8]>,
     ) -> io::Result<BridgeReply> {
-        Self::validate_payload(operation, si, payload)?;
+        Self::validate_payload(operation, si.is_some(), payload)?;
         let timeout = if operation == OP_START {
             Duration::from_secs(12)
         } else {
@@ -265,7 +272,7 @@ impl LoopbackReceiverControl {
         generation: u32,
         payload: Option<&[u8]>,
     ) -> io::Result<BridgeReply> {
-        Self::validate_payload(operation, self.si, payload)?;
+        Self::validate_payload(operation, self.takes_messages(), payload)?;
         let long_timeout = operation == OP_START;
         let timeout = if long_timeout {
             Duration::from_secs(12)
@@ -426,7 +433,7 @@ impl LoopbackReceiverControl {
         }
         let mut semantic_sequence=0;
         let semantic=if operation==OP_IAP2_POLL {
-            if si.is_none() { return Err((io::Error::other("semantic poll requires SI binding"), false)); }
+            if payload.is_none() { return Err((io::Error::other("semantic poll without an acknowledgement"), false)); }
             let mut header=[0;6];stream.read_exact(&mut header).map_err(|e| (e, false))?;
             semantic_sequence=u32::from_le_bytes(header[..4].try_into().unwrap());
             let size=u16::from_le_bytes(header[4..6].try_into().unwrap()) as usize;
@@ -517,8 +524,24 @@ impl LoopbackReceiverControl {
 }
 
 impl ReceiverControl for LoopbackReceiverControl {
+    fn set_peer(&mut self, peer: Option<PeerIdentity>) -> io::Result<()> {
+        if let (Some(hmi), Some(peer)) = (&self.hmi, peer) {
+            hmi.set_peer(&peer.key);
+        }
+        Ok(())
+    }
+    fn take_wired_release(&mut self) -> Option<u32> {
+        self.hmi.as_mut()?.take_wired_release()
+    }
+    fn take_manual_connect(&mut self) -> Option<u32> {
+        self.hmi.as_mut()?.take_manual_connect()
+    }
+    fn wired_active(&self) -> bool {
+        self.hmi.as_ref().is_some_and(|hmi| hmi.wired_active())
+    }
     fn semantic(&mut self,generation:u32,kind:u8,data:&[u8])->io::Result<()> {
-        if self.si.is_none()||kind>2||data.is_empty()||data.len()>8187{return Err(io::Error::new(io::ErrorKind::Unsupported,"invalid semantic input/binding"));}
+        if self.hmi.is_some()&&self.active_generation.is_none(){return Err(io::Error::new(io::ErrorKind::InvalidData,"no receiver session yet"));}
+        if !self.takes_messages()||kind>2||data.is_empty()||data.len()>8187{return Err(io::Error::new(io::ErrorKind::Unsupported,"invalid semantic input/binding"));}
         self.semantic_input=self.semantic_input.checked_add(1).ok_or_else(||io::Error::other("semantic sequence exhausted"))?;
         let mut frame=Vec::with_capacity(data.len()+5);frame.push(kind);frame.extend(self.semantic_input.to_le_bytes());frame.extend_from_slice(data);
         for attempt in 0..3 {
@@ -533,7 +556,7 @@ impl ReceiverControl for LoopbackReceiverControl {
         unreachable!()
     }
     fn semantic_outgoing(&mut self,generation:u32)->io::Result<Option<Vec<u8>>> {
-        if self.si.is_none(){return Ok(None);}
+        if !self.takes_messages(){return Ok(None);}
         let ack=self.semantic_output.to_le_bytes();
         let reply=self.exchange_persistent(OP_IAP2_POLL,generation,Some(&ack))?;
         if reply.semantic.is_some() {
@@ -543,7 +566,7 @@ impl ReceiverControl for LoopbackReceiverControl {
         Ok(reply.semantic)
     }
     fn now_playing(&mut self, generation: u32, frame: &[u8]) -> io::Result<()> {
-        if self.si.is_none() {
+        if !self.takes_messages() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "metadata requires SI context",
@@ -564,7 +587,25 @@ impl ReceiverControl for LoopbackReceiverControl {
         unreachable!()
     }
     fn start(&mut self, generation: u32) -> io::Result<()> {
-        self.request(OP_START, generation)?;
+        let mut result = self.request(OP_START, generation);
+        if let Some(hmi) = &self.hmi {
+            // The TT's receiver ends with every session and is back about 10 s later. Without
+            // the wait, a phone that returns at once would use up its attempts before that.
+            let until = std::time::Instant::now() + hmi.restart_wait;
+            while matches!(&result, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused)
+                && !self.wired_active()
+                && std::time::Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(250));
+                result = self.request(OP_START, generation);
+            }
+        }
+        result?;
+        if self.hmi.is_some() {
+            // The TT's receiver counts the messages of each session from the start.
+            self.semantic_input = 0;
+            self.semantic_output = 0;
+        }
         self.active_generation = Some(generation);
         Ok(())
     }
@@ -717,6 +758,20 @@ enum ReceiverEvent {
     ManualConnect(u32),
 }
 
+/// Errors since the receiver last answered. It is away for some seconds after every session, so each
+/// is logged only once.
+#[derive(Default)]
+struct Complaints(Vec<String>);
+
+impl Complaints {
+    fn log(&mut self, text: String) {
+        if !self.0.contains(&text) {
+            crate::wlog!("[receiver-control] {text}");
+            self.0.push(text);
+        }
+    }
+}
+
 /// Keeps a slow QNX receiver START/STOP out of the iAP2 link timer loop.
 /// Commands remain ordered, so a reset after an in-flight START releases the
 /// generation even if the acknowledgement arrives after the RFCOMM disconnect.
@@ -777,6 +832,7 @@ impl ReceiverWorker {
             let mut polled = std::time::Instant::now();
             let mut identification:Option<(u32,Vec<u8>)>=None;
             let mut semantic_ready=false;
+            let mut complaints=Complaints::default();
             let mut semantic_polled=std::time::Instant::now();
             let mut semantic_retry=std::time::Instant::now();
             let mut desired_policy: Option<u8> = None;
@@ -1082,7 +1138,7 @@ impl ReceiverWorker {
                             Ok(())=>{semantic_ready=true;did_work=true;},
                             Err(error) if error.kind()==io::ErrorKind::Unsupported=>{},
                             Err(error) if lease.active.is_none() && error.kind()==io::ErrorKind::InvalidData=>{},
-                            Err(error)=>crate::wlog!("[receiver-control] semantic begin rejected: {error}"),
+                            Err(error)=>complaints.log(format!("semantic begin rejected: {error}")),
                         }
                     }
                     if semantic_ready {
@@ -1105,7 +1161,12 @@ impl ReceiverWorker {
                                     if outgoing_tx.try_send((generation,worker_epoch.load(Ordering::Acquire),frame)).is_err(){semantic_ready=false;}
                                     else { semantic_polled = std::time::Instant::now() - Duration::from_millis(50); }
                                 },
-                                Ok(None)=>{},Err(error)=>crate::wlog!("[receiver-control] semantic poll rejected: {error}"),
+                                Ok(None)=>{},
+                                Err(error)=>{
+                                    /* Its process is gone; the next one needs a new begin. */
+                                    if error.kind()==io::ErrorKind::ConnectionRefused {semantic_ready=false;}
+                                    complaints.log(format!("semantic poll rejected: {error}"));
+                                },
                             }
                         }
                     }
@@ -1116,7 +1177,7 @@ impl ReceiverWorker {
                         did_work = true;
                         if identification.as_ref().is_some_and(|(g,_)|*g==generation) {
                             if let Err(error) = lease.control.now_playing(generation, &frame) {
-                                crate::wlog!("[receiver-control] metadata rejected: {error}");
+                                complaints.log(format!("metadata rejected: {error}"));
                             }
                         }
                     }
@@ -1131,6 +1192,7 @@ impl ReceiverWorker {
                 if polled.elapsed() >= poll_interval {
                     match lease.control.poll() {
                         Ok(phase) => {
+                            complaints.0.clear();
                             let is_active = matches!(
                                 phase,
                                 ReceiverPhase::Waiting
@@ -1195,7 +1257,7 @@ impl ReceiverWorker {
                                 suppress_failed_start_end = false;
                             }
                         }
-                        Err(error) => crate::wlog!("[receiver-control] heartbeat: {error}"),
+                        Err(error) => complaints.log(format!("heartbeat: {error}")),
                     }
                     /* Publish updated wired_active BEFORE enqueuing wired_release so the link
                      * loop never observes the release paired with a stale wired_active=true! */
@@ -1792,6 +1854,79 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn start_waits_for_a_restarting_receiver() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(address) = probe.local_addr().unwrap() else {
+            unreachable!()
+        };
+        drop(probe);
+        let mut client = LoopbackReceiverControl::new(5000).unwrap();
+        client.test_endpoint(address);
+        assert_eq!(client.start(3).unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+
+        let dir = std::env::temp_dir().join(format!("hmi-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut link = crate::hmi_link::HmiLink::new(dir.clone());
+        link.restart_wait = Duration::from_millis(300);
+        client.hmi = Some(link);
+        assert!(client.start(3).is_err(), "gives up in the end");
+
+        client.hmi.as_mut().unwrap().restart_wait = Duration::from_secs(5);
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            let (mut stream, _) = TcpListener::bind(address).unwrap().accept().unwrap();
+            stream.read_exact(&mut [0; 16]).unwrap();
+            stream.write_all(b"CPRA\x02\0\0\0").unwrap();
+        });
+        client.start(3).unwrap();
+        assert_eq!(client.active_generation, Some(3));
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The TT's receiver takes the phone's messages without an SI, in the short envelope.
+    #[test]
+    fn messages_without_an_si() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let frame = b"@@\0\x06\x41\x55";
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let ok = b"CPRA\x02\0\0\0";
+            for session in 0..2u8 {
+                let mut head = [0; 16];
+                stream.read_exact(&mut head).unwrap();
+                assert_eq!((head[4], head[5]), (VERSION, OP_START));
+                stream.write_all(ok).unwrap();
+                let mut input = [0; 16 + 2 + 5 + 6];
+                stream.read_exact(&mut input).unwrap();
+                assert_eq!((input[4], input[5]), (VERSION, OP_IAP2));
+                assert_eq!(input[16..23], [11, 0, 1, 1, 0, 0, 0], "session {session}: number 1");
+                assert_eq!(&input[23..], frame);
+                stream.write_all(ok).unwrap();
+                let mut poll = [0; 20];
+                stream.read_exact(&mut poll).unwrap();
+                assert_eq!((poll[5], &poll[16..]), (OP_IAP2_POLL, &[0u8; 4][..]));
+                stream.write_all(ok).unwrap();
+                stream.write_all(b"\x01\0\0\0\x06\0@@\0\x06\x41\x5d").unwrap();
+            }
+        });
+        let mut client = LoopbackReceiverControl::new(5000).unwrap();
+        client.test_endpoint(address);
+        assert_eq!(client.semantic(3, 1, frame).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        client.hmi = Some(crate::hmi_link::HmiLink::new(std::env::temp_dir()));
+        assert_eq!(client.semantic(3, 1, frame).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        for generation in [3, 4] {
+            client.start(generation).unwrap();
+            client.semantic(generation, 1, frame).unwrap();
+            assert_eq!(client.semantic_outgoing(generation).unwrap(), Some(b"@@\0\x06\x41\x5d".to_vec()));
+        }
+        server.join().unwrap();
     }
 
     #[derive(Default)]

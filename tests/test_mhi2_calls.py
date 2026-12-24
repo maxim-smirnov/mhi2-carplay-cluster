@@ -66,11 +66,11 @@ class CallsTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def start(self, calls):
+    def start(self, calls, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith('MHI2_')}
         if calls:
             env['MHI2_CALLS'] = '1'
-        process = subprocess.Popen([self.executable], stdin=subprocess.PIPE, env=env, text=True,
+        process = subprocess.Popen([self.executable, *args], stdin=subprocess.PIPE, env=env, text=True,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(lambda: (process.poll() is None and process.kill(), process.communicate()))
         self.answers, self.sent = queue.Queue(), queue.Queue()
@@ -114,17 +114,49 @@ class CallsTest(unittest.TestCase):
         self.assertTrue(self.sent.empty())
         self.finish()
 
+    def bus(self):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind(('127.0.0.1', 19810))
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                self.skipTest(f'native bus port already in use: {error}')
+            raise
+        listener.listen()
+        listener.settimeout(10)
+        return listener
+
+    def test_wireless(self):
+        """The daemon has the link: its Identify starts a session, nothing of it is changed."""
+        with self.bus() as listener:
+            self.start(True, 'link')
+            identify = frame(0x1D01, offer(sent=(0x4154, 0x4157) + COMMANDS))
+            for kind, data in ((1, b'@@\0\x09\x41\x55'), (0, b'')):
+                self.assertEqual(self.ask(f'link {kind} {data.hex()}'), b'\0')
+            self.assertEqual(self.ask(f'link 0 {identify.hex()}'), b'\1')
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(10)
+                self.stream = connection.makefile('rb')
+                for data in (frame(0x4158, tlv(4, b'Carrier\0')), call(2)):
+                    self.assertEqual(self.ask(f'link 1 {data.hex()}'), b'\1')
+                self.expect_sent(0x4154, b''.join(tlv(i) for i in (0, 1, 2, 3, 4, 7, 9, 11)))
+                self.wait(EVT_COMM, lambda d: 'Carrier' in d.values())
+                self.wait(EVT_CALLS, lambda d: d.get('c.n') == '1')
+                self.command(connection, 3, 0)
+                self.expect_sent(0x415B, tlv(0, b'\0'))
+                # The link moves from Bluetooth to Wi-Fi: a new start, the call is told again.
+                self.assertEqual(self.ask(f'link 0 {identify.hex()}'), b'\1')
+                self.wait(EVT_CALLS, lambda d: d.get('c.n') == '0')
+                self.ask(f'link 1 {call(4).hex()}')
+                self.wait(EVT_CALLS, lambda d: d.get('c.0.st') == '1')
+                self.assertEqual(self.ask('link 2 8104'), b'\1')      # covers are off
+                self.finish()
+
     def test_session(self):
-        with socket.socket() as listener:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                listener.bind(('127.0.0.1', 19810))
-            except OSError as error:
-                if error.errno == errno.EADDRINUSE:
-                    self.skipTest(f'native bus port already in use: {error}')
-                raise
-            listener.listen()
-            listener.settimeout(10)
+        with self.bus() as listener:
             self.start(calls=True)
 
             # Without room, or without call state in the driver's own lists: unchanged.

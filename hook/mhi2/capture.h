@@ -31,6 +31,14 @@
  * then TLVs. The caller keeps ownership; nothing retains this buffer. */
 HOOK_EXPORT void carplay_on_iap2_msg(const uint8_t* payload, size_t len);
 
+/* Without mm-ipod, for the wireless receiver (phone_link.c): the daemon has the link, and the
+ * messages come and go through these. Return and errors of send as mhi2_transport_send. */
+enum { MHI2_LINK_BEGIN = 0,     /* a new link; data is the Identify the phone accepted */
+       MHI2_LINK_MESSAGE = 1,   /* one control message from the phone */
+       MHI2_LINK_FILE = 2 };    /* one payload of a file transfer */
+HOOK_EXPORT void mhi2_capture_link_enable(int (*send)(const uint8_t* frame, size_t len));
+HOOK_EXPORT int mhi2_capture_link(unsigned kind, const uint8_t* data, size_t len);
+
 /* Internal lifecycle, also used by the host integration fixture. */
 void mhi2_capture_log_init(void);
 void mhi2_capture_shutdown(void);

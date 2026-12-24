@@ -12,6 +12,10 @@
  *
  * Copyright (c) 2026 LuKa (@LuKa_dev); MHI2 TT variant.
  */
+#include "receiver.h"
+
+#include "phone_link.h"
+#include "phone_status.h"
 #include "receiver_profile.h"
 #include "../framework/hook_framework.h"
 #include "../framework/logging.h"
@@ -38,6 +42,9 @@ DEFINE_LOG_MODULE(MHI2RX);
 #define START_WAIT_STEPS 100         /* 0.1 s each; the daemon gives up after 12 s, then repeats */
 #define WANTED_SECONDS 15            /* a START counts this long, until the daemon's next one */
 #define CLIENTS 4
+#define SESSION_FILE "/tmp/carplay_wireless_session"
+#define MESSAGE_MAX 8192
+#define REPLY_MAX 512
 
 int carplay_wireless_receiver_ready(void);
 int carplay_wireless_receiver_control(void* server, unsigned operation);
@@ -94,7 +101,7 @@ static void decide(void) {
         fprintf(stderr, "[mhi2-receiver] unknown dio_manager, wireless CarPlay stays off\n");
 }
 
-static bool enabled(void) {
+bool receiver_enabled(void) {
     pthread_once(&g_enabled_once, decide);
     return g_enabled;
 }
@@ -165,6 +172,47 @@ static int resume(void* airplay) {
     return result;
 }
 
+/* On a cable the driver's node appears and dio_manager connects to it; that also makes it read
+ * the phone's status files. Over Wi-Fi no node appears, so ask for the connection here.
+ *
+ * dio_manager first asks whether the phone may run EXLAP, and refuses while the smartphone
+ * integrator has not told it. The integrator only does that for a receiver it started itself,
+ * for a phone on the cable. Its part is empty here, so for this one call there is an answer: no
+ * EXLAP.
+ * On a cable CarPlay follows at once, and dio_manager ends itself when it has not started after 6
+ * seconds. Here the phone may still have to join the hotspot, so that timer is taken away; the
+ * daemon has a time limit of its own. */
+static void connect_phone_link(void) {
+    static uint32_t none[8];
+    static time_t asked;
+    if (phone_link_connected() || (asked && now() - asked < 5)) return;
+    asked = now();
+    phone_status_open();
+    *(void**)(g_manager + RX_MANAGER_START_TIMER) = NULL;
+    void** si = (void**)(g_manager + RX_MANAGER_SI);
+    void** answer = (void**)(g_manager + RX_MANAGER_SI_ANSWER);
+    if (*answer) {
+        ((int (*)(void*))(uintptr_t)RX_IAP2_CONNECT)(g_manager);
+        return;
+    }
+    void* had = *si;
+    if (!had) *si = none;
+    *answer = none;
+    ((int (*)(void*))(uintptr_t)RX_IAP2_CONNECT)(g_manager);
+    *answer = NULL;
+    *si = had;
+}
+
+/* For wireless-start.sh, which must not restart anything during a session. */
+static void mark_session(bool on) {
+    if (!on) {
+        unlink(SESSION_FILE);
+        return;
+    }
+    int fd = open(SESSION_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+
 static uint8_t start(uint32_t generation) {
     if (g_active) {
         /* Asked again. The unit can be too busy to answer /info in time, for example while the
@@ -185,7 +233,10 @@ static uint8_t start(uint32_t generation) {
         if (carplay_wireless_receiver_ready() && registrations() > g_old_registrations &&
             info_answers()) {
             g_generation = generation;
+            phone_link_reset();
             g_active = true;
+            mark_session(true);
+            connect_phone_link();
             LOG_INFO(LOG_MODULE, "receiver ready");
             return MHI2Q_RBR_OK;
         }
@@ -206,6 +257,7 @@ static uint8_t stop(void) {
         memset(g_manager + RX_MANAGER_SIZE_PX, 0, 2 * sizeof(uint32_t));
     }
     g_active = false;
+    mark_session(false);
     g_wanted_until = 0;
     return MHI2Q_RBR_OK;
 }
@@ -233,8 +285,33 @@ static bool transfer(int fd, uint8_t* bytes, size_t length, bool out) {
     return true;
 }
 
+/* The phone's messages and the answers. Not held up by a START either. */
+static uint8_t phone_messages(int fd, uint8_t operation, uint8_t* reply, size_t* reply_len) {
+    uint8_t head[4], payload[MESSAGE_MAX];
+    if (operation == MHI2Q_RBR_IAP2_POLL) {
+        uint32_t number = 0;
+        if (!transfer(fd, head, 4, false)) return MHI2Q_RBR_BAD_REQUEST;
+        if (!g_active) return MHI2Q_RBR_NOT_READY;
+        int n = phone_link_output((uint32_t)head[0] | (uint32_t)head[1] << 8 | (uint32_t)head[2] << 16 |
+                                      (uint32_t)head[3] << 24, &number, reply + 6, REPLY_MAX);
+        if (n < 0) return MHI2Q_RBR_BAD_REQUEST;
+        for (int i = 0; i < 4; ++i) reply[i] = (uint8_t)(number >> (8 * i));
+        reply[4] = (uint8_t)n;
+        reply[5] = (uint8_t)(n >> 8);
+        *reply_len = 6 + (size_t)n;
+        return MHI2Q_RBR_OK;
+    }
+    if (!transfer(fd, head, 2, false)) return MHI2Q_RBR_BAD_REQUEST;
+    size_t length = (size_t)(head[0] | head[1] << 8);
+    if (length > sizeof(payload) || !transfer(fd, payload, length, false)) return MHI2Q_RBR_BAD_REQUEST;
+    if (!g_active) return MHI2Q_RBR_NOT_READY;
+    bool taken = operation == MHI2Q_RBR_IAP2 ? phone_link_input(payload, length)
+                                             : phone_link_song(payload, length);
+    return taken ? MHI2Q_RBR_OK : MHI2Q_RBR_BAD_REQUEST;
+}
+
 static bool serve(int fd) {
-    uint8_t in[MHI2Q_RBR_REQUEST_SIZE], out[MHI2Q_RBR_RESPONSE_SIZE + 2 + MHI2Q_RBR_ID_MAX + 1];
+    uint8_t in[MHI2Q_RBR_REQUEST_SIZE], out[MHI2Q_RBR_RESPONSE_SIZE + 6 + REPLY_MAX];
     size_t length = MHI2Q_RBR_RESPONSE_SIZE;
     uint8_t status = MHI2Q_RBR_BAD_REQUEST;
     char id[MHI2Q_RBR_ID_MAX + 1] = {0};
@@ -243,11 +320,25 @@ static bool serve(int fd) {
     if (rbr_decode_request(in, &request) || request.airplay_port != AIRPLAY_PORT) {
         /* answered below */
     } else if (request.operation == MHI2Q_RBR_STATUS && !request.generation) {
-        /* The HMI (TtWireless.java): is there a phone to show? Not held up by a START. */
+        /* The HMI (TtWireless.java): 1 a phone wants CarPlay, 2 it has the receiver. Not held
+         * up by a START. */
         status = MHI2Q_RBR_OK;
         memset(out + length, 0, 4);
-        out[length] = g_active || now() < g_wanted_until;
+        out[length] = g_active ? 2 : now() < g_wanted_until;
         length += 4;
+    } else if (request.operation == MHI2Q_RBR_WIRED_DRAIN) {
+        /* The HMI again: the user disconnected the phone. The HMI's stopService alone leaves the
+         * session running, so end as after any session; wireless-start.sh starts the next one. */
+        status = MHI2Q_RBR_OK;
+        if (g_active) {
+            LOG_INFO(LOG_MODULE, "the HMI ends the session");
+            kill(getpid(), SIGTERM);
+        }
+    } else if (request.operation == MHI2Q_RBR_IAP2 || request.operation == MHI2Q_RBR_IAP2_POLL ||
+               request.operation == MHI2Q_RBR_NOW_PLAYING) {
+        size_t n = 0;
+        status = phone_messages(fd, request.operation, out + length, &n);
+        length += n;
     } else {
         pthread_mutex_lock(&g_state_lock);
         bool current = g_active && g_generation == request.generation;
@@ -275,8 +366,11 @@ static bool serve(int fd) {
             case MHI2Q_RBR_HEALTH: {
                 int state = current ? carplay_wireless_receiver_control(
                     server(), request.operation == MHI2Q_RBR_STATUS ? 4 : 5) : -1;
-                status = state >= 0 ? MHI2Q_RBR_OK : MHI2Q_RBR_NOT_READY;
+                /* A session this copy does not have ended with the one before it. */
+                status = state >= 0 ? MHI2Q_RBR_OK
+                         : current  ? MHI2Q_RBR_NOT_READY : MHI2Q_RBR_BAD_REQUEST;
                 if (state >= 0) {
+                    connect_phone_link(); /* again, should the HMI's software have let go */
                     out[length++] = (uint8_t)state;
                     out[length++] = 0;
                     out[length++] = 0;
@@ -355,9 +449,9 @@ HOOK_EXPORT void* _ZnwjRKSt9nothrow_t(unsigned size, const void* tag) {
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     if (!real) real = dlsym(RTLD_NEXT, "_ZnwjRKSt9nothrow_t");
     void* result = real ? real(size, tag) : NULL;
-    if (caller == RX_MANAGER_NEW && size == RX_MANAGER_BYTES && enabled()) {
+    if (caller == RX_MANAGER_NEW && size == RX_MANAGER_BYTES && receiver_enabled()) {
         g_new_manager = result;
-    } else if (caller == RX_NEXT_NEW && g_new_manager && !g_manager && enabled()) {
+    } else if (caller == RX_NEXT_NEW && g_new_manager && !g_manager && receiver_enabled()) {
         pthread_t thread;
         if (*(const uint32_t*)g_new_manager != RX_MANAGER_VTABLE) {
             LOG_ERROR(LOG_MODULE, "unexpected manager object");
@@ -376,7 +470,7 @@ HOOK_EXPORT int CFObjectSetPropertyCString(void* object, void* queue, void* sett
     static int (*real)(void*, void*, void*, uint32_t, void*, void*, const void*, size_t);
     if (!real) real = dlsym(RTLD_NEXT, "CFObjectSetPropertyCString");
     if (!real) return -1;
-    if ((uintptr_t)__builtin_return_address(0) == RX_SET_INTERFACE && enabled()) {
+    if ((uintptr_t)__builtin_return_address(0) == RX_SET_INTERFACE && receiver_enabled()) {
         value = WIFI_INTERFACE;
         length = SIZE_MAX;
     }
@@ -388,7 +482,7 @@ HOOK_EXPORT int AirPlayReceiverServerCreate(void** out) {
     void* (*retain)(void*) = dlsym(RTLD_DEFAULT, "CFRetain");
     if (!real) real = dlsym(RTLD_NEXT, "AirPlayReceiverServerCreate");
     int result = real ? real(out) : -1;
-    if (!result && out && *out && retain && enabled()) {
+    if (!result && out && *out && retain && receiver_enabled()) {
         pthread_mutex_lock(&g_seen_lock);
         if (!g_server) g_server = retain(*out);
         pthread_mutex_unlock(&g_seen_lock);
@@ -406,7 +500,7 @@ HOOK_EXPORT int DNSServiceRegister(void** ref, uint32_t flags, uint32_t interfac
     if (!real) real = dlsym(RTLD_NEXT, "DNSServiceRegister");
     int result = real ? real(ref, flags, interface, name, type, domain, host, port, txt_length,
                              txt, callback, context) : -1;
-    if (enabled() && type && !strncmp(type, "_airplay._tcp", 13)) {
+    if (receiver_enabled() && type && !strncmp(type, "_airplay._tcp", 13)) {
         LOG_INFO(LOG_MODULE, "announce on interface %u port %u: %d", interface, ntohs(port), result);
         if (!result && !rbr_copy_pairing_id(txt, txt_length, id)) {
             pthread_mutex_lock(&g_seen_lock);
@@ -431,7 +525,7 @@ HOOK_EXPORT int SocketGetInterfaceInfo(int fd, const char* name, char* out_name,
     int result = real(fd, name, out_name, index, mac, media, flags ? flags : &state, extended,
                       other, transport);
     if (flags) state = *flags;
-    if (!result && other && name && !strcmp(name, WIFI_INTERFACE) && enabled() &&
+    if (!result && other && name && !strcmp(name, WIFI_INTERFACE) && receiver_enabled() &&
         (state & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING))
         *other &= ~(uint64_t)NET_INTERFACE_INACTIVE;
     return result;

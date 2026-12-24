@@ -41,6 +41,8 @@ fn config() -> Config {
         vehicle_display_name: "Audi".into(),
         destination_sharing: true,
         maps_display_name: "Audi".into(),
+        route_guidance: true,
+        vehicle_data: true,
     }
 }
 fn availability() -> Vec<u8> {

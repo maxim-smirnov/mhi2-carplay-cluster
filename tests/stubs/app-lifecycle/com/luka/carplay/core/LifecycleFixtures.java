@@ -68,5 +68,6 @@ final class FrameworkRef {
     }
     boolean isReady() { return true; }
     IFrameworkAccess framework() { return null; }
+    IContext context() { return null; }
     de.audi.app.terminalmode.device.IDeviceManager deviceManager() { return null; }
 }

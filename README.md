@@ -59,7 +59,7 @@ The same page has options for them, which work at once and are greyed out while 
 
 A few small changes have no switch: with CarPlay connected, the MMI no longer shows its "Your iPhone is in Apple CarPlay mode" page or asks for a Bluetooth phonebook password, and CarPlay keeps the screen when the parking sensor panel opens.
 
-**Wireless CarPlay** is in the works. It has a switch, **Wireless CarPlay (test)**: the iPhone connects over the MMI's hotspot and CarPlay shows with its controls. Music, navigation prompts, Siri and calls play in the car, and Siri and calls use its microphone.
+**Wireless CarPlay** is in the works. It has a switch, **Wireless CarPlay (test)**: the iPhone connects over the MMI's hotspot and CarPlay shows with its controls. Music, navigation prompts, Siri and calls play in the car, and Siri and calls use its microphone. The song, call information, album art, route guidance, **Share with Audi** and the car data work as they do over the cable, with the same switches. Each iPhone appears in the MMI's list under its own name, where you can disconnect and pick it again. Plugging in the cable takes over.
 
 The CarPlay map in the cluster, UpMix and sound profiles, and app presets are not part of the TT build.
 

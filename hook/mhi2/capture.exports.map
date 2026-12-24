@@ -3,6 +3,8 @@
         dlopen;
         resmgr_attach;
         carplay_on_iap2_msg;
+        mhi2_capture_link;
+        mhi2_capture_link_enable;
     local:
         *;
 };

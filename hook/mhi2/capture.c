@@ -65,6 +65,7 @@ static mhi2_subscription_t g_subscription;
 static int (*g_send_frame)(const uint8_t*, size_t);
 static bool g_send_inflight;
 static bool g_send_warned;
+static bool g_link;                 /* messages come from the wireless daemon */
 static uint64_t g_send_started;
 
 /* Route-guidance lock. */
@@ -246,6 +247,7 @@ typedef struct queued {
     const char* reset;   /* set: clear the route state for this reason */
     uint16_t session;    /* set: session message for the optional modules */
     bool send;           /* set: data goes to the phone */
+    bool file;           /* set: data is a file-transfer payload */
     size_t len;
     uint8_t data[];
 } queued_t;
@@ -258,17 +260,17 @@ static bool g_worker_started;
 static bool g_queue_warned;
 static void* frame_worker(void* arg);
 
-static bool enqueue_item(uint64_t generation, const char* reset, uint16_t session, bool send,
-                         const uint8_t* data, size_t len) {
-    queued_t* item = malloc(sizeof(*item) + len);
-    if (!item) return false;
-    item->next = NULL;
-    item->generation = generation;
-    item->reset = reset;
-    item->session = session;
-    item->send = send;
+static queued_t* new_item(const uint8_t* data, size_t len) {
+    queued_t* item = calloc(1, sizeof(*item) + len);
+    if (!item) return NULL;
     item->len = len;
     if (len) memcpy(item->data, data, len);
+    return item;
+}
+
+/* Takes the item. */
+static bool enqueue_new(queued_t* item) {
+    if (!item) return false;
     pthread_mutex_lock(&g_queue_lock);
     if (g_queue_stopping || g_queue_count >= QUEUE_MAX) {
         bool warn = !g_queue_stopping && !g_queue_warned;
@@ -300,6 +302,17 @@ static bool enqueue_item(uint64_t generation, const char* reset, uint16_t sessio
     pthread_cond_signal(&g_queue_cond);
     pthread_mutex_unlock(&g_queue_lock);
     return true;
+}
+
+static bool enqueue_item(uint64_t generation, const char* reset, uint16_t session, bool send,
+                         const uint8_t* data, size_t len) {
+    queued_t* item = new_item(data, len);
+    if (!item) return false;
+    item->generation = generation;
+    item->reset = reset;
+    item->session = session;
+    item->send = send;
+    return enqueue_new(item);
 }
 
 static void enqueue(uint64_t generation, const char* reset, uint16_t session,
@@ -480,7 +493,7 @@ void mhi2_capture_log_init(void) {
     if (!g_stopping) {
         __atomic_store_n(&g_owner_pid, (int)getpid(), __ATOMIC_RELAXED);
         log_config_t cfg = LOG_CONFIG_DEFAULT;
-        cfg.log_path = "/tmp/carplay_mm_ipod.log";
+        cfg.log_path = g_link ? "/tmp/carplay_wireless_phone.log" : "/tmp/carplay_mm_ipod.log";
         if (log_verbose()) cfg.min_level = LOG_LEVEL_INFO;
         log_init(&cfg);
     }
@@ -728,6 +741,10 @@ static void process(queued_t* item) {
         send_call_command(item);
         return;
     }
+    if (item->file) {
+        mhi2_cover_file(item->data, item->len);
+        return;
+    }
     if (calls_on() && (item->session || calls_message(message))) {
         process_calls(item);
         if (!item->session) return;
@@ -855,6 +872,53 @@ void mhi2_capture_driver_frame(const uint8_t* data, size_t len, int authenticate
                             id == IAP2_MSG_IDENTIFY_END ? "identify_rejected" :
                             id == IAP2_MSG_AUTH_REQ_CERT ? "new_authentication" : "auth_failed",
                 0, NULL, 0);
+}
+
+void mhi2_capture_link_enable(int (*send)(const uint8_t* frame, size_t len)) {
+    pthread_mutex_lock(&g_capture_lock);
+    g_link = true;
+    pthread_mutex_unlock(&g_capture_lock);
+    mhi2_capture_log_init();
+    mhi2_capture_enable_subscription(send);
+}
+
+/* The daemon waits for an answer to each message, so a full queue only slows it down. */
+static void wait_for_room(void) {
+    for (int i = 0; i < 200; ++i, usleep(5000)) {
+        pthread_mutex_lock(&g_queue_lock);
+        bool room = g_queue_count < QUEUE_MAX / 2;
+        pthread_mutex_unlock(&g_queue_lock);
+        if (room) return;
+    }
+}
+
+/* The daemon starts a link once the phone has accepted the Identify and the car's chip, and it
+ * has offered everything itself: the modules only learn from a copy what the phone was told. */
+static void link_begin(const uint8_t* identify, size_t len) {
+    static const uint8_t start[] = {0x40, 0x40, 0, 6, IAP2_MSG_IDENTIFY_START >> 8, IAP2_MSG_IDENTIFY_START & 0xFF};
+    static const uint8_t accepted[] = {0x40, 0x40, 0, 6, IAP2_MSG_IDENTIFY_ACCEPTED >> 8, IAP2_MSG_IDENTIFY_ACCEPTED & 0xFF};
+    uint8_t* params = malloc(len);
+    if (!params) return;
+    memcpy(params, identify + 6, len - 6);
+    mhi2_capture_driver_frame(start, sizeof(start), 1);
+    mhi2_capture_identify(params, len - 6, len - 6);
+    mhi2_capture_driver_frame(accepted, sizeof(accepted), 1);
+    free(params);
+}
+
+int mhi2_capture_link(unsigned kind, const uint8_t* data, size_t len) {
+    if (!g_link || !data || !len) return 0;
+    wait_for_room();
+    if (kind == MHI2_LINK_FILE) {
+        if (!mhi2_cover_on()) return 1;
+        queued_t* item = new_item(data, len);
+        if (item) item->file = true;
+        return enqueue_new(item);
+    }
+    if (!valid_frame(data, len)) return 0;
+    if (kind == MHI2_LINK_BEGIN) link_begin(data, len);
+    else mhi2_capture_driver_frame(data, len, 1);
+    return 1;
 }
 
 void mhi2_capture_shutdown(void) {

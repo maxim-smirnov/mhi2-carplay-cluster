@@ -1,6 +1,7 @@
 /* The real capture, cover.c, coverart_hook.c and bus on a stand-in for the driver's artwork
  * store. Commands on stdin, one per line:
  *   msg <hex>                    a frame from the phone
+ *   link <hex>                   wireless (first argument "link"): a payload of a file transfer
  *   file <id> <size> <received> <path>   what the driver holds; the newest is the current one */
 #include "mhi2/capture.h"
 #include "mhi2/cover.h"
@@ -25,20 +26,30 @@ static int sender(const uint8_t *frame, size_t len) {
     return 0;
 }
 
-int main(void) {
-    static char line[8192];
-    static uint8_t frame[4096];
+int main(int argc, char **argv) {
+    static char line[70000];
+    static uint8_t frame[34000];
     packet_thread = pthread_self();
-    mhi2_capture_log_init();
-    mhi2_capture_enable_subscription(sender);
-    mhi2_cover_enable(reader);
+    bool link = argc > 1 && !strcmp(argv[1], "link");
+    if (link) {
+        mhi2_capture_link_enable(sender);
+    } else {
+        mhi2_capture_log_init();
+        mhi2_capture_enable_subscription(sender);
+        mhi2_cover_enable(reader);
+    }
     while (fgets(line, sizeof(line), stdin)) {
         unsigned id, size, got;
         char path[1024];
         if (!strncmp(line, "msg ", 4)) {
             size_t n = 0;
             for (const char *p = line + 4; sscanf(p, "%2hhx", &frame[n]) == 1; p += 2) ++n;
-            mhi2_capture_driver_frame(frame, n, -1);
+            if (link) assert(mhi2_capture_link(MHI2_LINK_MESSAGE, frame, n));
+            else mhi2_capture_driver_frame(frame, n, -1);
+        } else if (!strncmp(line, "link ", 5)) {
+            size_t n = 0;
+            for (const char *p = line + 5; sscanf(p, "%2hhx", &frame[n]) == 1; p += 2) ++n;
+            assert(mhi2_capture_link(MHI2_LINK_FILE, frame, n));
         } else if (sscanf(line, "file %u %u %u %1000s", &id, &size, &got, path) == 4) {
             FILE *f = fopen(path, "rb");
             assert(f && got <= sizeof(store));

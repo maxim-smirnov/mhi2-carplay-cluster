@@ -34,7 +34,7 @@ docker run --rm --pull=never --platform=linux/amd64 -v "$ROOT":/src "$IMAGE" bas
         -I. -I/src/toolchain/qnx65-abi/include -I$CODECS/opus-1.5.2/include -I$CODECS/faad2-2.11.4/include"
     $CC $FLAGS -Dcp_audio_codec_formats=cp_audio_codec_formats_all -c wireless/audio_codec.c -o /tmp/audio_codec.o
     $CC -shared $FLAGS \
-        mhi2/receiver.c mhi2/receiver_modules.c mhi2/aac_decoder.c /tmp/audio_codec.o \
+        mhi2/receiver.c mhi2/phone_link.c mhi2/phone_status.c mhi2/receiver_modules.c mhi2/aac_decoder.c /tmp/audio_codec.o \
         wireless/audio_queue.c wireless/audio_stream.c \
         wireless/wireless_hook.c wireless/media.c wireless/advertisement.c wireless/iap_channel.c \
         wireless/mainhigh_control.c wireless/stock210_abi.c \

@@ -67,6 +67,9 @@ pub struct Config {
     pub supported_languages: Vec<String>,
     pub vehicle_display_name: String,
     pub destination_sharing: bool,
+    /// Off: the phone is not offered these. For a car whose settings leave them out.
+    pub route_guidance: bool,
+    pub vehicle_data: bool,
     pub maps_display_name: String,
 }
 
@@ -137,12 +140,17 @@ impl Config {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| identity.manufacturer.clone());
-        let destination_sharing = !get("IAP2_DESTINATION_SHARING").is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "no" | "false" | "off"
-            )
-        });
+        let on = |name: &str| {
+            !get(name).is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "no" | "false" | "off"
+                )
+            })
+        };
+        let destination_sharing = on("IAP2_DESTINATION_SHARING");
+        let route_guidance = on("CP_ROUTE_GUIDANCE");
+        let vehicle_data = on("CP_VEHICLE_DATA");
         let maps_display_name = get("IAP2_MAPS_DISPLAY_NAME")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
@@ -176,6 +184,8 @@ impl Config {
             supported_languages,
             vehicle_display_name,
             destination_sharing,
+            route_guidance,
+            vehicle_data,
             maps_display_name,
         };
         if config.airplay_port != expected_port {
@@ -625,7 +635,7 @@ impl<A: AuthProvider> ControlMachine<A> {
         while off+4<=frame.len() {
             let size=u16::from_be_bytes([frame[off],frame[off+1]]) as usize;
             if size<4||off+size>frame.len(){break;}
-            if frame[off+2..off+4]==[0,22] {
+            if self.config.vehicle_data && frame[off+2..off+4]==[0,22] {
                 /* R29 LocationInformationComponent VehicleSpeedData. The
                  * vendored schema models only GPS/RMC, so extend on wire. */
                 frame.splice(off+size..off+size,[0,4,0,20]);
@@ -642,6 +652,13 @@ impl<A: AuthProvider> ControlMachine<A> {
                 .filter(|&&id| {
                     self.config.destination_sharing
                         || !matches!(id, 0x10DA | 0x10DB | 0x10DC | 0x10DD)
+                })
+                .filter(|&&id| {
+                    self.config.route_guidance
+                        || !matches!(id, 0x5200 | 0x5201 | 0x5202 | 0x5203 | 0x5204)
+                })
+                .filter(|&&id| {
+                    self.config.vehicle_data || !matches!(id, 0xa100 | 0xa101 | 0xa102)
                 })
                 .flat_map(|id| id.to_be_bytes())
                 .collect()
@@ -687,7 +704,7 @@ impl<A: AuthProvider> ControlMachine<A> {
                 display_name:Some(self.config.vehicle_display_name.clone()),
                 maps_display_name:self.config.destination_sharing.then(|| self.config.maps_display_name.clone()),
             }),
-            vehicle_status_component: Some(VehicleStatusComponent {
+            vehicle_status_component: self.config.vehicle_data.then(|| VehicleStatusComponent {
                 id:0x0f21,name:"VehicleStatus".into(),range:true,outside_temperature:true,range_warning:true,
             }),
             location_information_component: self.link.offers_location().then(|| LocationInformationComponent {
@@ -700,13 +717,13 @@ impl<A: AuthProvider> ControlMachine<A> {
                 supports_iap2_connection: true,
                 supports_car_play: true,
             }),
-            route_guidance_display_component: vec![RouteGuidanceDisplayComponent {
+            route_guidance_display_component: self.config.route_guidance.then(|| RouteGuidanceDisplayComponent {
                 id:16,name:"RouteGuidanceDisplayComponent".into(),
                 max_current_road_name_length:Some(256),max_destination_name_length:Some(256),
                 max_after_maneuver_road_name_length:Some(256),max_maneuver_description_length:Some(256),
                 max_guidance_maneuver_storage_capacity:Some(6),max_lane_guidance_description_length:Some(256),
                 max_lane_guidance_storage_capacity:Some(6),
-            }],
+            }).into_iter().collect(),
         }
     }
 }
@@ -999,6 +1016,8 @@ mod tests {
             supported_languages: vec!["en".into()],
             vehicle_display_name: "Audi".into(),
             destination_sharing: true,
+            route_guidance: true,
+            vehicle_data: true,
             maps_display_name: "Audi".into(),
         }
     }
@@ -1589,6 +1608,16 @@ mod tests {
 
         let cfg_off = base(&[("IAP2_DESTINATION_SHARING", "0")]).unwrap();
         assert!(!cfg_off.destination_sharing);
+        assert!(cfg_off.route_guidance && cfg_off.vehicle_data);
+        let bare = Config { route_guidance: false, vehicle_data: false, ..cfg_off.clone() };
+        let frame = ControlMachine::new_for_tunnel(bare, UnavailableAuth).identification_frame();
+        let decoded = IdentificationInformation::decode(&frame).unwrap();
+        assert!(decoded.route_guidance_display_component.is_empty());
+        assert!(decoded.vehicle_status_component.is_none());
+        let sent = &decoded.messages_sent_by_accessory;
+        for id in [0x5200u16, 0x5203, 0xa101] {
+            assert!(!sent.chunks(2).any(|c| c == id.to_be_bytes()), "0x{id:04X} still offered");
+        }
         let mut machine_off = ControlMachine::new_for_tunnel(cfg_off, TestAuth);
         let id_off = IdentificationInformation::decode(
             &machine_off.handle(&StartIdentification {}.encode()).unwrap().unwrap(),

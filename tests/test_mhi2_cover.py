@@ -78,21 +78,44 @@ class CoverTest(unittest.TestCase):
                     raise
                 listener.listen()
                 listener.settimeout(10)
-                self.process = subprocess.Popen([executable], stdin=subprocess.PIPE,
-                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                                env=dict(os.environ, MHI2_COVER_ART='1'))
-                self.connection, self.pending = None, bytearray()
-                try:
-                    self.scenario(listener, art)
-                    _, stderr = self.process.communicate(b'quit\n', timeout=10)
-                    self.assertEqual(self.process.returncode, 0, stderr.decode())
-                    self.assertEqual(stderr, b'')
-                finally:
-                    if self.connection:
-                        self.connection.close()
-                    if self.process.poll() is None:
-                        self.process.kill()
-                        self.process.communicate()
+                for name, scenario in (('driver', self.scenario), ('link', self.wireless)):
+                    with self.subTest(way=name):
+                        self.run_fixture([executable, name], scenario, listener, art)
+
+    def run_fixture(self, command, scenario, listener, art):
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        env=dict(os.environ, MHI2_COVER_ART='1'))
+        self.connection, self.pending = None, bytearray()
+        try:
+            scenario(listener, art)
+            _, stderr = self.process.communicate(b'quit\n', timeout=10)
+            self.assertEqual(self.process.returncode, 0, stderr.decode())
+            self.assertEqual(stderr, b'')
+        finally:
+            if self.connection:
+                self.connection.close()
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.communicate()
+
+    def wireless(self, listener, art):
+        """The daemon passes the file transfer on, there is no driver to ask."""
+        first, second = png(300, 5), png(200, 6)
+        self.send(song(1, 'Intro', b'\x85'))
+        self.connection, _ = listener.accept()
+        self.transfer(0x85, first)
+        self.expect(first, 'Intro', art)
+        self.send(song(2, 'Second', b'\x86'))
+        self.assertEqual(self.event(2)['clear'], '1')
+        self.transfer(0x86, second)
+        self.expect(second, 'Second', art)
+
+    def transfer(self, file, image, size=3000):
+        self.command('link ' + (bytes([file, 4]) + struct.pack('>QH', len(image), 2)).hex())
+        for at in range(0, len(image), size):
+            flags = (0 if at else 0x80) | (0x40 if at + size >= len(image) else 0)
+            self.command('link ' + (bytes([file, flags]) + image[at:at + size]).hex())
 
     def scenario(self, listener, art):
         first, better, second, late = (png(size, seed) for size, seed in

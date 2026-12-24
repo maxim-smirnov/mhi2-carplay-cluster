@@ -215,9 +215,15 @@ void mhi2_cover_message(const uint8_t* data, size_t len) {
     if (!g_stopping) {
         coverart_module_def.on_message(&ctx, &frame);
         /* The driver takes no file 0; an empty id means the song has no artwork. */
-        if (names_file)
+        if (names_file && g_reader)
             request_locked(file.value_len == 1 && file.value[0] ? file.value[0] : -1);
     }
+    pthread_mutex_unlock(&g_lock);
+}
+
+void mhi2_cover_file(const uint8_t* data, size_t len) {
+    pthread_mutex_lock(&g_lock);
+    if (!g_stopping) coverart_wireless_file(data, len);
     pthread_mutex_unlock(&g_lock);
 }
 

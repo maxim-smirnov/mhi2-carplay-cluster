@@ -573,6 +573,8 @@ pub(crate) mod testing {
             supported_languages: vec!["en".into()],
             vehicle_display_name: "Audi".into(),
             destination_sharing: true,
+            route_guidance: true,
+            vehicle_data: true,
             maps_display_name: "Audi".into(),
         }
     }
